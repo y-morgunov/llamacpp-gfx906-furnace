@@ -355,6 +355,39 @@ const ggml_cuda_device_info & ggml_cuda_info() {
     return info;
 }
 
+// The P2P matrix can be partial (e.g. peers only within a CPU socket), so a peer copy has
+// to be checked per pair; callers fall back to a host-staged copy when this returns false.
+static bool ggml_cuda_can_peer_copy(int src_device, int dst_device) {
+#ifdef GGML_CUDA_NO_PEER_COPY
+    GGML_UNUSED(src_device);
+    GGML_UNUSED(dst_device);
+    return false;
+#else
+    if (src_device < 0 || dst_device < 0 ||
+        src_device >= GGML_CUDA_MAX_DEVICES || dst_device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+
+    static bool matrix[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        const int n = ggml_cuda_info().device_count;
+        for (int a = 0; a < n; ++a) {
+            for (int b = 0; b < n; ++b) {
+                if (a == b) {
+                    continue;
+                }
+                int can_access_peer = 0;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, a, b));
+                matrix[a][b] = can_access_peer != 0;
+            }
+        }
+    });
+
+    return matrix[src_device][dst_device];
+#endif
+}
+
 // #define DEBUG_CUDA_MALLOC
 
 // buffer pool for cuda (legacy)
@@ -742,12 +775,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
         if (src_ctx->device == dst_ctx->device) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
-        } else {
-#ifdef GGML_CUDA_NO_PEER_COPY
-            return false;
-#else
+        } else if (ggml_cuda_can_peer_copy(src_ctx->device, dst_ctx->device)) {
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_ctx->device, src->data, src_ctx->device, ggml_nbytes(src), cudaStreamPerThread));
-#endif
+        } else {
+            return false;
         }
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
         return true;
@@ -1881,9 +1912,44 @@ static cudaError_t ggml_cuda_Memcpy2DPeerAsync(
     return cudaMemcpy3DPeerAsync(&p, stream);
 #else
     // HIP does not support cudaMemcpy3DPeerAsync or vmm pools
-    GGML_UNUSED(dstDevice);
-    GGML_UNUSED(srcDevice);
-    return cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, stream);
+    if (dstDevice == srcDevice || ggml_cuda_can_peer_copy(srcDevice, dstDevice)) {
+        return cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, stream);
+    }
+
+    // no peer mapping for this pair: stage the rectangle through host memory. Each leg runs
+    // with its own device current, since HIP cannot reach non-current device memory here.
+    cudaError_t err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    int current = 0;
+    err = cudaGetDevice(&current);
+    if (err != cudaSuccess) {
+        return err;
+    }
+
+    std::vector<char> host(width * height);
+
+    err = cudaSetDevice(srcDevice);
+    if (err == cudaSuccess) {
+        err = cudaMemcpy2DAsync(host.data(), width, src, spitch, width, height, cudaMemcpyDeviceToHost, cudaStreamPerThread);
+        if (err == cudaSuccess) {
+            err = cudaStreamSynchronize(cudaStreamPerThread);
+        }
+    }
+    if (err == cudaSuccess) {
+        err = cudaSetDevice(dstDevice);
+        if (err == cudaSuccess) {
+            err = cudaMemcpy2DAsync(dst, dpitch, host.data(), width, width, height, cudaMemcpyHostToDevice, cudaStreamPerThread);
+            if (err == cudaSuccess) {
+                err = cudaStreamSynchronize(cudaStreamPerThread);
+            }
+        }
+    }
+
+    const cudaError_t restore = cudaSetDevice(current);
+    return err != cudaSuccess ? err : restore;
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
@@ -3333,12 +3399,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         // copy on src stream
         if (cuda_ctx_src->device == cuda_ctx_dst->device) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
-        } else {
-#ifdef GGML_CUDA_NO_PEER_COPY
-            return false;
-#else
+        } else if (ggml_cuda_can_peer_copy(cuda_ctx_src->device, cuda_ctx_dst->device)) {
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, cuda_ctx_dst->device, src->data, cuda_ctx_src->device, ggml_nbytes(dst), cuda_ctx_src->stream()));
-#endif // GGML_CUDA_NO_PEER_COPY
+        } else {
+            return false;
         }
 
         // record event on src stream after the copy
