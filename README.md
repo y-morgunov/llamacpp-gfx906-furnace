@@ -52,6 +52,60 @@ includes its measured A/B numbers and validation. This repo is not
 affiliated with the upstream llama.cpp project — upstream README
 follows below.
 
+
+## Additions in this fork
+
+Two fixes on top of the above, for the case its table does not cover.
+`llama-bench tg128` is single-stream, and at one sequence the repack path is at
+parity — confirmed independently here, 53.69 vs 53.85 t/s. With more than one
+concurrent sequence it collapsed: aggregate generation at two sequences fell
+*below* one sequence.
+
+Both dispatchers took the dp4a matvec only for a single activation column;
+anything wider went to the tile GEMM. That GEMM is 64 columns wide (3% occupied
+at two sequences) and, more importantly, launches `ne01 / 64` workgroups — 8 for
+a 2048x512 weight on a 60-CU part, and exactly 1 for 2048x32. The matvec path
+launches `ne01 / 8`. The occupancy, not the tile width, turned out to dominate.
+
+All six matvec kernels now take the token index from `blockIdx.y`, and both
+dispatchers select the matvec for `n_tokens <= GGML_CUDA_REPACK_MMV_MAX_TOKENS`
+(default 8, matching `MMVQ_MAX_BATCH_SIZE`). At one token every added term is
+zero, so single-token behaviour is bit-identical by construction.
+
+Measured on 4x gfx906 16 GB, layer split, Qwen3.6-35B-A3B Q8_0,
+`GGML_CUDA_REPACK_Q8_0=1`, `llama-batched-bench -npp 512 -ntg 128`, two
+repetitions:
+
+| B | S_TG before | S_TG after | S_PP before | S_PP after |
+|---|---:|---:|---:|---:|
+| 1 | 53.69 / 58.41 | 53.85 / 57.60 | 1347.8 | 1347.2 |
+| 2 | 38.78 / 39.32 | **90.21 / 89.58** | 1496.4 | 1533.5 |
+| 4 | 68.03 / 68.14 | **117.69 / 117.56** | 1953.0 | 1919.0 |
+| 8 | 106.24 / 106.63 | **134.63 / 135.09** | 2297.0 | 2242.2 |
+
+Prefill is unchanged, so the gain is free. Per-op GPU time (`GFXPROF=1`, two
+sequences, generation-heavy shape): dense Q8_0 `MUL_MAT` 4393 -> 1415 ms against
+1412 ms for the canonical path, `MUL_MAT_ID` 1618 -> 764 against 890.
+
+Pure decode is still 6-14% behind the canonical path, even though total GPU op
+time is now 3% lower, the op composition is identical (152 958 calls, no
+difference in any bucket) and HIP graph behaviour is identical (508 reuses of 512
+graph computes in both, zero re-captures). The cause is not established; unfused
+gate/up and graph re-capture were both checked and ruled out. Total throughput is
+ahead everywhere regardless: +9% at two sequences on 512/128, +20..26% on
+4096/256.
+
+Correctness: `tests/gfx906-repack/run.sh` — 315 configurations, matvec vs GEMM
+worst NMSE 1.7e-14, both within 1.8e-4 of a CPU reference. Greedy generation
+byte-identical between thresholds. Perplexity bit-identical at ubatch 512, where
+the new path is not selected, and 3.0380 -> 3.0404 at ubatch 8 against 3.0642 for
+the canonical path. `GGML_CUDA_REPACK_MMV_MAX_TOKENS=1` restores the previous
+behaviour in the same binary, which is how every comparison above was made.
+
+Also here: a per-pair P2P peer-access matrix with a host-staged fallback, for
+boards where only some GPU pairs can address each other — a dual-socket layout
+where the two root complexes cannot be bridged. Developed for that topology and
+not benchmarked on others.
 ---
 
 # llama.cpp
