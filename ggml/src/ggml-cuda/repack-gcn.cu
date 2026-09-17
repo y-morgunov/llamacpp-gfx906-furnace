@@ -412,7 +412,10 @@ static __global__ void mul_mat_vec_q4k_repacked(
         y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, dst_s1, n_eu, ids_s1, xs_tok);
+        // dense: grid.y is the token index (0 when one column)
+        xq += (size_t) blockIdx.y * xs_tok;
+        y  += (size_t) blockIdx.y * dst_s1;
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, n_eu, ids_s1);
     }
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
@@ -531,7 +534,10 @@ static __global__ void mul_mat_vec_q5k_repacked(
         y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, dst_s1, n_eu, ids_s1, xs_tok);
+        // dense: grid.y is the token index (0 when one column)
+        xq += (size_t) blockIdx.y * xs_tok;
+        y  += (size_t) blockIdx.y * dst_s1;
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, n_eu, ids_s1);
     }
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
@@ -631,7 +637,10 @@ static __global__ void mul_mat_vec_q6k_repacked(
         y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, dst_s1, n_eu, ids_s1, xs_tok);
+        // dense: grid.y is the token index (0 when one column)
+        xq += (size_t) blockIdx.y * xs_tok;
+        y  += (size_t) blockIdx.y * dst_s1;
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, n_eu, ids_s1);
     }
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
@@ -738,7 +747,10 @@ static __global__ void mul_mat_vec_q3k_repacked(
         y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, dst_s1, n_eu, ids_s1, xs_tok);
+        // dense: grid.y is the token index (0 when one column)
+        xq += (size_t) blockIdx.y * xs_tok;
+        y  += (size_t) blockIdx.y * dst_s1;
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, n_eu, ids_s1);
     }
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
@@ -847,7 +859,10 @@ static __global__ void mul_mat_vec_q8_0_repacked(
         y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, dst_s1, n_eu, ids_s1, xs_tok);
+        // dense: grid.y is the token index (0 when one column)
+        xq += (size_t) blockIdx.y * xs_tok;
+        y  += (size_t) blockIdx.y * dst_s1;
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, n_eu, ids_s1);
     }
     const uint32_t n_blocks = ne0 >> 5;
     const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
@@ -937,7 +952,10 @@ static __global__ void mul_mat_vec_q4k_repacked_glu(
         y     += (size_t) a * dst_s1;
         GGML_UNUSED_VARS(ids_dst, expert_bounds, n_expert);
     } else {
-        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, dst_s1, n_eu, ids_s1, xs_tok);
+        // dense: grid.y is the token index (0 when one column)
+        xq += (size_t) blockIdx.y * xs_tok;
+        y  += (size_t) blockIdx.y * dst_s1;
+        GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_slot, n_eu, ids_s1);
     }
     constexpr int ROWS = 2;
     const int wave = threadIdx.x >> 6;
@@ -1776,6 +1794,8 @@ static __global__ void __launch_bounds__(256, 2) mmq_gemm_q8_0_repacked(
 // MUL_MAT dispatch
 // ---------------------------------------------------------------------
 
+static int repack_mmv_max_tokens();
+
 static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const uint8_t * w, const block_q8_1 * xq,
         float * dst_d, int64_t ne00, int64_t ne01, int64_t ne11,
@@ -1828,32 +1848,38 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const uint8_t * w, const block_q8_1 * xq,
         float * dst_d, const int64_t ne00, const int64_t ne01, const int64_t ne11,
         const int64_t x_stride, cudaStream_t stream) {
-    if (ne11 == 1) {
-        // decode: dp4a matvec straight from the planes
+    if (ne11 <= repack_mmv_max_tokens()) {
+        // decode: dp4a matvec straight from the planes, one grid.y
+        // slot per token. The tile GEMM below needs 64 columns and
+        // ne01/64 blocks to fill the GPU; neither holds at decode.
         switch (src0->type) {
             case GGML_TYPE_Q3_K: {
-                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                const dim3 grid((ne01 + 7) / 8, (uint32_t) ne11, 1);
                 mul_mat_vec_q3k_repacked<false><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0);
+                    nullptr, nullptr, nullptr, 0, 0, 0,
+                    (uint32_t) ne01, 0, 0, (size_t) x_stride);
             } break;
             case GGML_TYPE_Q4_K: {
-                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                const dim3 grid((ne01 + 7) / 8, (uint32_t) ne11, 1);
                 mul_mat_vec_q4k_repacked<false><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0);
+                    nullptr, nullptr, nullptr, 0, 0, 0,
+                    (uint32_t) ne01, 0, 0, (size_t) x_stride);
             } break;
             case GGML_TYPE_Q5_K: {
-                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                const dim3 grid((ne01 + 7) / 8, (uint32_t) ne11, 1);
                 mul_mat_vec_q5k_repacked<false><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0);
+                    nullptr, nullptr, nullptr, 0, 0, 0,
+                    (uint32_t) ne01, 0, 0, (size_t) x_stride);
             } break;
             case GGML_TYPE_Q6_K: {
-                const dim3 grid((ne01 + 7) / 8, 1, 1);
+                const dim3 grid((ne01 + 7) / 8, (uint32_t) ne11, 1);
                 mul_mat_vec_q6k_repacked<false><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0);
+                    nullptr, nullptr, nullptr, 0, 0, 0,
+                    (uint32_t) ne01, 0, 0, (size_t) x_stride);
             } break;
             case GGML_TYPE_Q8_0: {
                 // large ne01: single-wave ROWS=1 blocks maximize the
@@ -1861,10 +1887,11 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                 // ne01=4096 stalls ~184 GB/s, ROWS=1 ~2x it). Small
                 // ne01: 4-wave ROWS=2 blocks (the K-quant matvec shape).
                 if (ne01 >= 4096) {
-                    const dim3 grid(ne01, 1, 1);
+                    const dim3 grid(ne01, (uint32_t) ne11, 1);
                     mul_mat_vec_q8_0_repacked<1, 1, false><<<grid, 64, 0, stream>>>(
                         w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                        nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0);
+                        nullptr, nullptr, nullptr, 0, 0, 0,
+                        (uint32_t) ne01, 0, 0, (size_t) x_stride);
                 } else {
                     // 4-wave ROWS=2 with half-sub-block work units is the
                     // best of the swept variants (gfx906, 0.8B-Q8_0 tg128:
@@ -1872,10 +1899,11 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                     // 219.9 ROWS=4, 214.2 quarter units; canonical mmvq
                     // is 238.0 — the residual ~3% is why Q8_0 stays
                     // behind its own env gate)
-                    const dim3 grid((ne01 + 7) / 8, 1, 1);
+                    const dim3 grid((ne01 + 7) / 8, (uint32_t) ne11, 1);
                     mul_mat_vec_q8_0_repacked<2, 4, false><<<grid, 256, 0, stream>>>(
                         w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                        nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0);
+                        nullptr, nullptr, nullptr, 0, 0, 0,
+                        (uint32_t) ne01, 0, 0, (size_t) x_stride);
                 }
             } break;
             default: GGML_ABORT("unsupported repack type");
