@@ -3586,6 +3586,148 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
 #endif // defined(GGML_USE_HIP) && defined(GCN)
 }
 
+// Dense prefill GEMM with the activations in SGPRs: a wave serves 8 tokens, a lane 2 weight rows, and
+// v_dot4 takes the (wave-uniform) activation words from scalar loads, so only the weights go through LDS.
+#define GEMM_SG_TM   2
+#define GEMM_SG_KB   4
+#define GEMM_SG_TN   8
+#define GEMM_SG_WG   512
+#define GEMM_SG_ROWS (64 * GEMM_SG_TM)
+#define GEMM_SG_TOKS (GEMM_SG_TN * GEMM_SG_WG / 64)
+
+#if defined(GGML_USE_HIP) && defined(GCN)
+typedef const __attribute__((address_space(4))) int * gemm_sg_sptr;
+
+// a * f16(low half of s)
+static __device__ __forceinline__ float gemm_sg_mul_lo(const float a, const int s) {
+    float r;
+    asm("v_fma_mix_f32 %0, %1, %2, 0 op_sel_hi:[0,1,0]" : "=v"(r) : "v"(a), "s"(s));
+    return r;
+}
+// c - a * f16(high half of s)
+static __device__ __forceinline__ float gemm_sg_nmadd_hi(const float a, const int s, const float c) {
+    float r;
+    asm("v_fma_mix_f32 %0, -%1, %2, %3 op_sel:[0,1,0] op_sel_hi:[0,1,0]" : "=v"(r) : "v"(a), "s"(s), "v"(c));
+    return r;
+}
+#endif // defined(GGML_USE_HIP) && defined(GCN)
+
+// n_tok is a multiple of GEMM_SG_TOKS, ne0 a multiple of 32 * GEMM_SG_KB
+template <ggml_type type>
+#if defined(GGML_USE_HIP) && defined(GCN)
+__attribute__((amdgpu_waves_per_eu(4, 4), amdgpu_num_vgpr(64)))
+#endif
+static __global__ void __launch_bounds__(GEMM_SG_WG) mmq_gemm_repacked_sgpr(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq, float * __restrict__ y,
+        const uint32_t ne0, const uint32_t ne1, const uint32_t n_tok, const uint32_t x_stride) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    static_assert(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0, "unsupported type");
+    static_assert(GEMM_SG_ROWS * GEMM_SG_KB == GEMM_SG_WG, "one sub-block per thread");
+    static_assert(sizeof(block_q8_1) == 36, "9 words per activation block");
+    __shared__ int4   sW [GEMM_SG_ROWS][2 * GEMM_SG_KB + 1]; // +1: no bank conflicts between rows
+    __shared__ float2 sWs[GEMM_SG_KB][GEMM_SG_ROWS];         // (scale, min)
+
+    const int t    = threadIdx.x;
+    const int lane = t & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(t >> 6);
+
+    // token tiles vary fastest, so that the resident workgroups share weight rows
+    const uint32_t gy   = n_tok / GEMM_SG_TOKS;
+    const uint32_t row0 = (blockIdx.x / gy) * GEMM_SG_ROWS;
+    const uint32_t tok0 = (blockIdx.x % gy) * GEMM_SG_TOKS + wave * GEMM_SG_TN;
+
+    const uint32_t n_sub = ne0 >> 5;
+    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+
+    const int      lr   = t / GEMM_SG_KB;
+    const int      lk   = t % GEMM_SG_KB;
+    const uint32_t wrow = min(row0 + lr, ne1 - 1);
+
+    const gemm_sg_sptr xs = (gemm_sg_sptr) (uintptr_t) (xq + (size_t) tok0 * x_stride);
+
+    float acc[GEMM_SG_TM][GEMM_SG_TN] = {};
+
+    for (uint32_t sb0 = 0; sb0 < n_sub; sb0 += GEMM_SG_KB) {
+        const size_t idx = (size_t) wrow * nsp + sb0 + lk;
+        if constexpr (type == GGML_TYPE_Q4_K) {
+            const uint8_t * sp = wbase + (size_t) ne1 * nsp * 16;
+            const uint4     n  = reinterpret_cast<const uint4 *>(wbase)[idx];
+            const uint32_t  sm = reinterpret_cast<const uint16_t *>(sp)[idx];
+            const uint32_t  dd = reinterpret_cast<const uint32_t *>(sp + (size_t) ne1 * nsp * 2)[(size_t) wrow * (n_sub >> 3) + ((sb0 + lk) >> 3)];
+            const uint32_t  m  = 0x0F0F0F0Fu;
+            const uint16_t  d_bits    = (uint16_t) (dd & 0xFFFFu);
+            const uint16_t  dmin_bits = (uint16_t) (dd >> 16);
+            sW[lr][2 * lk + 0] = make_int4( n.x       & m,  n.y       & m,  n.z       & m,  n.w       & m);
+            sW[lr][2 * lk + 1] = make_int4((n.x >> 4) & m, (n.y >> 4) & m, (n.z >> 4) & m, (n.w >> 4) & m);
+            sWs[lk][lr] = make_float2(
+                __half2float(*reinterpret_cast<const __half *>(&d_bits))    * (float) (sm & 0xFFu),
+                __half2float(*reinterpret_cast<const __half *>(&dmin_bits)) * (float) (sm >> 8));
+        } else {
+            const int4 *   q = reinterpret_cast<const int4 *>(wbase) + 2 * idx;
+            const uint16_t d_bits = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32)[idx];
+            const int4 q0 = q[0];
+            const int4 q1 = q[1];
+            sW[lr][2 * lk + 0] = q0;
+            sW[lr][2 * lk + 1] = q1;
+            sWs[lk][lr] = make_float2(__half2float(*reinterpret_cast<const __half *>(&d_bits)), 0.0f);
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int b = 0; b < GEMM_SG_KB; b++) {
+            int x[GEMM_SG_TN][9]; // scales, then 32 x int8
+#pragma unroll
+            for (int j = 0; j < GEMM_SG_TN; j++) {
+                const gemm_sg_sptr p = xs + (j * x_stride + sb0 + b) * 9;
+#pragma unroll
+                for (int u = 0; u < 9; u++) {
+                    x[j][u] = p[u];
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < GEMM_SG_TM; i++) {
+                const int4   w0 = sW[lane + 64 * i][2 * b + 0];
+                const int4   w1 = sW[lane + 64 * i][2 * b + 1];
+                const float2 s  = sWs[b][lane + 64 * i];
+#pragma unroll
+                for (int j = 0; j < GEMM_SG_TN; j++) {
+                    int idot = 0;
+                    idot = ggml_cuda_dp4a(w0.x, x[j][1], idot);
+                    idot = ggml_cuda_dp4a(w0.y, x[j][2], idot);
+                    idot = ggml_cuda_dp4a(w0.z, x[j][3], idot);
+                    idot = ggml_cuda_dp4a(w0.w, x[j][4], idot);
+                    idot = ggml_cuda_dp4a(w1.x, x[j][5], idot);
+                    idot = ggml_cuda_dp4a(w1.y, x[j][6], idot);
+                    idot = ggml_cuda_dp4a(w1.z, x[j][7], idot);
+                    idot = ggml_cuda_dp4a(w1.w, x[j][8], idot);
+                    float a = acc[i][j];
+                    if constexpr (type == GGML_TYPE_Q4_K) {
+                        a = gemm_sg_nmadd_hi(s.y, x[j][0], a);
+                    }
+                    acc[i][j] = fmaf(gemm_sg_mul_lo(s.x, x[j][0]), (float) idot, a);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < GEMM_SG_TM; i++) {
+        const uint32_t row = row0 + lane + 64 * i;
+        if (row >= ne1) {
+            continue;
+        }
+#pragma unroll
+        for (int j = 0; j < GEMM_SG_TN; j++) {
+            y[(size_t) (tok0 + j) * ne1 + row] = acc[i][j];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, n_tok, x_stride);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(GCN)
+}
+
 // MMQ on the nibble + fp16 scale planes (Q4_0 and the IQ4 family): the Q5_1 tile with the weights
 // decoded to signed int8 once at LDS staging (sub8 or the codebook) and one float scale per
 // (row, sub-block). Dense only.
@@ -5372,6 +5514,26 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                 }
             } break;
             default: GGML_ABORT("unsupported repack type");
+        }
+        return;
+    }
+
+    // whole 64-token tiles of large matrices: scalar-activation GEMM; the rest of the columns goes the usual way
+    static const bool no_sgpr = getenv("GGML_CUDA_NO_GEMM_SGPR") != nullptr;
+    if (!no_sgpr && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q8_0) &&
+            ne11 >= GEMM_SG_TOKS && ne01 >= 1024 && ne00 % (32 * GEMM_SG_KB) == 0) {
+        const int64_t n_full = ne11 - ne11 % GEMM_SG_TOKS;
+        const dim3 grid(((ne01 + GEMM_SG_ROWS - 1) / GEMM_SG_ROWS) * (n_full / GEMM_SG_TOKS));
+        if (src0->type == GGML_TYPE_Q4_K) {
+            mmq_gemm_repacked_sgpr<GGML_TYPE_Q4_K><<<grid, GEMM_SG_WG, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_full, (uint32_t) x_stride);
+        } else {
+            mmq_gemm_repacked_sgpr<GGML_TYPE_Q8_0><<<grid, GEMM_SG_WG, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_full, (uint32_t) x_stride);
+        }
+        if (n_full < ne11) {
+            ggml_cuda_mul_mat_repacked_slice(ctx, src0, w, xq + n_full * x_stride, dst_d + n_full * ne01,
+                ne00, ne01, ne11 - n_full, x_stride, stream);
         }
         return;
     }
