@@ -2353,6 +2353,14 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return;
     }
 
+    // results of a CPU split (e.g. the token embeddings) are ready in host memory: stage them like the graph inputs,
+    // the synchronous copy waits for the work queued on the device and stalls the pipeline
+    if (ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+        !ggml_backend_sched_is_host_weight(input) &&
+        ggml_backend_sched_copy_input_async(sched, split_backend_id, input, input_cpy)) {
+        return;
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
