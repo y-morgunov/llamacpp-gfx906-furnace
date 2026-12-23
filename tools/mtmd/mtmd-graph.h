@@ -134,7 +134,7 @@ struct mtmd_graph {
             ffn_op_type type_op,
             int il) const;
 
-    ggml_tensor * build_attn(
+    virtual ggml_tensor * build_attn(
             ggml_tensor * wo,
             ggml_tensor * wo_b,
             ggml_tensor * q_cur,

@@ -925,23 +925,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 // pos-emb bilinear interp via resize_position_embeddings().
 
                 // --- sparse window grouping (pgrid x pgrid windows) ---
-                const int win = pgrid;
-                const int nwin_h = (grid_h + win - 1) / win;
-                const int nwin_w = (grid_w + win - 1) / win;
                 std::vector<int32_t> sp_perm; sp_perm.reserve(n_tok);
-                std::vector<int>     sp_slens;
-                for (int wy = 0; wy < nwin_h; wy++) {
-                    for (int wx = 0; wx < nwin_w; wx++) {
-                        int cnt = 0;
-                        for (int hh = 0; hh < win; hh++) {
-                            for (int ww = 0; ww < win; ww++) {
-                                const int gy = wy * win + hh;
-                                const int gx = wx * win + ww;
-                                if (gy < grid_h && gx < grid_w) { sp_perm.push_back(gy * grid_w + gx); cnt++; }
-                            }
-                        }
-                        if (cnt > 0) sp_slens.push_back(cnt);
-                    }
+                for (const auto & g : muse_glimmer_get_window_groups(grid_w, grid_h, pgrid)) {
+                    for (int wy = 0; wy < g.ny; wy++)
+                        for (int wx = 0; wx < g.nx; wx++)
+                            for (int y = 0; y < g.h; y++)
+                                for (int x = 0; x < g.w; x++)
+                                    sp_perm.push_back((g.y0 + wy * g.h + y) * grid_w + g.x0 + wx * g.w + x);
                 }
                 std::vector<int32_t> rpos_w(n_tok), rpos_h(n_tok), inv_perm(n_tok);
                 for (int i = 0; i < n_tok; i++) {
@@ -954,19 +944,6 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("muse_glimmer_inv_perm", inv_perm);
                 set_input_i32("muse_glimmer_pos_w",    rpos_w);
                 set_input_i32("muse_glimmer_pos_h",    rpos_h);
-
-                // block-diagonal window mask (permuted order)
-                std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
-                {
-                    int off = 0;
-                    for (int s : sp_slens) {
-                        for (int a = 0; a < s; a++)
-                            for (int b = 0; b < s; b++)
-                                sp_mask[(size_t) (off + a) * n_tok + (off + b)] = 0.0f;
-                        off += s;
-                    }
-                }
-                set_input_attn_mask(sp_mask);
 
                 // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
                 const int pf = imgs.is_video ? hparams.video_pool_factor : 1;

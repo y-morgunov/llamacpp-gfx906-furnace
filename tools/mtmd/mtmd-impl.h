@@ -1015,6 +1015,24 @@ struct dsv4_block_layout {
     int pad_last; // trailing pads
     int n_out;    // total block size, including lead pads and the start/end sentinels
 };
+// Muse Glimmer sparse attention: windows of the patch grid, grouped by size so that each group is one attention batch
+struct muse_glimmer_window_group {
+    int x0, y0;     // first patch
+    int nx, ny;     // number of windows
+    int w, h;       // window size
+};
+
+static inline std::vector<muse_glimmer_window_group> muse_glimmer_get_window_groups(int grid_w, int grid_h, int win) {
+    const int fx = grid_w / win, rx = grid_w % win;
+    const int fy = grid_h / win, ry = grid_h % win;
+    std::vector<muse_glimmer_window_group> out;
+    if (fx && fy) { out.push_back({0,        0,        fx, fy, win, win}); }
+    if (rx && fy) { out.push_back({fx * win, 0,        1,  fy, rx,  win}); }
+    if (fx && ry) { out.push_back({0,        fy * win, fx, 1,  win, ry }); }
+    if (rx && ry) { out.push_back({fx * win, fy * win, 1,  1,  rx,  ry }); }
+    return out;
+}
+
 static inline dsv4_block_layout dsv4_get_block_layout(int n_llm_w, int n_llm_h, int lead_pad) {
     dsv4_block_layout bl;
     bl.rows     = n_llm_h + (n_llm_h % 2);

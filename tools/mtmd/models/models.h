@@ -1040,6 +1040,9 @@ struct mtmd_graph_muse_glimmer : mtmd_graph {
     mtmd_graph_muse_glimmer(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
     ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
+    // sparse layers attend within each window
+    ggml_tensor * build_attn(ggml_tensor * wo, ggml_tensor * wo_b, ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
+        ggml_tensor * kq_mask, float kq_scale, int il, ggml_tensor * sinks = nullptr) const override;
 };
 
 struct mtmd_graph_inkling2v : mtmd_graph {

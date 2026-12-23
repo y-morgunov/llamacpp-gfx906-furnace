@@ -6,6 +6,33 @@ ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x
     return cur;
 }
 
+ggml_tensor * mtmd_graph_muse_glimmer::build_attn(
+        ggml_tensor * wo, ggml_tensor * wo_b,
+        ggml_tensor * q_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
+        ggml_tensor * kq_mask, float kq_scale, int il, ggml_tensor * sinks) const {
+    const bool is_global = il == n_layer - 1 || (il + 1) % hparams.muse_glimmer_sparse_factor == 0;
+    if (is_global) {
+        return mtmd_graph::build_attn(wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kq_scale, il, sinks);
+    }
+
+    const int win = (int) std::sqrt(model.position_embeddings->ne[1]);
+    ggml_tensor * out = nullptr;
+    int64_t off = 0;
+    for (const auto & g : muse_glimmer_get_window_groups(n_patches_x, n_patches_y, win)) {
+        const int64_t n = g.w * g.h;
+        const int64_t b = g.nx * g.ny;
+        auto part = [&](ggml_tensor * t) {
+            return ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], n, b, t->nb[1], t->nb[2], t->nb[2] * n, t->nb[2] * off);
+        };
+        ggml_tensor * cur = mtmd_graph::build_attn(nullptr, nullptr, part(q_cur), part(k_cur), part(v_cur), nullptr, kq_scale, il, sinks);
+        out = out ? ggml_concat(ctx0, out, cur, 1) : cur;
+        off += n * b;
+    }
+
+    out = build_mm(wo, out);
+    return wo_b ? ggml_add(ctx0, out, wo_b) : out;
+}
+
 // MuseGlimmer vision encoder: 50-layer ViT with 2D RoPE, sparse block-diagonal
 // window attention (every 4th + last layer global), pixel-shuffle downsample, then
 // adapter MLP + LLM's vision_projection.
@@ -16,12 +43,10 @@ ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x
 //   muse_glimmer_sp_perm  [n_tok] i32         : window grouping permutation (applied after ln_pre)
 //   muse_glimmer_inv_perm [n_tok] i32         : inverse of sp_perm (applied after blocks)
 //   muse_glimmer_ds_perm  [n_tok] i32         : pixel-shuffle gather (original order)
-//   attn_mask             [n_tok, n_tok] f32 (f16 with flash attn) : block-diagonal window mask (sparse layers)
 ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     GGML_ASSERT(n_batch == 1 || n_batch == 2);
 
     const int ds = hparams.n_merge;                      // pixel-shuffle downsample factor (2)
-    const int sf = hparams.muse_glimmer_sparse_factor;   // 4
     const int pf = img_batch->is_video ? hparams.video_pool_factor : 1;
     GGML_ASSERT(n_patches_x % (ds * pf) == 0 && n_patches_y % (ds * pf) == 0);
 
@@ -44,8 +69,6 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     ggml_tensor * sp_perm  = inp_i32("muse_glimmer_sp_perm",  n_tok);
     ggml_tensor * inv_perm = inp_i32("muse_glimmer_inv_perm", n_tok);
     ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_pooled);
-
-    ggml_tensor * sp_mask = build_inp_attn_mask(n_tok, n_tok);
 
     // patchify + bilinear-resized learned pos-emb
     const int n_per_side = (int) std::sqrt(model.position_embeddings->ne[1]);
@@ -85,23 +108,13 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     x = ggml_get_rows(ctx0, x, sp_perm);
     cb(x, "after_sp_perm", -1);
 
-    // per-layer mask: sparse layers get sp_mask, global layers (every sf-th and last) get none
-    std::vector<ggml_tensor *> attn_mask_layers(n_layer);
-    for (int il = 0; il < n_layer; ++il) {
-        const bool is_global = (il == n_layer - 1) || ((il + 1) % sf == 0);
-        attn_mask_layers[il] = is_global ? nullptr : sp_mask;
-    }
-
     // 2D RoPE: first half of head_dim uses width pos, second half uses height pos
     auto add_pos = [&](ggml_tensor * cur, const mtmd_layer &) {
         return build_rope_2d(ctx0, cur, pos_w, pos_h, rope_base, false);
     };
 
-    build_vit_opts opts;
-    opts.attn_mask_layers = std::move(attn_mask_layers);
-
     // pre_ln, per-layer transformer, post_ln (all inside build_vit); reference uses exact (erf) GELU
-    x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, opts);
+    x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos);
 
     // un-permute back to original raster grid order (post_ln is token-wise, so inv_perm commutes with it)
     x = ggml_get_rows(ctx0, x, inv_perm);
