@@ -4635,6 +4635,33 @@ static int ggml_cuda_graph_chunk_size() {
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
+#if defined(GGML_USE_HIP)
+// With AMD_DIRECT_DISPATCH=0 a HIP graph starts before the work already queued on the stream has finished: wait for it first.
+// GGML_CUDA_GRAPH_SYNC: 0 never, 1 before the launch, 2 before and after
+static int ggml_cuda_graph_sync_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_SYNC");
+        const char * d = getenv("AMD_DIRECT_DISPATCH");
+        return e != nullptr ? atoi(e) : (d != nullptr && atoi(d) == 0 ? 1 : 0);
+    }();
+    return mode;
+}
+#endif // defined(GGML_USE_HIP)
+
+static void ggml_cuda_graph_launch(cudaGraphExec_t instance, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_graph_sync_mode() > 0) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+#endif // defined(GGML_USE_HIP)
+    CUDA_CHECK(cudaGraphLaunch(instance, stream));
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_graph_sync_mode() > 1) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+#endif // defined(GGML_USE_HIP)
+}
+
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
@@ -4651,7 +4678,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
-    CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+    ggml_cuda_graph_launch(graph->instances[idx], cuda_ctx->stream());
 }
 #endif // USE_CUDA_GRAPH
 
@@ -9574,7 +9601,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
-            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+            ggml_cuda_graph_launch(instance, cuda_ctx->stream());
         }
 #else
         GGML_UNUSED(graph_key);
