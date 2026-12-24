@@ -1,4 +1,5 @@
 #include "moe-weighted-reduction.cuh"
+#include "gcn-moe.cuh"
 
 // gather: expert_scale holds one scale per expert, picked by scale_ids (the GET_ROWS of its REPEAT, elided)
 template <bool gather>
@@ -47,6 +48,9 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
                                           cudaStream_t  stream) {
+    if (expert_scale == nullptr && ggml_cuda_moe_reduce(experts, weights, dst, n_embd, n_tokens, n_expert_used, stream)) {
+        return;
+    }
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     if (scale_ids) {

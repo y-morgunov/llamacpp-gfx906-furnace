@@ -76,6 +76,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/gcn-prefill.cuh"
+#include "ggml-cuda/gcn-moe.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -7577,6 +7578,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return m.n_nodes - 1;
             }
             GGML_LOG_DEBUG("%s: n-gram convolution not fused, the output overlaps an input\n", __func__);
+        }
+    }
+
+    // gate, up, SiLU and down of an expert FFN in a prompt batch
+    if (no_concurrent && node->op == GGML_OP_MUL_MAT_ID) {
+        const int n = ggml_cuda_try_moe_ffn(*cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n - 1;
         }
     }
 
