@@ -1208,10 +1208,16 @@ static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, cons
 }
 
 // ---------------------------------------------------------------- full attention: own part of the selected cells
-// Block b owns the pools b, b + 60, ... The best ntop pools are found with three histograms of the scores (7 bits each).
+// Block b owns a pool of every 60. The best ntop pools are found with three histograms of the scores (7 bits each).
 
 #define Q4_MAXP 2048                        // pools of a block
 #define Q4_MAXC 512                         // selected cells of a block
+
+// pool i of a block: every row of 60 is turned by another amount, or a text with a period would pile up on one block
+static __device__ __forceinline__ int q4_pool(int b, int i) {
+    const int h = (int) (((uint32_t) i*2654435769u) >> 26), p = b + (h >= Q4_NB ? h - Q4_NB : h);
+    return Q4_NB*i + (p >= Q4_NB ? p - Q4_NB : p);
+}
 
 static __device__ __forceinline__ uint32_t q4_ds_add(VM_L uint32_t * p, uint32_t v) {
     return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
@@ -1469,15 +1475,15 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
     }
     // own pools: visible or not
     const bool score = I.npool > I.ntop;
-    const int  n     = (I.npool - b + Q4_NB - 1)/Q4_NB;
+    const int  n     = (I.npool + Q4_NB - 1)/Q4_NB;
     VM_L uint32_t * const SC = W + 1024;
     {
         int k = 0;
         do {
-            const int i = t + 512*k, p = b + Q4_NB*i;
+            const int i = t + 512*k, p = q4_pool(b, i);
             if (i < n) {
-                const bool vis = ((const VM_G uint16_t *) I.pmask)[p] == 0;
-                const int  c   = ((const VM_G int32_t *) I.pcell)[p];
+                const bool vis = p < I.npool && ((const VM_G uint16_t *) I.pmask)[p] == 0;
+                const int  c   = p < I.npool ? ((const VM_G int32_t *) I.pcell)[p] : 0;
                 SC[i] = vis ? (uint32_t) c : 0xFFFFFFFFu;
             }
             k++;
@@ -1511,7 +1517,7 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
 #pragma unroll
     for (int k = 0; k < 4; k++) {
         if (sel >> k & 1) {
-            const vm_u4 m = ((const VM_G vm_u4 *) I.pidx)[b + Q4_NB*(t + 512*k)];
+            const vm_u4 m = ((const VM_G vm_u4 *) I.pidx)[q4_pool(b, t + 512*k)];
             const uint32_t o = q4_ds_add(N, 4);
             if (o + 4 <= Q4_MAXC - 4) {
                 *(VM_L vm_u4 *) (CL + o) = m;

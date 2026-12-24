@@ -1610,7 +1610,7 @@ struct ggml_cuda_repack_route_cache {
     static constexpr int N_GQ = 4;
     gq_entry   gqc[N_GQ];
     int        gqc_next = 0;
-    uint32_t * gq_cnt   = nullptr;
+    std::shared_ptr<void> gq_state; // of repack-gcn.cu
 
     std::vector<void *> retired;
 };

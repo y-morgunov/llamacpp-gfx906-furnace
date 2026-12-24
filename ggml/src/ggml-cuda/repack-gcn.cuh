@@ -100,3 +100,4 @@ void   ggml_cuda_repack_host_for_test(ggml_type type, const void * src, void * d
 // dense Q8_0 products of prompt batches (gcn-gemm.cu)
 bool   ggml_cuda_gq_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 char * ggml_cuda_gq_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const ggml_tensor * producer);
+int    ggml_cuda_try_gq_hc(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

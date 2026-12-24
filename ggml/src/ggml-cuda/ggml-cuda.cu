@@ -1068,7 +1068,6 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (auto & e : repack_rc.gqc) {
         repack_rc.retired.push_back(e.buf);
     }
-    repack_rc.retired.push_back(repack_rc.gq_cnt);
     for (void * p : repack_rc.retired) {
         if (p != nullptr) {
             ggml_cuda_set_device(device);
@@ -4613,7 +4612,7 @@ static bool ggml_cuda_graph_debug_enabled() {
     return enabled;
 }
 
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+static bool ggml_cuda_graph_check_compability(const ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
@@ -4623,6 +4622,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        // the kernels of prompt batches keep state between launches; nothing is gained by a replay either
+        if (node->op == GGML_OP_MUL_MAT && ggml_cuda_gq_takes(ctx, node)) {
+            return false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -7706,6 +7710,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // hyper-connections between two blocks of a prompt batch
+    if (no_concurrent && (node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID))) {
+        const int n = ggml_cuda_try_gq_hc(*cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+
     // gate, up, SiLU and down of an expert FFN in a prompt batch
     if (no_concurrent && node->op == GGML_OP_MUL_MAT_ID) {
         const int n = ggml_cuda_try_moe_ffn(*cuda_ctx, cgraph, i);
@@ -9826,7 +9838,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
-        const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+        const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(*cuda_ctx, cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 

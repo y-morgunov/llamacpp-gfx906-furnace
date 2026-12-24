@@ -14,9 +14,28 @@ struct ggml_cuda_gq_args {
     int32_t         ng;     // groups
     int32_t         ns;     // stripes of 8 tokens
     int32_t         nt, nr; // token tiles, row groups
-#ifdef GQ_TRACE
-    uint64_t *      tr;
-#endif
+    // kernels of the hyper-connections
+    char *          yq;     // output in the format of x
+    float           scale;  // of the output
+    float *         w4;     // second copy of the last four rows [4, T]
+    const float *   p;      // streams [2048, 4, T]
+    const float *   nf;     // their norm factors [4, T]
+    const float *   gamma;  // [2048, 4]
+};
+
+struct ggml_cuda_gq_streams_args {
+    const float * x;        // output of the block [2048, T], nullptr if there is none
+    int64_t       sx;       // strides in floats
+    const float * r;        // streams before it [2048, 4, T]
+    int64_t       sr1, sr2;
+    float *       p;        // streams after it, contiguous; r without a block
+    const float * w;        // weights of the streams [4, T] before s_out*sigmoid(s_in*w)
+    int64_t       sw;
+    float         s_in, s_out, eps;
+    const float * gamma;    // [2048, 4]
+    float *       nf;       // norm factors [4, T]
+    char *        q;        // quantized norm*gamma*p
+    int32_t       T;
 };
 
 size_t ggml_cuda_gq_x_size(int64_t K, int64_t T);
@@ -26,3 +45,9 @@ void   ggml_cuda_gq_quantize(const float * v, int64_t s1, char * x, int64_t K, i
 void   ggml_cuda_gq_from_blocks(const block_q8_1 * b, int64_t bs, char * x, int64_t K, int64_t T, cudaStream_t stream);
 void   ggml_cuda_gq_gemm(const uint8_t * w, const char * x, float * y, float * part, uint32_t * cnt,
         int64_t K, int64_t R, int64_t T, cudaStream_t stream);
+
+// Hyper-connections between two blocks: streams += block, mixed = scale*sum over the streams of xn*sigmoid(up*silu(scale*down*xn)),
+// xn = gamma*rms_norm(streams). down has 256 + 4 rows, the last four of scale*down*xn go to lo [260, T] and to inject [4, T].
+size_t ggml_cuda_gq_hc_size(int64_t T);
+void   ggml_cuda_gq_hc(ggml_cuda_gq_streams_args s, const uint8_t * down, float * lo, float * inject, const uint8_t * up, float * mixed,
+        char * mixed_q, float scale, char * scratch, uint32_t * cnt, cudaStream_t stream);
