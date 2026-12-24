@@ -75,6 +75,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/gcn-prefill.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -7563,6 +7564,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n = ggml_cuda_try_conv_step_fusion(*cuda_ctx, cgraph, i);
         if (n >= 0) {
             return n;
+        }
+    }
+
+    if (no_concurrent && node->op == GGML_OP_IM2COL) {
+        static const bool no_ple_conv = getenv("GGML_CUDA_NO_PLE_CONV") != nullptr;
+        ggml_cuda_ple_conv m;
+        if (!no_ple_conv && ggml_cuda_info().devices[cuda_ctx->device].warp_size == 64 && ggml_cuda_match_ple_conv(cgraph, i, m)) {
+            const int out_idx = i + m.n_nodes - 1;
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, m.n_nodes, &out_idx, 1)) {
+                ggml_cuda_op_ple_conv(*cuda_ctx, m);
+                return m.n_nodes - 1;
+            }
+            GGML_LOG_DEBUG("%s: n-gram convolution not fused, the output overlaps an input\n", __func__);
         }
     }
 

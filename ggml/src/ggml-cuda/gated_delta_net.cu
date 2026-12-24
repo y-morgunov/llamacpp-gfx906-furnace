@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gcn-prefill.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ssm-conv.cuh"
@@ -577,6 +578,13 @@ static void launch_gated_delta_net(
     static const int cpw_max_t = getenv("GGML_CUDA_GDN_CPW_MAXT") ? atoi(getenv("GGML_CUDA_GDN_CPW_MAXT")) : 4;
     if constexpr (!KDA) {
         if (!replay && S_v == GDN_LDS_HD && n_tokens > std::max(cpw_max_t, 1) && warp_size == 64) {
+            if constexpr (!keep_rs_t) {
+                const ggml_cuda_gdn_reg_args args = { q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, state_rows, state_row_stride, H, n_tokens,
+                    sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale };
+                if (ggml_cuda_gdn_reg(args, n_seqs, stream)) {
+                    return;
+                }
+            }
             constexpr int cols = 16; // 8: 1.3x slower (7.1 vs 5.6 ms at 2048 tokens, 48 heads)
             const dim3 grid(H, n_seqs, GDN_LDS_HD / cols);
             gated_delta_net_lds_wave64<cols, keep_rs_t><<<grid, 64, 0, stream>>>(
