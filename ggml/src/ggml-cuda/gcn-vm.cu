@@ -100,7 +100,11 @@ struct vm_out {
     uint64_t            p; // where the program leaves it
 };
 
+struct v2_prog;
+
 struct vm_prog {
+    ~vm_prog();
+    std::unique_ptr<v2_prog> v2;           // dataflow version instead of the fields below
     int      owner   = 0;
     int      ncards  = 1;                  // 1: no exchange
     int      slot    = 0;
@@ -231,6 +235,8 @@ static vm_group * vm_get_group(int owner, std::vector<const ggml_tensor *> ts, i
     return &S.groups.emplace(ts[0]->data, g).first->second;
 }
 
+static bool v2_free_range(const uint8_t * b, size_t size);
+
 void ggml_cuda_vm_free_range(const void * base, size_t size) {
     vm_state & S = g_vm;
     std::lock_guard<std::mutex> lock(S.mu);
@@ -249,6 +255,9 @@ void ggml_cuda_vm_free_range(const void * base, size_t size) {
         } else {
             ++it;
         }
+    }
+    if (v2_free_range(b, size)) {
+        S.cache.clear();
     }
 }
 
@@ -615,6 +624,10 @@ static bool vm_build_glimmer(vm_builder & B, vm_cursor & C, std::vector<vm_out> 
     return !B.fail;
 }
 
+#include "gcn-vm2-host.h"
+
+vm_prog::~vm_prog() = default;
+
 static std::unique_ptr<vm_prog> vm_build(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int ncards) {
     vm_cursor C;
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -636,6 +649,18 @@ static std::unique_ptr<vm_prog> vm_build(ggml_backend_cuda_context & ctx, const 
     }
     vm_state & S = g_vm;
     auto P = std::make_unique<vm_prog>();
+    if (ncards == V2_CARDS && S.ncards == V2_CARDS) {
+        P->owner = ctx.device;
+        P->slot  = S.slot;
+        P->v2    = v2_compile(ctx.device, P->slot, C, P->outs);
+        if (!P->v2) {
+            return nullptr;
+        }
+        S.slot = (S.slot + 1) % VM_SLOTS;
+        S.cache.erase(S.slot_uid[P->slot]);
+        S.slot_uid[P->slot] = cgraph->uid;
+        return P;
+    }
     vm_builder B;
     B.owner = ctx.device;
     B.nc    = std::min(ncards, S.ncards);
@@ -676,7 +701,13 @@ static void vm_launch(ggml_backend_cuda_context & ctx, const vm_prog & P) {
     CUDA_CHECK(hipEventRecord(O.ev_in, ctx.stream()));
     CUDA_CHECK(hipStreamWaitEvent(O.stream, O.ev_in, 0));
     static const bool prof = vm_env("GGML_CUDA_VM_PROF", 0) != 0;
-    for (int i = 0; i < P.ncards; i++) {
+    for (int i = 0; i < V2_CARDS && P.v2; i++) {
+        v2_launch((P.owner + i) % V2_CARDS, P.slot, *P.v2);
+    }
+    if (P.v2) {
+        g_v2.tok += P.v2->tok;
+    }
+    for (int i = 0; i < P.ncards && !P.v2; i++) {
         const int c = P.ncards == 1 ? P.owner : (P.owner + i) % P.ncards;
         vm_card & D = S.card[c];
         vm_args A;
@@ -838,7 +869,7 @@ bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context & ctx, const ggml_cgra
     }
     vm_launch(ctx, *it->second);
     static int nprof = vm_env("GGML_CUDA_VM_PROF", 0);
-    if (nprof > 0 && --nprof < 4) {
+    if (nprof > 0 && !it->second->v2 && --nprof < 4) {
         vm_print_prof(*it->second);
     }
     if (check > 0) {
