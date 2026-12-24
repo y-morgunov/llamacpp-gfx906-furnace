@@ -1,58 +1,12 @@
 #include "gcn-moe.cuh"
+#include "gcn-q8.cuh"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "repack-gcn.cuh"
 #include "unary.cuh"
 
-#include <type_traits>
 #define MOE_GW 2 // waves of a group
 #define MOE_PF 8 // tokens of a prefetch block
-
-#if defined(GGML_USE_HIP) && defined(GCN)
-#define MOE_INL __attribute__((always_inline))
-typedef int moe_i4   __attribute__((ext_vector_type(4)));
-typedef int moe_i4u2 __attribute__((ext_vector_type(4), aligned(2)));
-typedef int moe_i16  __attribute__((ext_vector_type(16), aligned(4)));
-typedef int moe_i2   __attribute__((ext_vector_type(2), aligned(4)));
-typedef const __attribute__((address_space(4))) char * moe_sptr; // scalar loads
-typedef const __attribute__((address_space(1))) char * moe_gptr;
-
-template <typename T>
-static __device__ __forceinline__ T moe_sload(const moe_sptr p) {
-    return *(const __attribute__((address_space(4))) T *) p;
-}
-
-static __device__ __forceinline__ uint32_t moe_exscan(uint32_t x) { // exclusive prefix sum over a wave
-    const int lane = threadIdx.x & 63;
-    uint32_t s = ggml_cuda_shfl_up(x, 1, 64);
-    s = lane >= 1 ? s : 0;
-#pragma unroll
-    for (int o = 1; o < 64; o <<= 1) {
-        const uint32_t u = ggml_cuda_shfl_up(s, o, 64);
-        s += lane >= o ? u : 0;
-    }
-    return s;
-}
-
-// bytes of the four lanes of a quad in one word, the same in each lane
-static __device__ __forceinline__ uint32_t moe_pack_quad(const int q) {
-    uint32_t w = ((uint32_t) q & 255u) << (8*(threadIdx.x & 3));
-    w |= (uint32_t) __builtin_amdgcn_update_dpp((int) w, (int) w, 0xB1, 0xF, 0xF, true);
-    w |= (uint32_t) __builtin_amdgcn_update_dpp((int) w, (int) w, 0x4E, 0xF, 0xF, true);
-    return w;
-}
-
-// arithmetic of quantize_q8_1 for 64 values, one per lane; returns the packed word, dd gets both fp16 scales
-static __device__ __forceinline__ uint32_t moe_quant64(const float v, uint32_t & dd) {
-    const float  amax = warp_reduce_max<32>(fabsf(v));
-    const float  d    = amax / 127.0f;
-    const int8_t q    = amax == 0.0f ? 0 : roundf(v / d);
-    const __half h    = __float2half(d);
-    const int    hb   = *reinterpret_cast<const uint16_t *>(&h);
-    dd = (uint32_t) __builtin_amdgcn_readlane(hb, 0) | ((uint32_t) __builtin_amdgcn_readlane(hb, 32) << 16);
-    return moe_pack_quad(q);
-}
-#endif // defined(GGML_USE_HIP) && defined(GCN)
 
 // counting sort of the assignments by expert, tiles of up to MOE_TN tokens sorted by size; one workgroup
 static __global__ void __launch_bounds__(MOE_NEXP) moe_route(const ggml_cuda_moe_args a) {
@@ -151,49 +105,6 @@ static __global__ void __launch_bounds__(256) moe_quant_scatter(const ggml_cuda_
 #endif
 }
 
-#if defined(GGML_USE_HIP) && defined(GCN)
-// fp16 scales of a weight row and of an activation row: a(half) * s(half), exact in fp32
-static __device__ __forceinline__ float moe_mul_lo(const uint32_t a, const int s) {
-    float r;
-    asm("v_fma_mix_f32 %0, %1, %2, 0 op_sel_hi:[1,1,0]" : "=v"(r) : "v"(a), "s"(s));
-    return r;
-}
-static __device__ __forceinline__ float moe_mul_hi(const uint32_t a, const int s) {
-    float r;
-    asm("v_fma_mix_f32 %0, %1, %2, 0 op_sel:[1,1,0] op_sel_hi:[1,1,0]" : "=v"(r) : "v"(a), "s"(s));
-    return r;
-}
-// a value the compiler knows nothing about: keeps it from hoisting the work of later tokens into the first block
-#define MOE_OPAQUE(x) asm volatile("" : "+s"(x))
-
-// f(0), f(1) .. f(N - 1) while the index is below n; unrolled by the front end, the arrays stay in registers
-template <int I, int N, typename F>
-static __device__ __forceinline__ void moe_for(int n, F & f) {
-    if constexpr (I < N) {
-        if (I < n) {
-            f(std::integral_constant<int, I>{});
-            MOE_OPAQUE(n);
-            moe_for<I + 1, N>(n, f);
-        }
-    }
-}
-// two sub-blocks of 32 weights of the row of a lane with those of one token
-static __device__ __forceinline__ float moe_mac(float acc, const moe_i4 * w, const uint32_t dw, const moe_i16 x, const int dx) {
-    int i0 = 0, i1 = 0;
-#pragma unroll
-    for (int k = 0; k < 8; k++) {
-        i0 = ggml_cuda_dp4a(w[k >> 2][k & 3], x[k], i0);
-    }
-#pragma unroll
-    for (int k = 8; k < 16; k++) {
-        i1 = ggml_cuda_dp4a(w[k >> 2][k & 3], x[k], i1);
-    }
-    acc = fmaf(moe_mul_lo(dw, dx), (float) i0, acc);
-    acc = fmaf(moe_mul_hi(dw, dx), (float) i1, acc);
-    return acc;
-}
-#endif // defined(GGML_USE_HIP) && defined(GCN)
-
 // A wave runs 64 weight rows (one per lane, the weights straight from memory) against up to MOE_TN tokens, whose
 // activations come from scalar loads. gate/up: two waves, one per matrix, 64 rows; they swap half of the sums at the
 // end and write the quantized SiLU(gate)*up. down: one wave, 4 x 64 rows one after another.
@@ -281,18 +192,19 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(6
         moe_sptr xd = db + (size_t) (s%KS*ds*4);
 
         // the activations of the next two tokens load while a pair is computed; an odd last pair reads a neighbour
-        moe_i16 x0 = moe_sload<moe_i16>(xq), x1 = moe_sload<moe_i16>(xq + XS);
-        moe_i2  d  = moe_sload<moe_i2>(xd);
+        moe_i16 x0 = moe_sload_now<moe_i16>(xq), x1 = moe_sload_now<moe_i16>(xq + XS);
+        moe_i2  d  = moe_sload_now<moe_i2>(xd);
         auto pair = [&](auto I) MOE_INL {
             constexpr int j = 2*decltype(I)::value;
-            MOE_OPAQUE(xq);
+            MOE_AFTER(xq, x0, x1, d);
             MOE_OPAQUE(xd);
             if constexpr (j%MOE_PF == 0) {
                 asm volatile("" :: "v"(pf));
                 pf = prefetch(j + MOE_PF < cnt ? s%KS*64 + (j + MOE_PF)*XS : (s + 1)%KS*64);
             }
-            const moe_i16 y0 = moe_sload<moe_i16>(xq + (j + 2)*XS), y1 = moe_sload<moe_i16>(xq + (j + 3)*XS);
-            const moe_i2  e  = moe_sload<moe_i2>(xd + (j + 2)*4);
+            const moe_i16 y0 = moe_sload_now<moe_i16>(xq + (j + 2)*XS), y1 = moe_sload_now<moe_i16>(xq + (j + 3)*XS);
+            const moe_i2  e  = moe_sload_now<moe_i2>(xd + (j + 2)*4);
+            __builtin_amdgcn_sched_barrier(0); // or the loads sink below the products
             acc[j]     = moe_mac(acc[j],     w, dw, x0, d.x);
             acc[j + 1] = moe_mac(acc[j + 1], w, dw, x1, d.y);
             asm volatile("" : "+v"(acc[j]), "+v"(acc[j + 1])); // or the sums sink below the loop
