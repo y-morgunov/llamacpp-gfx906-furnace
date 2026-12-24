@@ -11,6 +11,19 @@
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
+// q8_1 of one value per lane, 32 consecutive lanes form a block, i is the flat index of the value.
+// The sum is taken over the quantized values: with the raw values the rounding errors no longer cancel in the min term.
+static __device__ __forceinline__ void ggml_cuda_emit_q8_1(block_q8_1 * y, const int64_t i, const float v) {
+    const float  amax = warp_reduce_max<QK8_1>(fabsf(v));
+    const float  d    = amax / 127.0f;
+    const int8_t q    = amax == 0.0f ? 0 : roundf(v / d);
+    const int    sum  = warp_reduce_sum<QK8_1>((int) q);
+    y[i / QK8_1].qs[i % QK8_1] = q;
+    if (i % QK8_1 == 0) {
+        y[i / QK8_1].ds = make_half2(d, d * sum);
+    }
+}
+
 void quantize_row_q8_1_cuda(
         const float * x, void * vy,
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,

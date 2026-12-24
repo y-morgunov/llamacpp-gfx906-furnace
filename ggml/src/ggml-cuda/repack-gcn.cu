@@ -2800,18 +2800,7 @@ static __global__ void __launch_bounds__(512) mul_mat_vec_q4k_repacked_glu16_q8(
     __syncthreads();
     const int t = threadIdx.x;
     if (t < QK8_1) {
-        const float xi = s_y[t];
-        float amax = fabsf(xi);
-        float sum  = xi;
-        amax = warp_reduce_max<QK8_1>(amax);
-        sum  = warp_reduce_sum<QK8_1>(sum);
-        const float  d = amax / 127.0f;
-        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-        block_q8_1 * b = yq + blockIdx.x;
-        b->qs[t] = q;
-        if (t == 0) {
-            b->ds = make_half2(d, sum);
-        }
+        ggml_cuda_emit_q8_1(yq + blockIdx.x, t, s_y[t]);
     }
     if (blockIdx.x == 0) {
         // the row padding blocks: quantize_q8_1 writes them as zeros
@@ -6724,16 +6713,7 @@ static __global__ void __launch_bounds__(256) hc_up_pre_f32(
 
     for (int i = t; i < HC_UP_K; i += blockDim.x) {
         const float v = ggml_cuda_op_silu_single(scale * lo[i] + bias);
-        float amax = fabsf(v);
-        float sum  = v;
-        amax = warp_reduce_max<QK8_1>(amax);
-        sum  = warp_reduce_sum<QK8_1>(sum);
-        const float  d = amax / 127.0f;
-        const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
-        aq[i / QK8_1].qs[i % QK8_1] = q;
-        if (i % QK8_1 == 0) {
-            aq[i / QK8_1].ds = make_half2(d, sum);
-        }
+        ggml_cuda_emit_q8_1(aq, i, v);
     }
     __syncthreads();
 
@@ -6775,16 +6755,7 @@ static __global__ void __launch_bounds__(256) hc_up_pre_f32(
         const float v = pre_scale * sum;
         dst[i0] = v;
         if (yq != nullptr) {
-            float amax = fabsf(v);
-            float bsum = v;
-            amax = warp_reduce_max<QK8_1>(amax);
-            bsum = warp_reduce_sum<QK8_1>(bsum);
-            const float  d = amax / 127.0f;
-            const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
-            yq[i0 / QK8_1].qs[i0 % QK8_1] = q;
-            if (i0 % QK8_1 == 0) {
-                yq[i0 / QK8_1].ds = make_half2(d, bsum);
-            }
+            ggml_cuda_emit_q8_1(yq, i0, v);
         }
     }
 #else

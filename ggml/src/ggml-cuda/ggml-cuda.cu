@@ -31,6 +31,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/gcn-vm.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
@@ -1089,6 +1090,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_vm_free_range(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -9631,6 +9633,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_vm_dump(*cuda_ctx, cgraph);
+    ggml_cuda_vm_cuts(*cuda_ctx, cgraph, [&] {
+        cuda_ctx->graph_gen++;
+        cuda_ctx->conv_store_pending.clear();
+        cuda_ctx->q8_1_cache.clear();
+        cuda_ctx->mmvq_multi_pending.clear();
+        ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, nullptr);
+    });
+    if (ggml_cuda_vm_graph_compute(*cuda_ctx, cgraph)) {
+        return GGML_STATUS_SUCCESS;
+    }
     cuda_ctx->graph_gen++; // invalidates the repack routing cache
     cuda_ctx->conv_store_pending.clear();
 
@@ -9694,6 +9707,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_vm_check(*cuda_ctx, cgraph);
 
     return GGML_STATUS_SUCCESS;
 }

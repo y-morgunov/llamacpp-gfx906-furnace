@@ -1,3 +1,4 @@
+#include "quantize.cuh"
 #include "scale.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
@@ -78,16 +79,7 @@ static __global__ void scale_silu_f32(const float * x, float * dst, const float 
         const float v = ggml_cuda_op_silu_single(scale * x[i] + bias);
         dst[i] = v;
         if (yq != nullptr) {
-            float amax = fabsf(v);
-            float sum  = v;
-            amax = warp_reduce_max<QK8_1>(amax);
-            sum  = warp_reduce_sum<QK8_1>(sum);
-            const float  d = amax / 127.0f;
-            const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
-            yq[i / QK8_1].qs[i % QK8_1] = q;
-            if (i % QK8_1 == 0) {
-                yq[i / QK8_1].ds = make_half2(d, sum);
-            }
+            ggml_cuda_emit_q8_1(yq, i, v);
         }
     }
 }
