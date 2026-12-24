@@ -2615,8 +2615,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // LLAMA_SINGLE_TOKEN_PASSES=n: batches of up to n tokens (several slots decoding) run one token per pass,
+    // which pays off when a backend has a fast path for single tokens
+    static const uint32_t n_single = getenv("LLAMA_SINGLE_TOKEN_PASSES") ? (uint32_t) atoi(getenv("LLAMA_SINGLE_TOKEN_PASSES")) : 0;
+    const uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : cparams.n_ubatch;
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
