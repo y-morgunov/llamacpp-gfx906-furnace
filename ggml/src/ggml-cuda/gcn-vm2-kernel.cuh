@@ -452,8 +452,8 @@ static __device__ __forceinline__ void v2_c_aout(const VM_C v2_cins & I, const v
     __builtin_amdgcn_buffer_wbinvl1();
     v2_stamp(pr ? pr + 0 : nullptr);
     if (t < 256) {
-        const uint64_t pm = I.p[3] + (uint64_t) ((kvh*NBH + (l32 < NBH ? l32 : 0))*16 + hh)*8;
-        const float mx = l32 < NBH ? ((const VM_G float *) pm)[0] : -1e30f, sm = l32 < NBH ? ((const VM_G float *) pm)[1] : 0.0f;
+        const uint64_t pm = I.p[3] + (uint64_t) ((kvh*NBH + (l32 < nb ? l32 : 0))*16 + hh)*8;
+        const float mx = l32 < nb ? ((const VM_G float *) pm)[0] : -1e30f, sm = l32 < nb ? ((const VM_G float *) pm)[1] : 0.0f;
         const float M  = v2_max32(mx), f = expf(mx - M), S = v2_sum32(f*sm);
         W[l32] = f;
         asm volatile("" ::: "memory");
