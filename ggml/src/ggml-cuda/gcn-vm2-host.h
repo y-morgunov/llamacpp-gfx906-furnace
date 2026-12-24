@@ -384,7 +384,8 @@ static void v2_launch(v2_prog & P) {
     if (P.slot < 0) {
         v2_upload(P);
     }
-    vm_gang(V2_CARDS, V2_NC + V2_NW, [&](int c, const vm_gate & gate) {
+    static const int cards[V2_CARDS] = { 0, 1, 2, 3 };
+    vm_gang(cards, V2_CARDS, V2_NC + V2_NW, [&](int c, const vm_gate & gate) {
         v2_args A;
         A.wprog = S.wp[c] + (size_t) P.slot*V2_MAXI;
         A.cprog = S.cp[c] + (size_t) P.slot*V2_MAXI;

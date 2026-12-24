@@ -1,0 +1,580 @@
+#pragma once
+
+// included by gcn-vm.cu: qwen4exp 35B-A3B, every card runs the layers of its split with one kernel, all are launched at once
+
+#include "gcn-vm4-kernel.cuh"
+
+#include "ggml-impl.h"
+
+static constexpr int    Q4_MAXL = 24;             // layers per split
+static constexpr size_t Q4_HOST = 2048*16;        // residual on its way to the next card, 4 values per chunk
+static constexpr int    Q4_DESC = Q4_MAXL + 2;    // descriptors of a program: layers, inputs, n-gram layer
+
+// host memory behind the residuals: token inputs as the cards last got them
+static constexpr size_t Q4_POOLS = Q4_NB*Q4_MAXP, Q4_H_EMB = 1u << 20, Q4_H_POOL = Q4_H_EMB + 65536; // cells, members, mask
+static_assert(Q4_HOST*VM_MAXC <= Q4_H_EMB && Q4_H_POOL + Q4_POOLS*22 <= VM_HOST);
+static_assert(sizeof(q4_inputs) <= sizeof(q4_layer) && sizeof(q4_ple) <= sizeof(q4_layer));
+
+struct q4_mem { // part of a tensor that the program changes
+    const ggml_tensor * t;
+    uint64_t            p;
+    size_t              size;
+    ggml_type           type;
+    bool                state; // the regular kernels start from the old value
+};
+
+struct q4_prog {
+    ~q4_prog();
+    std::vector<q4_layer> D;
+    q4_inputs I    = {};
+    struct { uint64_t pos, cell, vcell, icell, s_copy, tail, nidx, nrep, npos; } T = {}; // token inputs on the card: i32[4], 3 x i64, i32, i32[3], i32[4], i64, i32[4]
+    q4_ple    ple  = {};
+    q4_args   A    = {};
+    int       card = 0;
+    int       slot = -1;                          // place on the card, from the first launch on
+    uint64_t  launch = 0;                         // last launch, the pool arrays of the card are from it
+    std::vector<const ggml_tensor *> half;        // residual after every half of a layer
+    std::vector<q4_mem>              mem;
+};
+
+static struct q4_state {
+    uint8_t *  x[VM_MAXC]     = {};               // exchange areas
+    q4_layer * d[VM_MAXC]     = {}, * h[VM_MAXC] = {};
+    uint64_t * prof[VM_MAXC]  = {};
+    q4_prog *  slots[VM_MAXC][VM_SLOTS] = {};
+    int        next[VM_MAXC]  = {};
+    uint32_t   tok = 8;
+    uint64_t   launch = 0;                        // number of the last launch, regular graphs count too
+} g_q4;
+
+q4_prog::~q4_prog() {
+    if (slot >= 0) {
+        g_q4.slots[card][slot] = nullptr;
+    }
+}
+
+static bool q4_is_w(const ggml_tensor * t, int64_t K, int64_t M, int64_t n) {
+    return t->type == GGML_TYPE_Q8_0 && t->buffer && ggml_backend_buft_is_cuda_repack(t->buffer->buft) &&
+        t->ne[0] == K && t->ne[1] == M && t->ne[2] == n && t->ne[3] == 1;
+}
+
+static constexpr int Q4_U = 1 << 16; // unary ops
+
+// the layers of a split, one token
+static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
+    auto P = std::make_unique<q4_prog>();
+    P->card = card;
+    bool ok = true;
+#define Q4_REQ(x) do { if (!(x)) { if (vm_debug()) { fprintf(stderr, "gcn-vm4: node %zu (%s): %s\n", C.i, C.i < C.v.size() ? C.v[C.i]->name : "-", #x); } return nullptr; } } while (0)
+    auto take = [&](std::initializer_list<int> ops) {
+        std::vector<ggml_tensor *> r;
+        for (int op : ops) {
+            ggml_tensor * t = C.take(op & Q4_U ? GGML_OP_UNARY : (ggml_op) op);
+            if (t && (op & Q4_U) && ggml_get_unary_op(t) != (ggml_unary_op) (op & 0xFFFF)) {
+                C.ok = false;
+            }
+            r.push_back(t);
+        }
+        return r;
+    };
+    auto need = [&](bool x, const ggml_tensor * t) {
+        if (!x && ok && vm_debug()) {
+            fprintf(stderr, "gcn-vm4: unexpected %s (%s, %s, %lld x %lld x %lld)\n", t->name, ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+        }
+        ok = ok && x;
+        return (uint64_t) t->data;
+    };
+    auto W = [&](const ggml_tensor * t, int64_t K, int64_t M, int64_t n = 1) { return need(q4_is_w(t, K, M, n), t); };
+    auto F = [&](const ggml_tensor * t, ggml_type type, int64_t n) { return need(t->type == type && ggml_nelements(t) == n && ggml_is_contiguous(t), t); };
+    auto same = [&](uint64_t & a, const ggml_tensor * t) { a = need(a == 0 || a == (uint64_t) t->data, t); };
+    auto rope = [&](const ggml_tensor * r) {
+        const int32_t * s = (const int32_t *) r->op_params + 11;
+        need(ggml_get_op_params_i32(r, 1) == 64 && ggml_get_op_params_i32(r, 2) == GGML_ROPE_TYPE_IMROPE && vm_pf(r, 6) == 1.0f && vm_pf(r, 7) == 0.0f &&
+             vm_pf(r, 8) == 1.0f && s[0] == 11 && s[1] == 11 && s[2] == 10 && s[3] == 0 && ggml_get_op_params_i32(r, 15) == 0 && r->src[2] == nullptr, r);
+        P->I.theta = powf(vm_pf(r, 5), -2.0f/64);
+        return r->src[1];
+    };
+    constexpr int SILU = Q4_U | GGML_UNARY_OP_SILU, SIGM = Q4_U | GGML_UNARY_OP_SIGMOID;
+    constexpr ggml_type F32 = GGML_TYPE_F32;
+
+    uint64_t xd = 0; // residual
+    V.first = C.peek() == GGML_OP_REPEAT;
+    if (V.first) {
+        const auto n = take({ GGML_OP_REPEAT });
+        P->A.in   = F(n[0]->src[0], F32, 2048);
+        P->A.embd = 1;
+        xd = (uint64_t) n[0]->data;
+    }
+    float eps = 0.0f;
+    bool  ple = false;
+    for (int il = 0; ; il++) {
+        Q4_REQ(il < Q4_MAXL);
+        q4_layer L = {};
+        if (ple) { // the first part of the n-gram layer is in front of the shared expert of the previous layer
+            const auto n = take({ GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUM_ROWS, GGML_OP_SCALE, Q4_U | GGML_UNARY_OP_SGN, Q4_U | GGML_UNARY_OP_ABS,
+                GGML_OP_CLAMP, GGML_OP_SQRT, GGML_OP_MUL, SIGM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_IM2COL,
+                GGML_OP_MUL_MAT, GGML_OP_CONT, SILU, GGML_OP_ADD, GGML_OP_ADD });
+            Q4_REQ(C.ok);
+            P->ple.nq   = F(n[1]->src[1], F32, 8192);
+            P->ple.nc   = F(n[13]->src[1], F32, 8192);
+            P->ple.pd   = (uint64_t) n[15]->data;
+            P->ple.conv = F(n[17]->src[0], GGML_TYPE_F16, 4*8192);
+            P->mem.push_back({ n[15], P->ple.pd, 8192*36, F32, true });
+            Q4_REQ(ok && fabsf(vm_pf(n[4], 0)*sqrtf(2048.0f) - 1.0f) < 1e-6f && ggml_get_op_params_i32(n[16], 4) == 3 && vm_pf(n[7], 0) == 1e-6f &&
+                   ggml_nelements(n[15]) == 9*8192 && (uint64_t) n[21]->src[0]->data == xd);
+            L.kind |= Q4_K_PLE;
+            xd  = (uint64_t) n[21]->data;
+            ple = false;
+        }
+        for (int h = 0; h < 2; h++) {
+            {
+                if (il > 0 || h > 0 || V.first) {
+                    const auto n = take({ GGML_OP_RMS_NORM });
+                    Q4_REQ(C.ok && (uint64_t) n[0]->src[0]->data == xd && (eps == 0.0f || eps == vm_pf(n[0], 0)));
+                    eps = vm_pf(n[0], 0);
+                }
+                const auto n = take({ GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, SILU, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE });
+                Q4_REQ(C.ok);
+                if (il == 0 && h == 0 && !V.first) {
+                    V.in2 = (uint64_t) n[0]->src[0]->data;
+                }
+                L.hc[h].norm = F(n[0]->src[1], F32, 8192);
+                L.hc[h].down = W(n[1]->src[0], 8192, 260);
+                L.hc[h].up   = W(n[4]->src[0], 256, 8192);
+                Q4_REQ(ok && vm_pf(n[2], 0) == 0.25f && vm_pf(n[2], 1) == 0.0f && vm_pf(n[5], 0) == 0.25f);
+            }
+            if (h == 0 && C.peek() == GGML_OP_GET_ROWS) { // linear attention
+                const auto n = take({ GGML_OP_GET_ROWS, GGML_OP_MUL_MAT, GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, SILU, GGML_OP_GET_ROWS, GGML_OP_RMS_NORM, GGML_OP_SCALE,
+                    GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL_MAT, GGML_OP_ADD, Q4_U | GGML_UNARY_OP_SOFTPLUS, GGML_OP_MUL, SIGM, GGML_OP_GATED_DELTA_NET, GGML_OP_CPY,
+                    GGML_OP_RMS_NORM, GGML_OP_MUL, SIGM, GGML_OP_MUL, GGML_OP_MUL_MAT });
+                Q4_REQ(C.ok);
+                L.rs    = (uint64_t) n[0]->src[0]->data;
+                L.rd    = (uint64_t) n[3]->data;
+                L.ss    = (uint64_t) n[6]->src[0]->data;
+                L.sd    = (uint64_t) n[17]->data;
+                L.qkvz  = W(n[1]->src[0], 2048, 12288);
+                L.conv  = F(n[4]->src[1], F32, 4*8192);
+                L.ab    = W(n[11]->src[0], 2048, 64);
+                L.dt    = F(n[12]->src[1], F32, 32);
+                L.a     = F(n[14]->src[1], F32, 32);
+                L.onorm = F(n[19]->src[1], F32, 128);
+                L.out   = W(n[22]->src[0], 4096, 2048);
+                L.eps_l2 = vm_pf(n[7], 0);
+                L.l2     = vm_pf(n[8], 0);
+                same(P->T.s_copy, n[0]->src[1]);
+                same(P->T.s_copy, n[6]->src[1]);
+                Q4_REQ(ok && ggml_nelements(n[0]) == 24576 && ggml_nelements(n[3]) == 24576 && ggml_nelements(n[6]) == 524288 && ggml_nelements(n[17]) == 524288);
+                Q4_REQ(n[0]->src[0]->nb[1] == 24576*4 && n[6]->src[0]->nb[1] == 524288*4 && ggml_get_op_params_i32(n[16], 0) == 1);
+                eps = eps == 0.0f ? vm_pf(n[18], 0) : eps;
+                Q4_REQ(vm_pf(n[9], 0) == L.eps_l2 && vm_pf(n[10], 0) == L.l2 && vm_pf(n[18], 0) == eps);
+                P->mem.push_back({ n[3],  L.rd, 24576*4,  F32, true });
+                P->mem.push_back({ n[17], L.sd, 524288*4, F32, true });
+            } else if (h == 0) { // full attention over the best pools of 4 cells
+                const auto n = take({ GGML_OP_MUL_MAT, GGML_OP_FILL, GGML_OP_CONCAT, GGML_OP_SET_ROWS, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_SCALE,
+                    GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_SET_ROWS });
+                Q4_REQ(C.ok);
+                const auto q = take({ GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE,
+                    GGML_OP_SET_ROWS, GGML_OP_SET_ROWS });
+                Q4_REQ(C.ok);
+                const auto s = take({ GGML_OP_FILL, GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_GET_ROWS, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K,
+                    GGML_OP_TOP_K_MASK, GGML_OP_FLASH_ATTN_EXT, GGML_OP_CONT, SIGM, GGML_OP_MUL, GGML_OP_MUL_MAT });
+                Q4_REQ(C.ok);
+                const ggml_tensor * fa = s[10], * K = fa->src[1], * Vv = fa->src[2];
+                L.kind |= Q4_K_ATTN;
+                L.ik  = F(n[0]->src[0],  GGML_TYPE_BF16, 2048*128);
+                L.ikn = F(n[11]->src[1], F32, 128);
+                L.wq  = W(q[0]->src[0],  2048, 8192);
+                L.qn  = F(q[2]->src[1],  F32, 256);
+                L.wv  = W(q[4]->src[0],  2048, 512);
+                L.wk  = W(q[5]->src[0],  2048, 512);
+                L.kn  = F(q[7]->src[1],  F32, 256);
+                L.iq  = F(s[1]->src[0],  GGML_TYPE_BF16, 2048*512);
+                L.iqn = F(s[3]->src[1],  F32, 128);
+                L.out = W(s[14]->src[0], 4096, 2048);
+                L.kc  = (uint64_t) q[9]->data;
+                L.vc  = (uint64_t) q[10]->data;
+                L.ic  = (uint64_t) n[3]->data;
+                same(P->T.icell, n[3]->src[1]);
+                same(P->T.nidx,  n[4]->src[1]);
+                same(P->T.npos,  rope(n[12]));
+                same(P->T.nrep,  n[13]->src[1]);
+                same(P->T.pos,   rope(q[3]));
+                same(P->T.pos,   rope(q[8]));
+                same(P->T.cell,  q[9]->src[1]);
+                same(P->T.vcell, q[10]->src[1]);
+                same(P->T.pos,   rope(s[4]));
+                same(P->I.pcell, s[5]->src[1]);
+                same(P->I.pmask, s[7]->src[3]);
+                same(P->I.pidx,  s[9]->src[3]);
+                same(P->T.tail,  s[9]->src[4]);
+                P->I.npool = (int32_t) s[5]->src[1]->ne[0];
+                P->I.ntop  = (int32_t) s[8]->ne[0];
+                P->I.nkv   = (int32_t) K->ne[1];
+                Q4_REQ(ok);
+                Q4_REQ(n[4]->ne[1] == 4 && n[4]->type == F32 && vm_pf(n[9], 0) == 0.25f && n[3]->nb[1] == 512 && n[3]->type == GGML_TYPE_F16);
+                Q4_REQ(n[13]->nb[1] == 512 && (uint64_t) n[13]->data == L.ic + 256);
+                Q4_REQ(q[9]->nb[1] == 1024 && q[10]->nb[1] == 1024 && q[9]->type == GGML_TYPE_F16 && q[10]->type == GGML_TYPE_F16);
+                Q4_REQ((uint64_t) K->data == L.kc && (uint64_t) Vv->data == L.vc && K->nb[1] == 1024 && Vv->nb[1] == 1024 && K->nb[2] == 512 && Vv->nb[2] == 512);
+                Q4_REQ(K->ne[2] == 2 && fa->src[0]->ne[2] == 16 && fa->src[0]->ne[1] == 1 && vm_pf(fa, 0) == 0.0625f && vm_pf(fa, 1) == 0.0f);
+                Q4_REQ(s[9]->src[3]->ne[0] == 4 && s[9]->src[3]->ne[1] == P->I.npool && s[9]->src[4]->ne[0] == 3 && s[7]->src[3]->type == GGML_TYPE_F16);
+                Q4_REQ(P->I.npool <= Q4_NB*Q4_MAXP && P->I.ntop <= 512 && P->I.ntop <= P->I.npool);
+                eps = eps == 0.0f ? vm_pf(n[10], 0) : eps;
+                for (const ggml_tensor * r : { n[10], q[1], q[6], s[2] }) {
+                    Q4_REQ(vm_pf(r, 0) == eps);
+                }
+                P->mem.push_back({ q[9],  L.kc, 1024, GGML_TYPE_F16, false });
+                P->mem.push_back({ q[10], L.vc, 1024, GGML_TYPE_F16, false });
+                P->mem.push_back({ n[3],  L.ic, 512,  GGML_TYPE_F16, false });
+            } else { // experts
+                const auto n = take({ GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_ARGSORT, GGML_OP_GET_ROWS, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID,
+                    GGML_OP_GLU, GGML_OP_MUL_MAT_ID, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD });
+                Q4_REQ(C.ok);
+                if (C.peek() == GGML_OP_GET_ROWS) {
+                    const auto p = take({ GGML_OP_GET_ROWS, GGML_OP_MUL_MAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL });
+                    Q4_REQ(C.ok && P->ple.key == 0);
+                    P->ple.ps    = (uint64_t) p[0]->src[0]->data;
+                    P->ple.value = W(p[1]->src[0], 2048, 2048);
+                    P->ple.emb   = F(p[1]->src[1], F32, 2048);
+                    P->ple.key   = W(p[3]->src[0], 2048, 8192);
+                    P->ple.nk    = F(p[5]->src[1], F32, 8192);
+                    same(P->T.s_copy, p[0]->src[1]);
+                    Q4_REQ(ok && p[1]->src[1]->data == p[3]->src[1]->data && ggml_nelements(p[0]) == 9*8192 && p[0]->src[0]->nb[1] == 8192*36 && vm_pf(p[4], 0) == eps);
+                    ple = true;
+                }
+                const auto s = take({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, SIGM, GGML_OP_MUL, GGML_OP_ADD });
+                Q4_REQ(C.ok);
+                L.router = F(n[0]->src[0], F32, 2048*256);
+                L.gex    = W(n[7]->src[0],  2048, 512, 256);
+                L.uex    = W(n[8]->src[0],  2048, 512, 256);
+                L.dex    = W(n[10]->src[0], 512, 2048, 256);
+                L.gsh    = W(s[0]->src[0],  2048, 512);
+                L.ush    = W(s[1]->src[0],  2048, 512);
+                L.dsh    = W(s[3]->src[0],  512, 2048);
+                L.shgate = F(s[4]->src[0], F32, 2048);
+                Q4_REQ(ok && n[7]->ne[1] == 8 && ggml_get_glu_op(n[9]) == GGML_GLU_OP_SWIGLU && ggml_get_glu_op(s[2]) == GGML_GLU_OP_SWIGLU && vm_pf(n[1], 0) == 1.0f && vm_pf(n[1], 1) == 0.0f);
+                // the first operand is the gate
+                Q4_REQ(n[9]->src[0] == n[7] && n[9]->src[1] == n[8] && s[2]->src[0] == s[0] && s[2]->src[1] == s[1] && ggml_get_op_params_i32(n[9], 1) == 0 && ggml_get_op_params_i32(s[2], 1) == 0);
+            }
+            const bool head = il == 0 && h == 0 && !V.first; // the residual comes from the previous split
+            if (C.peek() == GGML_OP_GET_ROWS) { // output selection, one row
+                const auto n = take({ GGML_OP_GET_ROWS, GGML_OP_GET_ROWS, GGML_OP_GET_ROWS });
+                Q4_REQ(C.ok && ggml_nrows(n[0]) == 1 && ggml_nelements(n[1]) == 8192 && ggml_nelements(n[2]) == 4);
+                if (head) {
+                    P->A.in = V.in = xd = (uint64_t) n[1]->src[0]->data;
+                }
+                Q4_REQ((uint64_t) n[1]->src[0]->data == xd);
+                xd = (uint64_t) n[1]->data;
+            }
+            const auto n = take({ SIGM, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST });
+            Q4_REQ(C.ok && vm_pf(n[1], 0) == 2.0f && vm_pf(n[1], 1) == 0.0f);
+            if (head && xd == 0) {
+                P->A.in = V.in = xd = (uint64_t) n[2]->src[1]->data;
+            }
+            Q4_REQ((uint64_t) n[2]->src[1]->data == xd);
+            xd = (uint64_t) n[2]->data;
+            P->half.push_back(n[2]);
+        }
+        L.eps = eps;
+        P->D.push_back(L);
+        if (C.i + 1 == C.v.size() && C.peek() == GGML_OP_RMS_NORM) { // goes to the next split together with the residual
+            V.out  = xd;
+            V.out2 = (uint64_t) C.v[C.i]->data;
+            break;
+        }
+        if (C.peek() == GGML_OP_RMS_NORM && C.peek(1) == GGML_OP_MUL && C.peek(2) == GGML_OP_MUL_MAT && C.v[C.i + 2]->src[0]->ne[1] == 256) { // output head
+            const auto n = take({ GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, SILU, GGML_OP_MUL_MAT, SIGM, GGML_OP_MUL, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD,
+                GGML_OP_SCALE, GGML_OP_MUL_MAT });
+            Q4_REQ(C.ok && C.i == C.v.size());
+            P->A.hd.norm = F(n[1]->src[1], F32, 8192);
+            P->A.hd.down = W(n[2]->src[0], 8192, 256);
+            P->A.hd.up   = W(n[5]->src[0], 256, 8192);
+            P->A.wout    = W(n[13]->src[0], 2048, n[13]->src[0]->ne[1]);
+            P->A.vrows   = P->A.r1 = (int32_t) n[13]->src[0]->ne[1];
+            P->A.y       = (uint64_t) n[13]->data;
+            P->A.out     = xd;
+            Q4_REQ(ok && vm_pf(n[0], 0) == eps && vm_pf(n[3], 0) == 0.25f && vm_pf(n[12], 0) == 0.25f && ggml_nrows(n[13]) == 1);
+            P->mem.push_back({ n[13], P->A.y, (size_t) P->A.vrows*4, F32, false });
+            V.last = true;
+            break;
+        }
+        Q4_REQ(C.i < C.v.size());
+    }
+#undef Q4_REQ
+    P->A.nl = (int32_t) P->D.size();
+    for (int c = 0; c < VM_MAXC && g_q4.x[card] == nullptr; c++) {
+        if (c != card) {
+            continue;
+        }
+        ggml_cuda_set_device(card);
+        CUDA_CHECK(hipMalloc((void **) &g_q4.x[card], Q4_X_SIZE));
+        CUDA_CHECK(hipMemset(g_q4.x[card], 0, Q4_X_SIZE));
+        CUDA_CHECK(hipMalloc((void **) &g_q4.d[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS));
+        CUDA_CHECK(hipMalloc((void **) &g_q4.prof[card], 8*4096));
+        CUDA_CHECK(hipHostMalloc((void **) &g_q4.h[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS, 0));
+        CUDA_CHECK(hipDeviceSynchronize());
+    }
+    return P;
+}
+
+static void q4_upload(q4_prog & P) {
+    q4_state & S = g_q4;
+    const int c = P.card;
+    if (P.slot < 0) {
+        P.slot    = S.next[c];
+        S.next[c] = (S.next[c] + 1) % VM_SLOTS;
+        if (S.slots[c][P.slot]) {
+            S.slots[c][P.slot]->slot = -1;
+        }
+        S.slots[c][P.slot] = &P;
+    }
+    const size_t nl = P.D.size();
+    q4_layer * h = S.h[c] + (size_t) P.slot*Q4_DESC, * d = S.d[c] + (size_t) P.slot*Q4_DESC;
+    memcpy(h, P.D.data(), sizeof(q4_layer)*nl);
+    for (size_t i = 0; i < nl; i++) {
+        h[i].ple = (uint64_t) (d + nl + 1);
+    }
+    memcpy((void *) (h + nl), &P.I, sizeof(P.I));
+    memcpy((void *) (h + nl + 1), &P.ple, sizeof(P.ple));
+    ggml_cuda_set_device(c);
+    CUDA_CHECK(hipMemcpyAsync(d, h, sizeof(q4_layer)*(nl + 2), hipMemcpyHostToDevice, g_vm.card[c].stream));
+    CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
+}
+
+// range [a, b) in which n bytes differ, in chunks of 16
+static void q4_range(const uint8_t * x, const uint8_t * y, size_t n, size_t & a, size_t & b) {
+    constexpr size_t B = 1024;
+    for (a = 0; a + B <= n && memcmp(x + a, y + a, B) == 0; a += B) {}
+    for (; a < n && memcmp(x + a, y + a, 16) == 0; a += 16) {}
+    for (b = n; b >= a + B && memcmp(x + b - B, y + b - B, B) == 0; b -= B) {}
+    for (; b > a && memcmp(x + b - 16, y + b - 16, 16) == 0; b -= 16) {}
+}
+
+// inputs of the token: the small ones go with the arguments, the embedding and changes of the pool arrays through host memory
+static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A) {
+    q4_state & S = g_q4;
+    const ggml_tensor * done[3] = {};
+    size_t from[3] = {}, to[3] = {};
+    for (size_t i = 0; i < P.size(); i++) {
+        q4_prog & p = *P[i];
+        auto get = [&](uint64_t src, void * dst, size_t n) {
+            if (src == 0) {
+                return;
+            }
+            if (const ggml_tensor * t = vm_deferred(p.card, src)) {
+                memcpy(dst, t->data, n);
+            } else {
+                ggml_cuda_set_device(p.card);
+                CUDA_CHECK(hipMemcpy(dst, (const void *) src, n, hipMemcpyDeviceToHost));
+            }
+        };
+        auto get64 = [&](uint64_t src, int32_t & dst) {
+            int64_t x = 0;
+            get(src, &x, 8);
+            dst = (int32_t) x;
+        };
+        q4_tok & K = A[i].tk;
+        get(p.T.pos,    K.pos,  16);
+        get(p.T.npos,   K.npos, 16);
+        get(p.T.nidx,   K.nidx, 16);
+        get(p.T.tail,   K.tail, 12);
+        get(p.T.s_copy, &K.s_copy, 4);
+        get64(p.T.cell,  K.cell);
+        int32_t vcell = 0;
+        get64(p.T.vcell, vcell);
+        GGML_ASSERT(vcell == K.cell);
+        get64(p.T.icell, K.icell);
+        get64(p.T.nrep,  K.nrep);
+        if (p.A.embd) {
+            if (const ggml_tensor * t = vm_deferred(p.card, p.A.in)) {
+                memcpy(g_vm.host + Q4_H_EMB, t->data, 2048*4);
+                A[i].in = (uint64_t) (g_vm.host + Q4_H_EMB);
+            }
+        }
+        if (p.ple.emb) {
+            if (const ggml_tensor * t = vm_deferred(p.card, p.ple.emb)) {
+                uint8_t * h = g_vm.host + Q4_H_EMB + 8192;
+                memcpy(h, t->data, 2048*4);
+                A[i].up[3] = { (uint64_t) h, p.ple.emb, 512 };
+            }
+        }
+        const uint64_t dst[3] = { p.I.pcell, p.I.pidx, p.I.pmask };
+        const size_t   len[3] = { (size_t) p.I.npool*4, (size_t) p.I.npool*16, (size_t) p.I.npool*2 };
+        bool all = p.I.pcell != 0;
+        for (int k = 0; k < 3 && p.I.pcell; k++) {
+            const ggml_tensor * t = vm_deferred(p.card, dst[k]);
+            if (t == nullptr) { // the regular copy
+                all = false;
+                continue;
+            }
+            uint8_t * h = g_vm.host + Q4_H_POOL + (k == 0 ? 0 : k == 1 ? 4 : 20)*Q4_POOLS;
+            if (done[k] != t) {
+                GGML_ASSERT(done[k] == nullptr && ggml_nbytes(t) == len[k] && len[k] % 16 == 0);
+                q4_range((const uint8_t *) t->data, h, len[k], from[k], to[k]);
+                memcpy(h + from[k], (const uint8_t *) t->data + from[k], to[k] - from[k]);
+                done[k] = t;
+            }
+            const bool   keep = p.launch == S.launch && p.launch != 0; // nothing else ran since
+            const size_t a = keep ? from[k] : 0, b = keep ? to[k] : len[k];
+            A[i].up[k] = { (uint64_t) (h + a), dst[k] + a, (int64_t) (b - a)/16 };
+        }
+        p.launch = all ? S.launch + 1 : 0;
+        for (const vm_input & x : g_vm.inputs[p.card]) { // inputs the program does not take
+            if (!x.used) {
+                static bool told = false;
+                if (!told) {
+                    GGML_LOG_WARN("gcn-vm: input %s is copied to the card\n", x.src->name);
+                    told = true;
+                }
+                ggml_cuda_set_device(p.card);
+                x.copy();
+            }
+        }
+    }
+    S.launch++;
+}
+
+// the splits of a token; the residual goes from card to card through host memory
+static void q4_launch(const std::vector<q4_prog *> & P) {
+    q4_state & S = g_q4;
+    static const bool prof = vm_env("GGML_CUDA_VM_PROF", 0) != 0;
+    uint32_t need = 0;
+    int      cards[VM_MAXC];
+    for (size_t i = 0; i < P.size(); i++) {
+        need     = std::max(need, (uint32_t) (2*P[i]->A.nl + 2)*Q4_OPS);
+        cards[i] = P[i]->card;
+        if (P[i]->slot < 0) {
+            q4_upload(*P[i]);
+        }
+    }
+    if (S.tok + need > 0xFF00) { // tokens have 16 bits: no chunk may be left from the previous round
+        for (int c = 0; c < g_vm.ncards; c++) {
+            if (S.x[c]) {
+                ggml_cuda_set_device(c);
+                CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
+                CUDA_CHECK(hipMemsetAsync(S.x[c], 0, Q4_X_SIZE, g_vm.card[c].stream));
+                CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
+            }
+        }
+        memset(g_vm.host, 0, Q4_HOST*VM_MAXC);
+        S.tok = 8;
+    }
+    std::vector<q4_args> T;
+    for (const q4_prog * p : P) {
+        T.push_back(p->A);
+    }
+    q4_feed(P, T);
+    vm_gang(cards, (int) P.size(), Q4_NB, [&](int i, const vm_gate & gate) {
+        const q4_prog & p = *P[i];
+        q4_args A = T[i];
+        A.L     = S.d[p.card] + (size_t) p.slot*Q4_DESC;
+        A.x     = (uint64_t) S.x[p.card];
+        A.hin   = i > 0 ? (uint64_t) (g_vm.host + Q4_HOST*(i - 1)) : 0;
+        A.hout  = i + 1 < (int) P.size() ? (uint64_t) (g_vm.host + Q4_HOST*i) : 0;
+        A.abort = g_vm.abort;
+        A.prof  = prof ? S.prof[p.card] : nullptr;
+        A.gate  = gate;
+        A.tok0  = S.tok;
+        vm4_main<<<Q4_NB, Q4_NT, 0, g_vm.card[p.card].stream>>>(A);
+    });
+    S.tok += need;
+}
+
+// ---------------------------------------------------------------- comparison with the regular kernels
+
+static double q4_diff(int device, const char * tag, const char * name, const std::vector<uint8_t> & a, const std::vector<uint8_t> & b, ggml_type type) {
+    double e = 0.0, r = 0.0, m = 0.0;
+    size_t mi = 0;
+    for (size_t i = 0; i < a.size()/ggml_type_size(type); i++) {
+        const double x = vm_val(a, type, i), y = vm_val(b, type, i);
+        e += (x - y)*(x - y);
+        r += y*y;
+        if (!(std::fabs(x - y) <= m)) {
+            m  = std::fabs(x - y);
+            mi = i;
+        }
+    }
+    const double rel = std::sqrt(e/std::max(r, 1e-30));
+    fprintf(stderr, "vm check: device %d %-9s %-28s rel %.2e max %.2e at %zu (%g / %g)%s\n", device, tag, name, rel, m, mi, vm_val(a, type, mi), vm_val(b, type, mi), rel < 1e-2 ? "" : "  <-- !");
+    return rel;
+}
+
+static ggml_cgraph q4_part(const ggml_cgraph * g, int i0, int i1) {
+    ggml_cgraph r = *g;
+    r.nodes  += i0;
+    r.n_nodes = i1 - i0;
+    r.uid     = 0;
+    return r;
+}
+
+// runs the split with the program, then with the regular kernels, and compares the residual after every half of a layer
+static void q4_check(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, q4_prog & P, const vm_run & run) {
+    CUDA_CHECK(hipStreamSynchronize(ctx.stream()));
+    auto read = [&](uint64_t p, size_t n) {
+        std::vector<uint8_t> b(n);
+        CUDA_CHECK(hipMemcpy(b.data(), (const void *) p, n, hipMemcpyDeviceToHost));
+        return b;
+    };
+    const size_t nh = P.half.size();
+    uint8_t * dump = nullptr;
+    CUDA_CHECK(hipMalloc((void **) &dump, nh*32768 + 32768));
+    int64_t cell = 0;
+    if (P.T.cell) {
+        CUDA_CHECK(hipMemcpy(&cell, (const void *) P.T.cell, 8, hipMemcpyDeviceToHost));
+    }
+    auto place = [&](const q4_mem & m) { return m.p + (m.type == GGML_TYPE_F16 ? (uint64_t) cell*m.size : 0); };
+    std::vector<std::vector<uint8_t>> old, got, res;
+    for (const q4_mem & m : P.mem) {
+        old.push_back(m.state ? read(place(m), m.size) : std::vector<uint8_t>());
+    }
+    for (size_t i = 0; i < nh; i++) {
+        P.D[i/2].hc[i & 1].dump = (uint64_t) (dump + i*32768);
+    }
+    const uint64_t out = P.A.out;
+    P.A.out = (uint64_t) (dump + (nh - 1)*32768);
+    q4_upload(P);
+    const int64_t t0 = ggml_time_us();
+    q4_launch({ &P });
+    ggml_cuda_set_device(ctx.device);
+    CUDA_CHECK(hipStreamSynchronize(g_vm.card[ctx.device].stream));
+    fprintf(stderr, "vm check: device %d %d layers in %lld us%s\n", ctx.device, P.A.nl, (long long) (ggml_time_us() - t0), *g_vm.abort ? " ABORTED" : "");
+    if (*g_vm.abort != 0) {
+        fprintf(stderr, "gcn-vm4: exchange %x timed out\n", *g_vm.abort);
+        *g_vm.abort = 0;
+    }
+    for (size_t i = 0; i < nh; i++) {
+        res.push_back(read((uint64_t) (dump + i*32768), 32768));
+        P.D[i/2].hc[i & 1].dump = 0;
+    }
+    P.A.out = out;
+    for (size_t i = 0; i < P.mem.size(); i++) {
+        const q4_mem & m = P.mem[i];
+        got.push_back(read(place(m), m.size));
+        if (m.state) {
+            CUDA_CHECK(hipMemcpy((void *) place(m), old[i].data(), m.size, hipMemcpyHostToDevice));
+        }
+    }
+    CUDA_CHECK(hipDeviceSynchronize());
+    q4_upload(P);
+    ggml_cuda_set_device(ctx.device);
+    int at = 0;
+    for (size_t i = 0; i < nh; i++) {
+        int e = at;
+        while (cgraph->nodes[e] != P.half[i]) {
+            e++;
+        }
+        ggml_cgraph part = q4_part(cgraph, at, e + 1);
+        run(&part);
+        CUDA_CHECK(hipStreamSynchronize(ctx.stream()));
+        const std::vector<uint8_t> ref = read((uint64_t) P.half[i]->data, 32768);
+        q4_diff(ctx.device, "residual", P.half[i]->name, res[i], ref, GGML_TYPE_F32);
+        at = e + 1;
+    }
+    ggml_cgraph part = q4_part(cgraph, at, cgraph->n_nodes);
+    run(&part);
+    CUDA_CHECK(hipStreamSynchronize(ctx.stream()));
+    for (size_t i = 0; i < P.mem.size(); i++) {
+        const q4_mem & m = P.mem[i];
+        q4_diff(ctx.device, m.state ? "state" : "memory", m.t->name, got[i], read(place(m), m.size), m.type);
+    }
+    CUDA_CHECK(hipFree(dump));
+}

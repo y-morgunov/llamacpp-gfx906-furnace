@@ -4363,6 +4363,11 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
+    // input of a scheduler split
+    if (ggml_backend_is_cuda(backend_dst) && (dst->flags & GGML_TENSOR_FLAG_INPUT) && ggml_backend_buffer_is_host(buf_src) && ggml_backend_buffer_is_cuda(buf_dst)) {
+        return ggml_cuda_vm_defer(*(ggml_backend_cuda_context *) backend_dst->context, src, dst, [=] { ggml_backend_tensor_copy(src, dst); });
+    }
+
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
         return false;
     }
@@ -9642,14 +9647,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_vm_dump(*cuda_ctx, cgraph);
-    ggml_cuda_vm_cuts(*cuda_ctx, cgraph, [&] {
+    const vm_run vm_regular = [cuda_ctx](ggml_cgraph * g) {
         cuda_ctx->graph_gen++;
         cuda_ctx->conv_store_pending.clear();
         cuda_ctx->q8_1_cache.clear();
         cuda_ctx->mmvq_multi_pending.clear();
-        ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, nullptr);
-    });
-    if (ggml_cuda_vm_graph_compute(*cuda_ctx, cgraph)) {
+        ggml_cuda_graph_evaluate_and_capture(cuda_ctx, g, false, false, nullptr);
+    };
+    ggml_cuda_vm_cuts(*cuda_ctx, cgraph, [&] { vm_regular(cgraph); });
+    if (ggml_cuda_vm_graph_compute(*cuda_ctx, cgraph, vm_regular)) {
         return GGML_STATUS_SUCCESS;
     }
     cuda_ctx->graph_gen++; // invalidates the repack routing cache

@@ -2339,6 +2339,14 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
+    // the backend may read inputs in host memory itself when it runs the split
+    if (!sched->input_async && split_backend->iface.cpy_tensor_async != NULL && !ggml_backend_sched_is_host_weight(input)) {
+        ggml_backend_buffer_t buf = input->view_src ? input->view_src->buffer : input->buffer;
+        if (buf != NULL && ggml_backend_buffer_is_host(buf) && split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+            return;
+        }
+    }
+
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (ggml_backend_sched_copy_input_async(sched, split_backend_id, input, input_cpy)) {
