@@ -13,9 +13,12 @@
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
+#include "../../src/llama-ext.h" // staging API: llama_model_get_device
+
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
+#include "ggml-cpp.h"
 #include "llama.h"
 #include "log.h"
 #include "sampling.h"
@@ -1154,6 +1157,9 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        ckpt_flush();
+        ckpt_bufs.clear();
+
         spec.reset();
         spec_init.reset();
 
@@ -2655,6 +2661,80 @@ private:
         return true;
     }
 
+    // checkpoints whose state the GPUs are still copying to pinned memory
+    struct ckpt_pending {
+        std::shared_ptr<common_prompt_checkpoint> ckpt;
+        ggml_backend_buffer_ptr buf;
+        bool ready; // synchronized since the reads were queued
+    };
+
+    std::vector<ckpt_pending>            ckpts_pending;
+    std::vector<ggml_backend_buffer_ptr> ckpt_bufs; // unused staging buffers
+
+    // reads the target state behind the submitted batches, so the pipeline over the devices keeps running
+    // returns false if the state has to be read synchronously
+    bool ckpt_read_async(const std::shared_ptr<common_prompt_checkpoint> & ckpt, llama_seq_id seq_id) {
+        static const bool disabled = getenv("LLAMA_NO_ASYNC_CHECKPOINTS") != nullptr;
+        if (disabled || ctx_dft != nullptr || llama_model_n_devices(model_tgt) == 0) {
+            return false;
+        }
+
+        const auto   flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        const size_t size  = llama_state_seq_get_size_ext(ctx_tgt, seq_id, flags);
+
+        ggml_backend_buffer_ptr buf;
+        if (!ckpt_bufs.empty()) {
+            buf = std::move(ckpt_bufs.back());
+            ckpt_bufs.pop_back();
+        }
+        if (!buf || ggml_backend_buffer_get_size(buf.get()) < size) {
+            auto * buft = ggml_backend_dev_host_buffer_type(llama_model_get_device(model_tgt, 0));
+            buf.reset(buft ? ggml_backend_buft_alloc_buffer(buft, size) : nullptr);
+        }
+        if (!buf) {
+            return false;
+        }
+
+        auto * data = (uint8_t *) ggml_backend_buffer_get_base(buf.get());
+        if (llama_state_seq_get_data_ext(ctx_tgt, data, size, seq_id, flags | LLAMA_STATE_SEQ_FLAGS_ASYNC) != size) {
+            llama_synchronize(ctx_tgt);
+            return false;
+        }
+
+        ckpt->data_tgt.resize(size);
+        ckpts_pending.push_back({ ckpt, std::move(buf), false });
+        return true;
+    }
+
+    // moves the finished checkpoints out of the staging memory
+    void ckpt_move_ready() {
+        std::vector<ckpt_pending> rest;
+        for (auto & cur : ckpts_pending) {
+            if (!cur.ready) {
+                rest.push_back(std::move(cur));
+                continue;
+            }
+            memcpy(cur.ckpt->data_tgt.data(), ggml_backend_buffer_get_base(cur.buf.get()), cur.ckpt->data_tgt.size());
+            ckpt_bufs.push_back(std::move(cur.buf));
+        }
+        ckpts_pending = std::move(rest);
+    }
+
+    void ckpt_set_ready() {
+        for (auto & cur : ckpts_pending) {
+            cur.ready = true;
+        }
+    }
+
+    // everyone who reads checkpoint data has to call this first
+    void ckpt_flush() {
+        if (!ckpts_pending.empty()) {
+            llama_synchronize(ctx_tgt);
+            ckpt_set_ready();
+            ckpt_move_ready();
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2712,7 +2792,9 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (!ckpt_read_async(ckpt, slot.id)) {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -3201,6 +3283,8 @@ private:
                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
                         break;
                     }
+
+                    ckpt_flush();
 
                     size_t nwrite_ckpt = 0;
                     if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
@@ -4206,6 +4290,8 @@ private:
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
                                 if (reuse.ckpt) {
+                                    ckpt_flush();
+
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
@@ -4640,8 +4726,10 @@ private:
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ckpt_move_ready(); // the devices are busy with the batch
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
+                ckpt_set_ready();
             }
         });
 

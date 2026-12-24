@@ -3732,6 +3732,43 @@ private:
     std::vector<write_info> winfos;
 };
 
+// queues the reads on the backends that own the tensors, the buffer is complete after the next synchronize()
+class llama_io_write_async : public llama_io_write_i {
+public:
+    using get_backend_t = std::function<ggml_backend_t(const ggml_tensor *)>;
+
+    llama_io_write_async(uint8_t * p, size_t len, get_backend_t get_backend) : ptr(p), buf_size(len), get_backend(std::move(get_backend)) {}
+
+    void write(const void * src, size_t size) override {
+        memcpy(advance(size), src, size);
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        ggml_backend_tensor_get_async(get_backend(tensor), tensor, advance(size), offset, size);
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+private:
+    uint8_t * advance(size_t size) {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        uint8_t * res = ptr;
+        ptr += size;
+        size_written += size;
+        buf_size -= size;
+        return res;
+    }
+
+    uint8_t * ptr;
+    size_t buf_size = 0;
+    size_t size_written = 0;
+    get_backend_t get_backend;
+};
+
 class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
@@ -4223,6 +4260,16 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+    } else if (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) {
+        io = std::make_unique<llama_io_write_async>(dst, size, [this](const ggml_tensor * t) {
+            const auto * buf = t->view_src ? t->view_src->buffer : t->buffer;
+            auto * backend = backend_from_dev(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(const_cast<ggml_backend_buffer_t>(buf))));
+            if (!backend) {
+                throw std::runtime_error("no backend for an asynchronous state read");
+            }
+            return backend;
+        });
+        flags &= ~LLAMA_STATE_SEQ_FLAGS_ASYNC;
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
@@ -5400,7 +5447,9 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ctx->synchronize();
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_ASYNC)) {
+        ctx->synchronize();
+    }
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
