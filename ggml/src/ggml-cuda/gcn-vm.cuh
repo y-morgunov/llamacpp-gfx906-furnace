@@ -18,3 +18,13 @@ void ggml_cuda_vm_cuts(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, co
 
 // drops weight copies made from [base, base + size)
 void ggml_cuda_vm_free_range(const void * base, size_t size);
+
+// The splits of a token are collected and launched as one program after the last one. Until then the backend functions report
+// what happens between the splits.
+// launches the waiting splits if ctx is among them, nullptr: in any case
+void ggml_cuda_vm_flush(const ggml_backend_cuda_context * ctx);
+// true: dst belongs to the next split of the program, no copy needed; copy() is called if the splits run separately after all
+bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy);
+// true: the event will be recorded after the launch
+bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event);
+void ggml_cuda_vm_event_use(const void * event);

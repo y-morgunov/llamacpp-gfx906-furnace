@@ -88,6 +88,42 @@ static __device__ __forceinline__ void vm_s_st2(uint32_t * p0, uint32_t v0, uint
                  "s"((uint32_t) __builtin_amdgcn_readfirstlane(v1)), "s"(p1) : "memory");
 }
 
+// A program needs all its blocks on all cards at the same time. The blocks report their arrival and the host decides: start,
+// or leave the cards to other programs and try again later. Blocks that wait for the rest would starve them.
+struct vm_gate {
+    uint32_t *       cnt;     // arrivals on this card, null: no gate
+    uint32_t *       here;    // host: the last launch that arrived completely
+    const uint32_t * go;      // host: 2*launch + decision
+    uint32_t         last;    // cnt after the last arrival of this launch
+    uint32_t         seq;     // number of the launch
+};
+
+static __device__ __forceinline__ bool vm_enter(const vm_gate & G, uint32_t * lds) {
+    if (G.cnt == nullptr) {
+        return true;
+    }
+    if (threadIdx.x < 64) {
+        const uint32_t n = vm_s_add(vm_sptr(G.cnt), 1) + 1;
+        if (n == G.last && threadIdx.x == 0) {
+            *(VM_G volatile uint32_t *) G.here = G.seq;
+        }
+        uint32_t v = 0;
+        for (uint32_t spin = 0; spin < (1u << 25); spin++) {
+            v = __builtin_amdgcn_readfirstlane(*(const VM_G volatile uint32_t *) G.go);
+            if ((v >> 1) == G.seq) {
+                break;
+            }
+        }
+        if (threadIdx.x == 0) {
+            *lds = v;
+        }
+    }
+    __syncthreads();
+    const uint32_t v = *lds;
+    __syncthreads();
+    return v == 2*G.seq + 1;
+}
+
 // waits until every block of the grid has arrived, then drops L1
 static __device__ __forceinline__ void vm_gbar(vm_bar * st, uint32_t k) {
     asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");

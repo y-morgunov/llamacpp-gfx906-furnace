@@ -3,6 +3,8 @@
 
 #include "ggml-backend-impl.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -81,6 +84,8 @@ struct vm_card {
     vm_ins *     prog    = nullptr; // VM_SLOTS programs
     vm_ins *     prog_h  = nullptr; // pinned copy
     uint64_t *   prof    = nullptr;
+    uint32_t *   gate    = nullptr; // arrival counter
+    uint32_t     arrived = 0;
     uint32_t     k       = 0;
     int          ncu     = 0;
 };
@@ -112,21 +117,44 @@ struct vm_prog {
     int      nbar[VM_MAXC] = {};
     uint32_t hops    = 0;
     std::vector<vm_out> outs;              // for the check mode
+    uint64_t in = 0, out = 0;              // v2: residual at the ends of the split
+    bool     first = false, last = false;  // v2: the token starts, ends here
+};
+
+struct vm_wait { // split that is launched together with the following ones
+    ggml_backend_cuda_context * ctx;
+    const ggml_cgraph *         cgraph;
+    vm_prog *                   prog;
+    std::function<void()>       copy;      // moves the residual to the next split if they do not run together
+};
+
+struct vm_chain {
+    ~vm_chain();
+    std::vector<uint64_t>    uids;
+    std::unique_ptr<v2_prog> v2;
 };
 
 static struct vm_state {
-    std::mutex mu;
+    std::recursive_mutex mu;
     bool       ready    = false;
     bool       failed   = false;
     int        ncards   = 0;
     vm_card    card[VM_MAXC];
     uint8_t *  host     = nullptr;
     uint32_t * abort    = nullptr;
+    uint32_t * here     = nullptr;         // last complete launch of every card, 16 words apart
+    uint32_t * go       = nullptr;
+    uint32_t   seq      = 0;
     uint32_t   tok      = 1;
     int        slot     = 0;
     uint64_t   slot_uid[VM_SLOTS] = {};
     std::unordered_map<uint64_t, std::unique_ptr<vm_prog>> cache; // null: not covered
     std::map<const void *, vm_group> groups;
+    std::vector<vm_wait> wait;
+    std::atomic<bool>    waiting = false;
+    uint64_t             link    = 0;      // input of the split that continues the last one in wait
+    std::vector<std::pair<ggml_backend_cuda_context *, cudaEvent_t>> events; // to be recorded after the launch
+    std::unordered_map<uint64_t, vm_chain> chains; // by the last split
 } g_vm;
 
 static int64_t vm_nsp(int64_t K) {
@@ -147,6 +175,8 @@ static bool vm_init(int device) {
     CUDA_CHECK(hipHostMalloc((void **) &S.abort, 4096, hipHostMallocCoherent | hipHostMallocMapped));
     memset(S.host, 0, VM_HOST);
     memset(S.abort, 0, 4096);
+    S.go   = S.abort + 256;
+    S.here = S.abort + 512;
     for (int c = 0; c < S.ncards; c++) {
         if (!GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[c].cc)) {
             S.failed = true;
@@ -159,6 +189,8 @@ static bool vm_init(int device) {
         CUDA_CHECK(hipEventCreateWithFlags(&C.ev_in, hipEventDisableTiming));
         CUDA_CHECK(hipEventCreateWithFlags(&C.ev_out, hipEventDisableTiming));
         CUDA_CHECK(hipMalloc((void **) &C.bar, sizeof(vm_bar)));
+        CUDA_CHECK(hipMalloc((void **) &C.gate, 256));
+        CUDA_CHECK(hipMemset(C.gate, 0, 256));
         CUDA_CHECK(hipMalloc((void **) &C.scratch, VM_SCRATCH));
         CUDA_CHECK(hipMalloc((void **) &C.prog, sizeof(vm_ins)*VM_MAXI*VM_SLOTS));
         CUDA_CHECK(hipMalloc((void **) &C.prof, 8*(VM_MAXI + 1)));
@@ -169,6 +201,43 @@ static bool vm_init(int device) {
     ggml_cuda_set_device(device);
     S.ready = true;
     return true;
+}
+
+// launches a program on the cards until all its blocks are resident; the blocks leave again if another program has the CUs
+template <class F> static void vm_gang(int ncards, int nblocks, F && launch) {
+    vm_state & S = g_vm;
+    for (int k = 0; ; k++) {
+        S.seq = (S.seq + 1) & 0x3FFFFFFF;
+        for (int c = 0; c < ncards; c++) {
+            vm_card & C = S.card[c];
+            C.arrived += nblocks;
+            const vm_gate gate = { C.gate, S.here + 16*c, S.go, C.arrived, S.seq };
+            ggml_cuda_set_device(c);
+            (void) hipGetLastError(); // errors of earlier calls
+            launch(c, gate);
+            CUDA_CHECK(hipGetLastError());
+        }
+        const int64_t t0 = ggml_time_us();
+        const int     sh = std::min(k, 3);
+        bool all = false;
+        while (!all && ggml_time_us() - t0 < (300 << sh)) {
+            all = true;
+            for (int c = 0; c < ncards; c++) {
+                all = all && __atomic_load_n(S.here + 16*c, __ATOMIC_ACQUIRE) == S.seq;
+            }
+        }
+        __atomic_store_n(S.go, 2*S.seq + (all ? 1 : 0), __ATOMIC_RELEASE);
+        if (all) {
+            return;
+        }
+        if (vm_debug()) {
+            fprintf(stderr, "gcn-vm: launch %u, attempt %d: not enough free CUs\n", S.seq, k);
+        }
+        for (int c = 0; c < ncards; c++) {
+            CUDA_CHECK(hipStreamSynchronize(S.card[c].stream));
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(250 << sh));
+    }
 }
 
 // ---------------------------------------------------------------- weight slices of the helpers
@@ -239,10 +308,11 @@ static bool v2_free_range(const uint8_t * b, size_t size);
 
 void ggml_cuda_vm_free_range(const void * base, size_t size) {
     vm_state & S = g_vm;
-    std::lock_guard<std::mutex> lock(S.mu);
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
     if (!S.ready) {
         return;
     }
+    ggml_cuda_vm_flush(nullptr);
     const uint8_t * b = (const uint8_t *) base;
     for (auto it = S.groups.begin(); it != S.groups.end(); ) {
         const uint8_t * p = (const uint8_t *) it->first;
@@ -258,6 +328,7 @@ void ggml_cuda_vm_free_range(const void * base, size_t size) {
     }
     if (v2_free_range(b, size)) {
         S.cache.clear();
+        S.chains.clear();
     }
 }
 
@@ -624,12 +695,20 @@ static bool vm_build_glimmer(vm_builder & B, vm_cursor & C, std::vector<vm_out> 
     return !B.fail;
 }
 
+struct vm_part { // one split
+    int       owner = 0;
+    vm_cursor C;
+    uint64_t  in = 0, out = 0;
+    bool      first = false, last = false;
+};
+
 #include "gcn-vm2-host.h"
 
-vm_prog::~vm_prog() = default;
+vm_prog::~vm_prog()   = default;
+vm_chain::~vm_chain() = default;
 
-static std::unique_ptr<vm_prog> vm_build(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int ncards) {
-    vm_cursor C;
+// false: more than one token
+static bool vm_nodes(const ggml_cgraph * cgraph, vm_cursor & C) {
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * n = cgraph->nodes[i];
         switch (n->op) {
@@ -640,26 +719,30 @@ static std::unique_ptr<vm_prog> vm_build(ggml_backend_cuda_context & ctx, const 
             continue;
         }
         if (n->op == GGML_OP_MUL_MAT && n->ne[1] != 1) {
-            return nullptr;
+            return false;
         }
         C.v.push_back(n);
     }
-    if (C.v.size() < 8 || !vm_init(ctx.device)) {
+    return C.v.size() >= 8;
+}
+
+static std::unique_ptr<vm_prog> vm_build(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int ncards) {
+    std::vector<vm_part> parts(1);
+    vm_cursor & C = parts[0].C;
+    if (!vm_nodes(cgraph, C) || !vm_init(ctx.device)) {
         return nullptr;
     }
     vm_state & S = g_vm;
     auto P = std::make_unique<vm_prog>();
     if (ncards == V2_CARDS && S.ncards == V2_CARDS) {
-        P->owner = ctx.device;
-        P->slot  = S.slot;
-        P->v2    = v2_compile(ctx.device, P->slot, C, P->outs);
-        if (!P->v2) {
-            return nullptr;
-        }
-        S.slot = (S.slot + 1) % VM_SLOTS;
-        S.cache.erase(S.slot_uid[P->slot]);
-        S.slot_uid[P->slot] = cgraph->uid;
-        return P;
+        P->owner = parts[0].owner = ctx.device;
+        P->v2    = v2_compile(parts, P->outs);
+        P->in    = parts[0].in;
+        P->out   = parts[0].out;
+        P->first = parts[0].first;
+        P->last  = parts[0].last;
+        ggml_cuda_set_device(ctx.device);
+        return P->v2 ? std::move(P) : nullptr;
     }
     vm_builder B;
     B.owner = ctx.device;
@@ -698,16 +781,18 @@ static void vm_launch(ggml_backend_cuda_context & ctx, const vm_prog & P) {
         GGML_ABORT("gcn-vm: exchange %u timed out", *S.abort);
     }
     vm_card & O = S.card[P.owner];
+    if (P.v2) {
+        CUDA_CHECK(hipStreamSynchronize(ctx.stream()));
+        v2_launch(*P.v2);
+        ggml_cuda_set_device(P.owner);
+        CUDA_CHECK(hipEventRecord(O.ev_out, O.stream));
+        CUDA_CHECK(hipStreamWaitEvent(ctx.stream(), O.ev_out, 0));
+        return;
+    }
     CUDA_CHECK(hipEventRecord(O.ev_in, ctx.stream()));
     CUDA_CHECK(hipStreamWaitEvent(O.stream, O.ev_in, 0));
     static const bool prof = vm_env("GGML_CUDA_VM_PROF", 0) != 0;
-    for (int i = 0; i < V2_CARDS && P.v2; i++) {
-        v2_launch((P.owner + i) % V2_CARDS, P.slot, *P.v2);
-    }
-    if (P.v2) {
-        g_v2.tok += P.v2->tok;
-    }
-    for (int i = 0; i < P.ncards && !P.v2; i++) {
+    for (int i = 0; i < P.ncards; i++) {
         const int c = P.ncards == 1 ? P.owner : (P.owner + i) % P.ncards;
         vm_card & D = S.card[c];
         vm_args A;
@@ -728,6 +813,127 @@ static void vm_launch(ggml_backend_cuda_context & ctx, const vm_prog & P) {
     S.tok += P.hops + 1;
     CUDA_CHECK(hipEventRecord(O.ev_out, O.stream));
     CUDA_CHECK(hipStreamWaitEvent(ctx.stream(), O.ev_out, 0));
+}
+
+// ---------------------------------------------------------------- the splits of a token as one program
+
+static void vm_launch_waiting(bool together) {
+    vm_state & S = g_vm;
+    std::vector<vm_wait> W;
+    W.swap(S.wait);
+    S.waiting = false;
+    S.link    = 0;
+    if (W.empty()) {
+        return;
+    }
+    v2_prog * P = nullptr;
+    if (together) {
+        std::vector<uint64_t> uids;
+        for (const vm_wait & w : W) {
+            uids.push_back(w.cgraph->uid);
+        }
+        vm_chain & H = S.chains[uids.back()];
+        if (H.uids != uids) {
+            std::vector<vm_part> parts(W.size());
+            std::vector<vm_out>  outs;
+            for (size_t i = 0; i < W.size(); i++) {
+                parts[i].owner = W[i].ctx->device;
+                (void) vm_nodes(W[i].cgraph, parts[i].C);
+            }
+            H.uids = uids;
+            H.v2   = v2_compile(parts, outs);
+        }
+        P = H.v2.get();
+    }
+    if (P) {
+        for (const vm_wait & w : W) {
+            ggml_cuda_set_device(w.ctx->device);
+            CUDA_CHECK(hipStreamSynchronize(w.ctx->stream()));
+        }
+        v2_launch(*P);
+        for (const vm_wait & w : W) {
+            vm_card & C = S.card[w.ctx->device];
+            ggml_cuda_set_device(w.ctx->device);
+            CUDA_CHECK(hipEventRecord(C.ev_out, C.stream));
+            CUDA_CHECK(hipStreamWaitEvent(w.ctx->stream(), C.ev_out, 0));
+        }
+    } else {
+        for (const vm_wait & w : W) {
+            vm_launch(*w.ctx, *w.prog);
+            if (w.copy) {
+                w.copy();
+            }
+        }
+    }
+    for (const auto & e : S.events) {
+        ggml_cuda_set_device(e.first->device);
+        CUDA_CHECK(hipEventRecord(e.second, e.first->stream()));
+    }
+    S.events.clear();
+    if (S.chains.size() > 256) {
+        S.chains.clear();
+    }
+    ggml_cuda_set_device(W.back().ctx->device);
+}
+
+void ggml_cuda_vm_flush(const ggml_backend_cuda_context * ctx) {
+    vm_state & S = g_vm;
+    if (!S.waiting) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
+    for (const vm_wait & w : S.wait) {
+        if (ctx == nullptr || w.ctx == ctx) {
+            const int device = ctx ? ctx->device : w.ctx->device;
+            vm_launch_waiting(false);
+            ggml_cuda_set_device(device);
+            return;
+        }
+    }
+}
+
+bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy) {
+    vm_state & S = g_vm;
+    if (!S.waiting) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
+    if (S.wait.empty() || S.link != 0 || (uint64_t) src->data != S.wait.back().prog->out) {
+        ggml_cuda_vm_flush(nullptr);
+        return false;
+    }
+    S.link = (uint64_t) dst->data;
+    S.wait.back().copy = copy;
+    return true;
+}
+
+bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event) {
+    vm_state & S = g_vm;
+    if (!S.waiting) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
+    for (const vm_wait & w : S.wait) {
+        if (w.ctx == &ctx) {
+            S.events.push_back({ &ctx, (cudaEvent_t) event });
+            return true;
+        }
+    }
+    return false;
+}
+
+void ggml_cuda_vm_event_use(const void * event) {
+    vm_state & S = g_vm;
+    if (!S.waiting) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
+    for (const auto & e : S.events) {
+        if (e.second == (cudaEvent_t) event) {
+            ggml_cuda_vm_flush(nullptr);
+            return;
+        }
+    }
 }
 
 static void vm_print_prof(const vm_prog & P) {
@@ -820,7 +1026,7 @@ void ggml_cuda_vm_cuts(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, co
         return;
     }
     static std::set<int> done;
-    std::lock_guard<std::mutex> lock(g_vm.mu);
+    std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
     if (done.count(ctx.device)) {
         return;
     }
@@ -846,35 +1052,59 @@ void ggml_cuda_vm_cuts(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, co
     g_vm_cut = 0;
 }
 
-bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
-    static const int mode  = vm_env("GGML_CUDA_VM", 0);     // number of cards, 1: no exchange
-    static int       check = vm_env("GGML_CUDA_VM_CHECK", 0);
-    if (mode <= 0 || cgraph->uid == 0 || cgraph->n_nodes < 32) {
-        return false;
+static vm_prog * vm_find(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int mode) {
+    if (cgraph->uid == 0 || cgraph->n_nodes < 32) {
+        return nullptr;
     }
     vm_state & S = g_vm;
-    std::lock_guard<std::mutex> lock(S.mu);
     auto it = S.cache.find(cgraph->uid);
     if (it == S.cache.end()) {
         auto P = vm_build(ctx, cgraph, mode);
-        if (S.cache.size() > 4096) {
-            for (auto i = S.cache.begin(); i != S.cache.end(); ) {
-                i = i->second ? std::next(i) : S.cache.erase(i);
-            }
+        if (S.cache.size() > 256 && S.wait.empty()) {
+            S.cache.clear();
         }
         it = S.cache.emplace(cgraph->uid, std::move(P)).first;
     }
-    if (!it->second) {
+    return it->second.get();
+}
+
+bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    static const int  mode  = vm_env("GGML_CUDA_VM", 0);     // number of cards, 1: no exchange
+    static const bool chain = vm_env("GGML_CUDA_VM_CHAIN", 1) != 0;
+    static int        check = vm_env("GGML_CUDA_VM_CHECK", 0);
+    if (mode <= 0) {
         return false;
     }
-    vm_launch(ctx, *it->second);
+    vm_state & S = g_vm;
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
+    vm_prog * P = vm_find(ctx, cgraph, mode);
+    if (P && P->v2 && chain && check <= 0) {
+        if (P->first) {
+            ggml_cuda_vm_flush(nullptr);
+        }
+        if (P->first || (!S.wait.empty() && S.link == P->in)) {
+            S.wait.push_back({ &ctx, cgraph, P, nullptr });
+            S.waiting = true;
+            S.link    = 0;
+            if (P->last) {
+                vm_launch_waiting(true);
+            }
+            return true;
+        }
+    }
+    ggml_cuda_vm_flush(nullptr);
+    ggml_cuda_set_device(ctx.device);
+    if (!P) {
+        return false;
+    }
+    vm_launch(ctx, *P);
     static int nprof = vm_env("GGML_CUDA_VM_PROF", 0);
-    if (nprof > 0 && !it->second->v2 && --nprof < 4) {
-        vm_print_prof(*it->second);
+    if (nprof > 0 && !P->v2 && --nprof < 4) {
+        vm_print_prof(*P);
     }
     if (check > 0) {
         check--;
-        vm_save(ctx, *it->second);
+        vm_save(ctx, *P);
         return false;
     }
     return true;
@@ -886,5 +1116,10 @@ bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context &, const ggml_cgraph *
 void ggml_cuda_vm_check(ggml_backend_cuda_context &, const ggml_cgraph *) {}
 void ggml_cuda_vm_cuts(ggml_backend_cuda_context &, ggml_cgraph *, const std::function<void()> &) {}
 void ggml_cuda_vm_free_range(const void *, size_t) {}
+
+void ggml_cuda_vm_flush(const ggml_backend_cuda_context *) {}
+bool ggml_cuda_vm_link(const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
+bool ggml_cuda_vm_event_record(ggml_backend_cuda_context &, void *) { return false; }
+void ggml_cuda_vm_event_use(const void *) {}
 
 #endif

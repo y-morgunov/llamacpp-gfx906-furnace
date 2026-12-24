@@ -4,7 +4,7 @@
 
 #include "gcn-vm2-build.h"
 
-static constexpr int V2_MAXI = 256; // instructions per program, card and kind of block
+static constexpr int V2_MAXI = 320; // instructions per program, card and kind of block
 
 struct v2_pack {                 // one matrix of a weight stream
     const uint8_t * src[4];      // repacked Q4_K
@@ -48,8 +48,9 @@ struct v2_lw { // weight stream of a layer on every card, the norm weights follo
 };
 
 struct v2_prog {
-    int      nw[V2_CARDS] = {}, nc[V2_CARDS] = {};
-    uint32_t gen[V2_CARDS] = {}, cnt[V2_CARDS] = {}, tok = 0;
+    ~v2_prog();
+    v2_program P;
+    int        slot = -1;                               // place on the cards, from the first launch on
 };
 
 static struct v2_state {
@@ -59,8 +60,16 @@ static struct v2_state {
     v2_wins *   wp[V2_CARDS] = {}, * wh[V2_CARDS] = {}; // VM_SLOTS programs, pinned copy
     v2_cins *   cp[V2_CARDS] = {}, * ch[V2_CARDS] = {};
     uint32_t    gen[V2_CARDS] = {}, cnt[V2_CARDS] = {}, tok = 1;
+    v2_prog *   slots[VM_SLOTS] = {};
+    int         next = 0;
     std::map<const void *, v2_lw> lw;                   // by the first weight
 } g_v2;
+
+v2_prog::~v2_prog() {
+    if (slot >= 0) {
+        g_v2.slots[slot] = nullptr;
+    }
+}
 
 static void v2_init() {
     v2_state & S = g_v2;
@@ -199,19 +208,19 @@ static bool v2_free_range(const uint8_t * b, size_t size) {
     return any;
 }
 
-// muse-glimmer, one token
-static bool v2_build_glimmer(int o, vm_cursor & C, v2_build & B, std::vector<vm_out> & outs) {
+// muse-glimmer, one token, the layers of one split; first, last: ends of a chain of splits that runs as one program
+static bool v2_build_glimmer(vm_part & A, v2_build & B, std::vector<vm_out> & outs, bool first, bool last_part) {
+    const int   o = A.owner;
+    vm_cursor & C = A.C;
     const int cut = g_vm_cut;
     auto dbg = [&](size_t i) { return (uint64_t) g_vm.card[o].scratch + VM_SCRATCH/2 + i*V2_E*4; };
 #define V2_REQ(x) do { if (!(x)) { if (vm_debug()) { fprintf(stderr, "gcn-vm2: node %zu: %s\n", C.i, #x); } return false; } } while (0)
     V2_REQ(C.peek() == GGML_OP_RMS_NORM && ggml_nelements(C.v[0]) == V2_E);
-    {
-        const uint64_t x = (uint64_t) C.v[0]->src[0]->data;
-        if (C.peek(1) == GGML_OP_RMS_NORM) { // embd_norm
-            B.begin(o, x, false, vm_pf(C.take(GGML_OP_RMS_NORM), 0));
-        } else {
-            B.begin(o, x, true, 0.0f);
-        }
+    A.in    = (uint64_t) C.v[0]->src[0]->data;
+    A.first = C.peek(1) == GGML_OP_RMS_NORM; // embd_norm
+    if (first) {
+        const float eps = A.first ? vm_pf(C.take(GGML_OP_RMS_NORM), 0) : 0.0f;
+        B.begin(o, A.in, !A.first, eps);
     }
     int      il = 0;
     uint64_t dump[V2_CARDS] = {};
@@ -263,16 +272,6 @@ static bool v2_build_glimmer(int o, vm_cursor & C, v2_build & B, std::vector<vm_
             { V2_M_O, { ao->src[0] } }, { V2_M_UG, { fu->src[0], fg->src[0] } }, { V2_M_D, { fd->src[0] } } }, { m0->src[1], m1->src[1], m2->src[1], m3->src[1] });
         V2_REQ(W != nullptr);
 
-        if (il == 0) {
-            // every layer with positions uses the same ones
-            for (size_t i = 0; i < C.v.size(); i++) {
-                if (C.v[i]->op == GGML_OP_ROPE) {
-                    const ggml_tensor * r = C.v[i];
-                    B.rope(o, (uint64_t) r->src[1]->data, powf(vm_pf(r, 5), -2.0f/D), vm_pf(r, 6));
-                    break;
-                }
-            }
-        }
         v2_layer L = {};
         L.owner = o;
         for (int c = 0; c < V2_CARDS; c++) {
@@ -314,65 +313,95 @@ static bool v2_build_glimmer(int o, vm_cursor & C, v2_build & B, std::vector<vm_
         const float f[3] = { vm_pf(s0, 0), vm_pf(s1, 0), vm_pf(s2, 0) };
         B.head(nw, vm_pf(n, 0), w, nullptr, o, (uint64_t) s2->data, f);
         outs.push_back({ s2, (uint64_t) s2->data });
+        A.last = true;
     } else {
-        dump[o] = (uint64_t) last->data;
-        B.norm(nullptr, 0.0f, dump, false);
-        outs.push_back({ last, (uint64_t) last->data });
+        A.out = (uint64_t) last->data;
+        if (last_part) {
+            dump[o] = A.out;
+            B.norm(nullptr, 0.0f, dump, false);
+            outs.push_back({ last, A.out });
+        }
     }
 #undef V2_REQ
     return true;
 }
 
-static std::unique_ptr<v2_prog> v2_compile(int owner, int slot, vm_cursor & C, std::vector<vm_out> & outs) {
+static std::unique_ptr<v2_prog> v2_compile(std::vector<vm_part> & parts, std::vector<vm_out> & outs) {
     v2_init();
-    ggml_cuda_set_device(owner);
     v2_state & S = g_v2;
     v2_build B;
     for (int c = 0; c < V2_CARDS; c++) {
         B.M[c] = S.M[c];
     }
     B.H = S.H;
-    if (!v2_build_glimmer(owner, C, B, outs)) {
-        return nullptr;
+    for (vm_part & A : parts) { // every layer with positions uses the same ones
+        for (const ggml_tensor * r : A.C.v) {
+            if (r->op == GGML_OP_ROPE) {
+                B.rope(A.owner, (uint64_t) r->src[1]->data, powf(vm_pf(r, 5), -2.0f/ggml_get_op_params_i32(r, 1)), vm_pf(r, 6));
+                break;
+            }
+        }
     }
-    auto P = std::make_unique<v2_prog>();
-    P->tok = B.P.tok;
-    for (int c = 0; c < V2_CARDS; c++) {
-        P->nw[c]  = (int) B.P.w[c].size();
-        P->nc[c]  = (int) B.P.c[c].size();
-        P->gen[c] = B.P.gen[c];
-        P->cnt[c] = B.P.cnt[c];
-        if (P->nw[c] >= V2_MAXI || P->nc[c] >= V2_MAXI) {
+    for (size_t i = 0; i < parts.size(); i++) {
+        ggml_cuda_set_device(parts[i].owner);
+        if (!v2_build_glimmer(parts[i], B, outs, i == 0, i + 1 == parts.size())) {
             return nullptr;
         }
-        const size_t at = (size_t) slot*V2_MAXI;
-        memcpy(S.wh[c] + at, B.P.w[c].data(), sizeof(v2_wins)*P->nw[c]);
-        memcpy(S.ch[c] + at, B.P.c[c].data(), sizeof(v2_cins)*P->nc[c]);
-        ggml_cuda_set_device(c);
-        CUDA_CHECK(hipMemcpyAsync(S.wp[c] + at, S.wh[c] + at, sizeof(v2_wins)*P->nw[c], hipMemcpyHostToDevice, g_vm.card[c].stream));
-        CUDA_CHECK(hipMemcpyAsync(S.cp[c] + at, S.ch[c] + at, sizeof(v2_cins)*P->nc[c], hipMemcpyHostToDevice, g_vm.card[c].stream));
     }
-    ggml_cuda_set_device(owner);
+    for (int c = 0; c < V2_CARDS; c++) {
+        if (B.P.w[c].size() >= V2_MAXI || B.P.c[c].size() >= V2_MAXI) {
+            return nullptr;
+        }
+    }
+    auto P = std::make_unique<v2_prog>();
+    P->P = std::move(B.P);
     return P;
 }
 
-static void v2_launch(int c, int slot, const v2_prog & P) {
+static void v2_upload(v2_prog & P) {
     v2_state & S = g_v2;
-    v2_args A;
-    A.wprog = S.wp[c] + (size_t) slot*V2_MAXI;
-    A.cprog = S.cp[c] + (size_t) slot*V2_MAXI;
-    A.flags = (uint32_t *) S.M[c].flags;
-    A.abort = g_vm.abort;
-    A.prof  = nullptr;
-    A.gen0  = S.gen[c];
-    A.cnt0  = S.cnt[c];
-    A.tok0  = S.tok;
-    A.nw    = P.nw[c];
-    A.nc    = P.nc[c];
-    S.gen[c] += P.gen[c];
-    S.cnt[c] += P.cnt[c];
-    ggml_cuda_set_device(c);
-    (void) hipGetLastError(); // errors of earlier calls
-    vm2_main<<<V2_NC + V2_NW, VM_NTH, 0, g_vm.card[c].stream>>>(A);
-    CUDA_CHECK(hipGetLastError());
+    P.slot = S.next;
+    S.next = (S.next + 1) % VM_SLOTS;
+    if (S.slots[P.slot]) {
+        S.slots[P.slot]->slot = -1;
+    }
+    S.slots[P.slot] = &P;
+    const size_t at = (size_t) P.slot*V2_MAXI;
+    for (int c = 0; c < V2_CARDS; c++) {
+        memcpy(S.wh[c] + at, P.P.w[c].data(), sizeof(v2_wins)*P.P.w[c].size());
+        memcpy(S.ch[c] + at, P.P.c[c].data(), sizeof(v2_cins)*P.P.c[c].size());
+        ggml_cuda_set_device(c);
+        CUDA_CHECK(hipMemcpyAsync(S.wp[c] + at, S.wh[c] + at, sizeof(v2_wins)*P.P.w[c].size(), hipMemcpyHostToDevice, g_vm.card[c].stream));
+        CUDA_CHECK(hipMemcpyAsync(S.cp[c] + at, S.ch[c] + at, sizeof(v2_cins)*P.P.c[c].size(), hipMemcpyHostToDevice, g_vm.card[c].stream));
+    }
+    for (int c = 0; c < V2_CARDS; c++) {
+        CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
+    }
+}
+
+static void v2_launch(v2_prog & P) {
+    v2_state & S = g_v2;
+    if (P.slot < 0) {
+        v2_upload(P);
+    }
+    vm_gang(V2_CARDS, V2_NC + V2_NW, [&](int c, const vm_gate & gate) {
+        v2_args A;
+        A.wprog = S.wp[c] + (size_t) P.slot*V2_MAXI;
+        A.cprog = S.cp[c] + (size_t) P.slot*V2_MAXI;
+        A.flags = (uint32_t *) S.M[c].flags;
+        A.abort = g_vm.abort;
+        A.prof  = nullptr;
+        A.gate  = gate;
+        A.gen0  = S.gen[c];
+        A.cnt0  = S.cnt[c];
+        A.tok0  = S.tok;
+        A.nw    = (int32_t) P.P.w[c].size();
+        A.nc    = (int32_t) P.P.c[c].size();
+        vm2_main<<<V2_NC + V2_NW, VM_NTH, 0, g_vm.card[c].stream>>>(A);
+    });
+    for (int c = 0; c < V2_CARDS; c++) {
+        S.gen[c] += P.P.gen[c];
+        S.cnt[c] += P.P.cnt[c];
+    }
+    S.tok += P.P.tok;
 }

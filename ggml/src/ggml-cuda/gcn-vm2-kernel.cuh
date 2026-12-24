@@ -72,6 +72,7 @@ struct v2_args {
     uint32_t *      flags;         // [0..3] generation of the comm blocks, [16] finished attention blocks
     uint32_t *      abort;         // host
     uint64_t *      prof;
+    vm_gate         gate;
     uint32_t        gen0, cnt0, tok0;
     int32_t         nw, nc;
 };
@@ -936,6 +937,9 @@ static __device__ __forceinline__ void v2_comm(const v2_args & A, uint8_t * lds)
 
 static __global__ void __launch_bounds__(VM_NTH, 2) vm2_main(const v2_args A) {
     __shared__ __align__(16) uint8_t lds[V2_LDS];
+    if (!vm_enter(A.gate, (uint32_t *) lds)) {
+        return;
+    }
     __builtin_amdgcn_s_dcache_inv();
     __builtin_amdgcn_buffer_wbinvl1();
     if (blockIdx.x < V2_NC) {
