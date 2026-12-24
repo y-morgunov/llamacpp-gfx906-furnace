@@ -96,3 +96,7 @@ void ggml_cuda_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * sc
 size_t ggml_cuda_repack_nbytes_for_test(ggml_type type, int64_t ne0, int64_t ne1);
 int    ggml_cuda_repack_eff_type_for_test(ggml_type type);
 void   ggml_cuda_repack_host_for_test(ggml_type type, const void * src, void * dst, int64_t ne0, int64_t ne1);
+
+// dense Q8_0 products of prompt batches (gcn-gemm.cu)
+bool   ggml_cuda_gq_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
+char * ggml_cuda_gq_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const ggml_tensor * producer);

@@ -1,5 +1,6 @@
 #include <atomic>
 #include <mutex>
+#include "gcn-gemm.cuh"
 #include "repack-gcn.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
@@ -5203,8 +5204,94 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
 static const block_q8_1 * repack_quantize_x(ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
         int64_t ne10_padded, ggml_cuda_pool_alloc<char> & fallback, cudaStream_t stream);
 
+static bool repack_route_cache_usable(ggml_backend_cuda_context & ctx, cudaStream_t stream, bool * capturing);
+static bool repack_rc_reserve(int device, ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing);
+
+// prompt batches of Q8_0 matrices for the dense kernel of gcn-gemm.cu: columns at equal distances, all slices as one batch
+bool ggml_cuda_gq_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    static const bool    off   = getenv("GGML_CUDA_NO_GQ_GEMM") != nullptr;
+    static const int64_t min_t = getenv("GGML_CUDA_GQ_MIN_T") ? atoll(getenv("GGML_CUDA_GQ_MIN_T")) : 48;
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * x = dst->src[1];
+    return !off && ggml_cuda_info().devices[ctx.device].warp_size == 64 && dst->op == GGML_OP_MUL_MAT && a->type == GGML_TYPE_Q8_0 &&
+        a->buffer != nullptr && ggml_backend_buft_is_cuda_repack(a->buffer->buft) && a->ne[2] == 1 && a->ne[3] == 1 &&
+        a->ne[0] % 64 == 0 && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+        x->ne[1]*x->ne[2]*x->ne[3] >= min_t && x->ne[1]*x->ne[2]*x->ne[3] <= 8192 &&
+        (x->ne[2] == 1 || x->nb[2] == x->ne[1]*x->nb[1]) && (x->ne[3] == 1 || x->nb[3] == x->ne[2]*x->nb[2]) &&
+        dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst);
+}
+
+// room for the activations t in the format of that kernel; nullptr if it cannot be used now
+char * ggml_cuda_gq_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const ggml_tensor * producer) {
+    bool capturing = false;
+    if (!repack_route_cache_usable(ctx, ctx.stream(), &capturing) || capturing) {
+        return nullptr;
+    }
+    ggml_cuda_repack_route_cache & rc = ctx.repack_rc;
+    auto & e = rc.gqc[rc.gqc_next];
+    rc.gqc_next = (rc.gqc_next + 1) % ggml_cuda_repack_route_cache::N_GQ;
+    e.gen = 0;
+    const int64_t cols = t->ne[1]*t->ne[2]*t->ne[3];
+    repack_rc_reserve(ctx.device, rc, (void **) &e.buf, &e.cap, ggml_cuda_gq_x_size(t->ne[0], cols), false);
+    e.gen      = ctx.graph_gen;
+    e.data     = t->data;
+    e.k        = t->ne[0];
+    e.cols     = cols;
+    e.stride   = t->nb[1];
+    e.lo       = (const char *) t->data;
+    e.hi       = e.lo + ggml_nbytes(t);
+    e.producer = producer;
+    return e.buf;
+}
+
+static bool repack_gq_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_cuda_repack_route_cache & rc = ctx.repack_rc;
+    cudaStream_t stream = ctx.stream();
+    const int64_t K = src0->ne[0], R = src0->ne[1], T = src1->ne[1]*src1->ne[2]*src1->ne[3];
+    const char * x = nullptr;
+    for (auto & e : rc.gqc) {
+        if (e.gen == ctx.graph_gen && e.data == src1->data && e.k == K && e.cols == T && (T == 1 || e.stride == src1->nb[1])) {
+            x = e.buf;
+        }
+    }
+    bool capturing = false;
+    if (!repack_route_cache_usable(ctx, stream, &capturing) || capturing) {
+        return false;
+    }
+    if (x == nullptr) {
+        char * o = ggml_cuda_gq_reserve(ctx, src1, nullptr);
+        if (o == nullptr) {
+            return false;
+        }
+        // the producer may have left q8_1 blocks
+        const block_q8_1 * b = nullptr;
+        for (auto & e : rc.xqc) {
+            if (e.gen == ctx.graph_gen && e.data == src1->data && e.flat_n > 0 && ggml_is_contiguous(src1) && K*T <= e.flat_n) {
+                b = (const block_q8_1 *) e.buf;
+            }
+        }
+        if (b != nullptr) {
+            ggml_cuda_gq_from_blocks(b, K/QK8_1, o, K, T, stream);
+        } else {
+            ggml_cuda_gq_quantize((const float *) src1->data, src1->nb[1]/sizeof(float), o, K, T, stream);
+        }
+        x = o;
+    }
+    if (rc.gq_cnt == nullptr) {
+        ggml_cuda_set_device(ctx.device);
+        CUDA_CHECK(cudaMalloc((void **) &rc.gq_cnt, ggml_cuda_gq_cnt_size()));
+        CUDA_CHECK(cudaMemsetAsync(rc.gq_cnt, 0, ggml_cuda_gq_cnt_size(), stream));
+    }
+    ggml_cuda_pool_alloc<char> part(ctx.pool(), std::max<size_t>(ggml_cuda_gq_part_size(K, R, T), 256));
+    ggml_cuda_gq_gemm((const uint8_t *) src0->data, x, (float *) dst->data, (float *) part.get(), rc.gq_cnt, K, R, T, stream);
+    return true;
+}
+
 void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (dst->src[0] == src0 && dst->src[1] == src1 && ggml_cuda_gq_takes(ctx, dst) && repack_gq_mul_mat(ctx, src0, src1, dst)) {
+        return;
+    }
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(src1->nb[0] == sizeof(float)); // rows may be strided; dim0 must be dense
@@ -5643,6 +5730,12 @@ void ggml_cuda_repack_xq_invalidate(ggml_backend_cuda_context & ctx, const ggml_
     const char * hi = lo + ggml_nbytes(node);
     auto & rc = ctx.repack_rc;
     for (auto & e : rc.xqc) {
+        if (e.gen == ctx.graph_gen && (force || (e.producer != node && (keep == nullptr || e.producer != keep))) &&
+                lo < e.hi && e.lo < hi) {
+            e.gen = 0;
+        }
+    }
+    for (auto & e : rc.gqc) {
         if (e.gen == ctx.graph_gen && (force || (e.producer != node && (keep == nullptr || e.producer != keep))) &&
                 lo < e.hi && e.lo < hi) {
             e.gen = 0;

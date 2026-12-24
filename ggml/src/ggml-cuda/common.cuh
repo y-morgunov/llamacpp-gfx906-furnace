@@ -1596,6 +1596,22 @@ struct ggml_cuda_repack_route_cache {
     xq_entry xqc[N_XQ];
     int      xqc_next = 0;
 
+    // activations of prompt batches in the format of gcn-gemm.cu
+    struct gq_entry {
+        uint64_t     gen  = 0;
+        const void * data = nullptr;
+        int64_t      k = 0, cols = 0;
+        size_t       stride = 0;
+        const char * lo = nullptr, * hi = nullptr;
+        char       * buf = nullptr;
+        size_t       cap = 0;
+        const ggml_tensor * producer = nullptr;
+    };
+    static constexpr int N_GQ = 4;
+    gq_entry   gqc[N_GQ];
+    int        gqc_next = 0;
+    uint32_t * gq_cnt   = nullptr;
+
     std::vector<void *> retired;
 };
 
@@ -1682,6 +1698,21 @@ struct ggml_backend_cuda_context {
         bool        used     = false;
     };
     staged_copy staged[GGML_CUDA_MAX_DEVICES];
+
+    // large copies to the next card run beside the kernels, on streams of their own: see ggml_cuda_copy_piped()
+    struct piped_copy {
+        static constexpr int N_PARTS = 4;
+        void *      snap = nullptr; // on this device: the source belongs to the next batch as soon as this one is computed
+        void *      host = nullptr;
+        size_t      size = 0;
+        cudaEvent_t snap_done = nullptr, d2h_done[N_PARTS] = {}, h2d_done = nullptr;
+        bool        used = false;
+    };
+    static constexpr int N_PIPED = 4;
+    piped_copy   piped[GGML_CUDA_MAX_DEVICES][N_PIPED];
+    int          piped_next[GGML_CUDA_MAX_DEVICES] = {};
+    cudaStream_t copy_out = nullptr;
+    cudaStream_t copy_in  = nullptr;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

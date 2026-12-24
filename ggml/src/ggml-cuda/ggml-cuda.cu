@@ -1041,11 +1041,34 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFreeHost(st.host));
         }
     }
+    for (cudaStream_t s : { copy_out, copy_in }) {
+        if (s != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            CUDA_CHECK(cudaStreamDestroy(s));
+        }
+    }
+    for (auto & ring : piped) {
+        for (auto & st : ring) {
+            for (cudaEvent_t ev : { st.snap_done, st.d2h_done[0], st.d2h_done[1], st.d2h_done[2], st.d2h_done[3], st.h2d_done }) {
+                if (ev != nullptr) {
+                    CUDA_CHECK(cudaEventDestroy(ev));
+                }
+            }
+            if (st.size > 0) {
+                CUDA_CHECK(cudaFree(st.snap));
+                CUDA_CHECK(cudaFreeHost(st.host));
+            }
+        }
+    }
     repack_rc.retired.push_back(repack_rc.route_buf);
     repack_rc.retired.push_back(repack_rc.xq);
     for (auto & e : repack_rc.xqc) {
         repack_rc.retired.push_back(e.buf);
     }
+    for (auto & e : repack_rc.gqc) {
+        repack_rc.retired.push_back(e.buf);
+    }
+    repack_rc.retired.push_back(repack_rc.gq_cnt);
     for (void * p : repack_rc.retired) {
         if (p != nullptr) {
             ggml_cuda_set_device(device);
@@ -4359,6 +4382,103 @@ static bool ggml_cuda_copy_staged(ggml_backend_cuda_context * ctx_src, ggml_back
     st.used = true;
     return true;
 }
+
+static bool ggml_cuda_copy_stream(ggml_backend_cuda_context * ctx, cudaStream_t & s) {
+    if (s == nullptr) {
+        ggml_cuda_set_device(ctx->device);
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s = nullptr;
+            return false;
+        }
+        // behind everything that may still use the destination
+        cudaEvent_t ev;
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventRecord(ev, ctx->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(s, ev, 0));
+        CUDA_CHECK(cudaEventDestroy(ev));
+    }
+    return true;
+}
+
+// The same through a ring of buffers and separate copy streams: both cards go on computing while the data moves.
+// The destination is an input copy of the scheduler: ggml_backend_cuda_event_wait() has made copy_in wait for its last reader.
+static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backend_cuda_context * ctx_dst,
+                                 const void * src_ptr, void * dst_ptr, const size_t nbytes) {
+    constexpr int NP = ggml_backend_cuda_context::piped_copy::N_PARTS;
+    if (!ggml_cuda_copy_stream(ctx_src, ctx_src->copy_out) || !ggml_cuda_copy_stream(ctx_dst, ctx_dst->copy_in)) {
+        return false;
+    }
+    int  & next = ctx_src->piped_next[ctx_dst->device];
+    auto & st   = ctx_src->piped[ctx_dst->device][next];
+    ggml_cuda_set_device(ctx_src->device);
+    if (st.size < nbytes) {
+        if (st.used) {
+            CUDA_CHECK(cudaEventSynchronize(st.h2d_done));
+            st.used = false;
+        }
+        if (st.size > 0) {
+            CUDA_CHECK(cudaFree(st.snap));
+            CUDA_CHECK(cudaFreeHost(st.host));
+            st.size = 0;
+        }
+        const size_t size = GGML_PAD(nbytes, (size_t) 1 << 20);
+        if (cudaMalloc(&st.snap, size) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (cudaHostAlloc(&st.host, size, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            CUDA_CHECK(cudaFree(st.snap));
+            return false;
+        }
+        st.size = size;
+    }
+    if (st.snap_done == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.snap_done, cudaEventDisableTiming));
+        for (auto & ev : st.d2h_done) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        }
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaEventCreateWithFlags(&st.h2d_done, cudaEventDisableTiming));
+        ggml_cuda_set_device(ctx_src->device);
+    }
+    next = (next + 1) % ggml_backend_cuda_context::N_PIPED;
+
+    if (st.used) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_src->stream(), st.d2h_done[NP - 1], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_src->copy_out, st.h2d_done, 0));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(st.snap, src_ptr, nbytes, cudaMemcpyDeviceToDevice, ctx_src->stream()));
+    CUDA_CHECK(cudaEventRecord(st.snap_done, ctx_src->stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx_src->copy_out, st.snap_done, 0));
+    // in parts, so that the second half of the way starts before the first one ends
+    const size_t part = GGML_PAD((nbytes + NP - 1)/NP, 4096);
+    auto range = [&](const int i, size_t & off, size_t & n) {
+        off = std::min(nbytes, i*part);
+        n   = std::min(nbytes - off, part);
+    };
+    size_t off, n;
+    for (int i = 0; i < NP; i++) {
+        range(i, off, n);
+        if (n > 0) {
+            CUDA_CHECK(cudaMemcpyAsync((char *) st.host + off, (const char *) st.snap + off, n, cudaMemcpyDeviceToHost, ctx_src->copy_out));
+        }
+        CUDA_CHECK(cudaEventRecord(st.d2h_done[i], ctx_src->copy_out));
+    }
+    ggml_cuda_set_device(ctx_dst->device);
+    for (int i = 0; i < NP; i++) {
+        range(i, off, n);
+        if (n > 0) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->copy_in, st.d2h_done[i], 0));
+            CUDA_CHECK(cudaMemcpyAsync((char *) dst_ptr + off, (const char *) st.host + off, n, cudaMemcpyHostToDevice, ctx_dst->copy_in));
+        }
+    }
+    CUDA_CHECK(cudaEventRecord(st.h2d_done, ctx_dst->copy_in));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), st.h2d_done, 0));
+    st.used = true;
+    return true;
+}
 #endif // GGML_CUDA_NO_PEER_COPY
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
@@ -4409,6 +4529,11 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
             static const bool no_staged = getenv("GGML_CUDA_NO_STAGED_COPY") != nullptr;
             if (no_staged) {
                 return false;
+            }
+            static const bool no_piped = getenv("GGML_CUDA_NO_PIPED_COPY") != nullptr;
+            if (!no_piped && ggml_nbytes(dst) >= (size_t) 1 << 20 && (dst->flags & GGML_TENSOR_FLAG_INPUT) &&
+                    ggml_cuda_copy_piped(cuda_ctx_src, cuda_ctx_dst, src->data, dst->data, ggml_nbytes(dst))) {
+                return true;
             }
             return ggml_cuda_copy_staged(cuda_ctx_src, cuda_ctx_dst, src->data, dst->data, ggml_nbytes(dst));
 #else
@@ -9764,6 +9889,9 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 
     if (ggml_backend_is_cuda(backend)) {
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
+        if (cuda_ctx->copy_in != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->copy_in, (cudaEvent_t)event->context, 0));
+        }
     } else {
 #if 0
         // untested
