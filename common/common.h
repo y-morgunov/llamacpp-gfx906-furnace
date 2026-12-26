@@ -1323,6 +1323,10 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// large blocks use huge pages: writing a new block of tens of MB costs more in page faults than in copying
+void * common_big_alloc(size_t size);
+void   common_big_free(void * p, size_t size);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1332,6 +1336,9 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+
+    T *  allocate(size_t n)          { return (T *) common_big_alloc(n*sizeof(T)); }
+    void deallocate(T * p, size_t n) { common_big_free(p, n*sizeof(T)); }
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()

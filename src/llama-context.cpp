@@ -520,6 +520,11 @@ llama_context::llama_context(
             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
             ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
             if (reg) {
+                if (token_submit_fn == nullptr) {
+                    token_hint_fn   = (decltype(token_hint_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_hint");
+                    token_submit_fn = (decltype(token_submit_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_submit");
+                    token_link_fn   = (decltype(token_link_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_link");
+                }
                 auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
@@ -939,6 +944,8 @@ void llama_context::sched_reserve() {
 
     synchronize();
 
+    singles.clear();
+
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
@@ -1211,6 +1218,9 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & s : singles) {
+            s.active = false;
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2099,27 +2109,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = single ? single->res.get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
+
+    const bool active = single ? single->active : gf_res_prev_active == res;
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    if (!graph_reuse_disable && active && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
         // that the previous compute is still reading.
-        if (cparams.pipeline_parallel) {
+        if (cparams.pipeline_parallel && !(single && token_submit_fn())) {
             ggml_backend_sched_synchronize(sched.get());
         }
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
+        if (single) {
+            single->active = false;
+            ggml_backend_sched_synchronize(sched.get());
+        } else {
+            gf_res_prev_active = nullptr;
+        }
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -2143,7 +2160,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        if (single) {
+            single->active = true;
+        } else {
+            gf_res_prev_active = res;
+        }
     }
 
     // set the input data for the input tensors
@@ -2734,6 +2755,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         turboprefill.stage_for_ubatch(ubatch.n_tokens, cparams.n_ubatch);
 
+        // the graph of a single token always has its output, the backend leaves it out if nobody reads it
+        const uint32_t n_outputs_cur = n_outputs;
+        if (n_tokens_all <= n_single && single_begin(ubatch)) {
+            token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all);
+            n_outputs = 1;
+        }
+
         // a reallocation earlier in this batch (a multi-sequence decode ubatch ahead of the prompt tokens)
         // re-planned the allocator for that shape; every prompt ubatch after it would reallocate again
         if (ubatch.n_tokens >= 64) {
@@ -2742,7 +2770,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
+        n_outputs = n_outputs_cur;
+
         if (!res) {
+            single_end();
+
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2905,6 +2937,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
         turboprefill.finish_ubatch();
+        single_end();
     } while (mctx->next());
 
     // The scheduler only reads turboprefill.stage while processing one ubatch graph.
@@ -3307,6 +3340,67 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 
 llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
+}
+
+bool llama_context::single_begin(const llama_ubatch & ubatch) {
+    if (ubatch.n_tokens != 1 || !ubatch.token || ubatch.embd || ubatch.n_seq_id[0] != 1 || !token_hint_fn || !token_submit_fn ||
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.embeddings || cparams.cb_eval || !sampling.samplers.empty() ||
+            turboprefill.stage != 0 || !cparams.causal_attn) {
+        return false;
+    }
+
+    const llama_seq_id seq = ubatch.seq_id[0][0];
+    constexpr size_t n_max = 4;
+
+    single_graph * cur = nullptr;
+    for (auto & s : singles) {
+        if (s.seq == seq) {
+            cur = &s;
+        }
+    }
+    if (!cur && singles.size() < n_max) {
+        single_graph s;
+        s.res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        s.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(s.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_link_callback(s.sched.get(), token_link_fn);
+        s.seq = seq;
+
+        // worst case: the pool arrays grow with the sequence
+        ggml_backend_sched_synchronize(sched.get());
+        const auto mctx = memory->init_full();
+        std::swap(sched, s.sched);
+        const bool ok = mctx && graph_reserve(1, 1, 1, mctx.get()) != nullptr;
+        size_t size = 0;
+        for (auto * backend : backend_ptrs) {
+            size += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        }
+        std::swap(sched, s.sched);
+        if (!ok) {
+            LLAMA_LOG_WARN("%s: no memory for the graph of single tokens\n", __func__);
+            token_submit_fn = nullptr;
+            return false;
+        }
+        LLAMA_LOG_INFO("%s: graph of single tokens for sequence %d, compute buffers %.2f MiB\n", __func__, seq, size/1024.0/1024.0);
+        singles.push_back(std::move(s));
+        cur = &singles.back();
+    }
+    if (!cur) {
+        cur = &*std::min_element(singles.begin(), singles.end(), [](const single_graph & a, const single_graph & b) { return a.used < b.used; });
+        cur->seq = seq;
+    }
+    cur->used = ++single_passes;
+
+    single = cur;
+    std::swap(sched, single->sched);
+    return true;
+}
+
+void llama_context::single_end() {
+    if (single) {
+        std::swap(sched, single->sched);
+        single = nullptr;
+    }
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers

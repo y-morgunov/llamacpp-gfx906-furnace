@@ -1313,6 +1313,7 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
+    ggml_backend_sched_link_callback callback_link;
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
@@ -1903,7 +1904,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
-                            if (sched->n_copies > 1) {
+                            if (sched->n_copies > 1 || sched->callback_link != NULL) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
                             }
@@ -2366,6 +2367,10 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
         !ggml_backend_sched_is_host_weight(input) &&
         ggml_backend_sched_copy_input_async(sched, split_backend_id, input, input_cpy)) {
+        return;
+    }
+
+    if (sched->callback_link != NULL && sched->callback_link(input_backend, split_backend, input, input_cpy)) {
         return;
     }
 
@@ -3333,6 +3338,11 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_link_callback(ggml_backend_sched_t sched, ggml_backend_sched_link_callback callback) {
+    GGML_ASSERT(sched);
+    sched->callback_link = callback;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {

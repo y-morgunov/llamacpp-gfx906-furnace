@@ -3,6 +3,7 @@
 
 #include "ggml-backend-impl.h"
 
+#include <deque>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -105,6 +106,7 @@ static constexpr int    VM_MAXI    = 1024;         // instructions per program a
 static constexpr size_t VM_SCRATCH = 16u << 20;
 static constexpr size_t VM_HOST    = 8u << 20;
 static constexpr size_t VM_HLAYER  = 512u << 10;   // exchange area of one layer, two of them alternate
+static constexpr int    VM_FLIGHTS = 4;            // whole tokens on the cards at the same time
 
 static int vm_env(const char * name, int def) {
     const char * e = getenv(name);
@@ -188,6 +190,14 @@ struct vm_get { // part of the logits that is wanted elsewhere
     size_t n;
 };
 
+struct vm_flight { // qwen4exp: a whole token on the cards, its end is a flag in host memory
+    std::vector<const ggml_backend_cuda_context *> cards;
+    std::vector<cudaEvent_t> events;           // complete when it is done
+    std::vector<vm_get>      gets;
+    uint32_t                 seq = 0;
+    const uint8_t *          h   = nullptr;    // its logits
+};
+
 struct vm_chain {
     ~vm_chain();
     std::vector<uint64_t>    uids;
@@ -219,12 +229,13 @@ static struct vm_state {
     bool                  hot[VM_MAXC] = {};       // the last split of the card was launched by a program that reads them itself
     // qwen4exp: the end of a token is a flag in host memory, no stream or event waits for it
     bool                  full    = false;         // wait is a whole token, the next call of the backend launches it
-    std::vector<const ggml_backend_cuda_context *> run; // the launch that runs, as far as we know
-    std::vector<cudaEvent_t> run_events;           // complete when it is done
-    std::vector<vm_get>   gets;
+    bool                  want    = true;          // hints for this token, see ggml_cuda_vm_token_hint()
+    bool                  more    = false;
+    bool                  quiet   = false;         // the last graph was a whole token, it has taken its inputs
+    std::deque<vm_flight> run;                     // the tokens that run, as far as we know
     uint32_t *            done    = nullptr;       // host: last finished launch of every card, 16 words apart
     uint32_t              run_seq = 0;
-    std::atomic<uint64_t> run_y   = 0;             // its logits: the tensor, not written, and the host memory that has them; 0: none
+    std::atomic<uint64_t> run_y   = 0;             // logits of the last one: the tensor, not written, and the host memory that has them; 0: none
     const uint8_t *       run_h   = nullptr;
     size_t                run_n   = 0;
     std::atomic<bool>     open    = false;         // the caches of the cards may not be written back yet
@@ -431,6 +442,8 @@ static vm_group * vm_get_group(int owner, std::vector<const ggml_tensor *> ts, i
 
 static bool v2_free_range(const uint8_t * b, size_t size);
 static bool q4_free_range(const uint8_t * b, size_t size);
+static void q4_free_tables(const uint8_t * b, size_t size);
+static void vm_finish(size_t keep = 0);
 
 void ggml_cuda_vm_free_range(const void * base, size_t size) {
     vm_state & S = g_vm;
@@ -441,6 +454,7 @@ void ggml_cuda_vm_free_range(const void * base, size_t size) {
     ggml_cuda_vm_flush(nullptr);
     S.run_y = 0;
     const uint8_t * b = (const uint8_t *) base;
+    q4_free_tables(b, size);
     for (auto it = S.groups.begin(); it != S.groups.end(); ) {
         const uint8_t * p = (const uint8_t *) it->first;
         if (p >= b && p < b + size) {
@@ -957,33 +971,31 @@ static void vm_launch(ggml_backend_cuda_context & ctx, const vm_prog & P) {
 
 // ---------------------------------------------------------------- the splits of a token as one program
 
-// waits until the last token has written everything
-static void vm_finish() {
+// waits until at most keep tokens run, the others have written everything
+static void vm_finish(size_t keep) {
     vm_state & S = g_vm;
-    if (S.run.empty()) {
-        return;
-    }
-    const int64_t t0 = ggml_time_us();
-    for (const ggml_backend_cuda_context * ctx : S.run) {
-        for (uint32_t spin = 1; __atomic_load_n(S.done + 16*ctx->device, __ATOMIC_ACQUIRE) != S.run_seq; spin++) {
+    while (S.run.size() > keep) {
+        const vm_flight & F = S.run.front();
+        const int64_t t0 = ggml_time_us();
+        for (const ggml_backend_cuda_context * ctx : F.cards) {
+            for (uint32_t spin = 1; (int32_t) (__atomic_load_n(S.done + 16*ctx->device, __ATOMIC_ACQUIRE) - F.seq) < 0; spin++) {
 #if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__)
-            __builtin_ia32_pause();
+                __builtin_ia32_pause();
 #endif
-            if (spin % (1u << 20) == 0 && ggml_time_us() - t0 > 30*1000*1000) {
-                GGML_ABORT("gcn-vm: launch %u does not end on device %d", S.run_seq, ctx->device);
+                if (spin % (1u << 20) == 0 && ggml_time_us() - t0 > 30*1000*1000) {
+                    GGML_ABORT("gcn-vm: launch %u does not end on device %d", F.seq, ctx->device);
+                }
             }
         }
+        if (*S.abort != 0) {
+            GGML_ABORT("gcn-vm: exchange %u timed out", *S.abort);
+        }
+        for (const vm_get & g : F.gets) {
+            memcpy(g.dst, F.h + g.off, g.n);
+        }
+        S.run.pop_front();
     }
-    S.run.clear();
-    S.run_events.clear();
-    if (*S.abort != 0) {
-        GGML_ABORT("gcn-vm: exchange %u timed out", *S.abort);
-    }
-    for (const vm_get & g : S.gets) {
-        memcpy(g.dst, S.run_h + g.off, g.n);
-    }
-    S.gets.clear();
-    S.waiting = !S.wait.empty();
+    S.waiting = !S.wait.empty() || !S.run.empty();
 }
 
 // the DMA engines read past the caches of the cards, their copies need the real end of the kernels
@@ -1017,19 +1029,23 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
     static const bool flags = vm_env("GGML_CUDA_VM_FLAGS", 1) != 0;
     std::vector<vm_wait> W;
     W.swap(S.wait);
-    S.waiting = false;
-    S.full    = false;
-    vm_finish();
+    const bool want = S.want, more = S.more;
+    S.want = true;
+    S.more = false;
+    S.full = false;
+    const bool q4   = !W.empty() && W[0].prog->q4 != nullptr;
+    const bool fast = together && q4 && flags && W.back().prog->last;
+    vm_finish(fast && (dst || !want) ? VM_FLIGHTS - 1 : 0);
     if (!together) {
         ggml_cuda_vm_settle();
     }
     S.link[0] = S.link[1] = 0;
     S.run_y   = 0;
+    S.quiet   = false;
     if (W.empty()) {
         return false;
     }
     v2_prog * P = nullptr;
-    const bool q4 = W[0].prog->q4 != nullptr;
     if (together && !q4) {
         std::vector<uint64_t> uids;
         for (const vm_wait & w : W) {
@@ -1051,7 +1067,6 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
     static const bool timing = vm_env("GGML_CUDA_VM_TIME", 0) != 0;
     static int64_t tm[4] = {}, tprev = 0;
     static int     ntm = 0;
-    const bool fast = together && q4 && flags && W.back().prog->last;
     if (P || (together && q4)) {
         const int64_t t0 = timing ? ggml_time_us() : 0;
         if (*S.abort != 0) {
@@ -1066,30 +1081,41 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
         if (P) {
             v2_launch(*P);
         } else {
+            q4_how how;
             if (fast) {
                 const q4_args & A = Q.back()->A;
-                S.run_y = A.y;
-                S.run_n = (size_t) A.vrows*4;
-                if (dst == nullptr) {
-                    dst = q4_logits_mem(S.run_n);
+                if (want) {
+                    S.run_y = A.y;
+                    S.run_n = (size_t) A.vrows*4;
+                    if (dst == nullptr) {
+                        dst = q4_logits_mem(S.run_n);
+                    }
+                    S.run_h = (const uint8_t *) dst;
                 }
-                S.run_h = (const uint8_t *) dst;
+                how.yh    = (uint64_t) dst;
+                how.flag  = true;
+                how.head  = want;
+                how.share = !more;
             }
-            q4_launch(Q, fast ? (uint64_t) dst : 0);
+            q4_launch(Q, how);
             for (const vm_wait & w : W) {
                 S.inputs[w.ctx->device].clear();
                 S.hot[w.ctx->device] = true;
             }
         }
         if (fast) {
+            vm_flight F;
             for (const vm_wait & w : W) {
-                S.run.push_back(w.ctx);
+                F.cards.push_back(w.ctx);
             }
             for (const auto & e : S.events) {
-                S.run_events.push_back(e.second);
+                F.events.push_back(e.second);
             }
+            F.seq = S.run_seq;
+            F.h   = (const uint8_t *) dst;
+            S.run.push_back(std::move(F));
             S.events.clear();
-            S.waiting = S.open = true;
+            S.waiting = S.open = S.quiet = true;
         }
         if (timing) { // us per token: host before the launch, launch, cards
             const int64_t t1 = ggml_time_us();
@@ -1125,7 +1151,7 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
             ggml_cuda_set_device(w.ctx->device);
             if (q4) {
                 vm_copy_inputs(*w.ctx);
-                g_q4.launch++;
+                g_q4.epoch++;
                 w.run(w.cgraph);
             } else {
                 vm_launch(*w.ctx, *w.prog);
@@ -1177,8 +1203,8 @@ void ggml_cuda_vm_flush(const ggml_backend_cuda_context * ctx) {
             break;
         }
     }
-    for (const ggml_backend_cuda_context * r : S.run) {
-        if (ctx == nullptr || r == ctx) {
+    for (const vm_flight & F : S.run) {
+        if (ctx == nullptr || std::count(F.cards.begin(), F.cards.end(), ctx) > 0) {
             vm_finish();
             break;
         }
@@ -1186,6 +1212,27 @@ void ggml_cuda_vm_flush(const ggml_backend_cuda_context * ctx) {
     if (ctx) {
         ggml_cuda_set_device(ctx->device);
     }
+}
+
+// launches what has been collected, the tokens that run go on
+static void vm_submit() {
+    vm_state & S = g_vm;
+    if (S.full || !S.wait.empty()) {
+        vm_launch_waiting(S.full);
+    }
+}
+
+void ggml_cuda_vm_token_hint(bool logits, bool more) {
+    std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
+    vm_submit(); // the hint is for the next one
+    g_vm.want = logits;
+    g_vm.more = more;
+}
+
+bool ggml_cuda_vm_token_submit() {
+    std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
+    vm_submit();
+    return g_vm.quiet;
 }
 
 bool ggml_cuda_vm_get(const ggml_backend_cuda_context & ctx, const ggml_tensor * t, void * dst, size_t offset, size_t size) {
@@ -1215,9 +1262,24 @@ bool ggml_cuda_vm_get(const ggml_backend_cuda_context & ctx, const ggml_tensor *
     if (S.run.empty()) {
         memcpy(dst, S.run_h + (p - S.run_y), size);
     } else {
-        S.gets.push_back({ (size_t) (p - S.run_y), dst, size });
+        S.run.back().gets.push_back({ (size_t) (p - S.run_y), dst, size });
     }
     return true;
+}
+
+bool ggml_cuda_vm_token_link(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    vm_state & S = g_vm;
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
+    const vm_prog * p = S.wait.empty() || S.full ? nullptr : S.wait.back().prog;
+    const uint64_t  s = (uint64_t) src->data;
+    if (p == nullptr || !ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst) || !((s == p->out && S.link[0] == 0) || (s == p->out2 && S.link[1] == 0))) {
+        return false;
+    }
+    return ggml_cuda_vm_link(src, dst, [=] {
+        ggml_backend_synchronize(backend_src);
+        ggml_backend_synchronize(backend_dst);
+        ggml_backend_tensor_copy(src, dst);
+    });
 }
 
 bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy) {
@@ -1250,9 +1312,9 @@ bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event) {
             return true;
         }
     }
-    for (const ggml_backend_cuda_context * r : S.run) {
-        if (r == &ctx) {
-            S.run_events.push_back((cudaEvent_t) event);
+    for (auto F = S.run.rbegin(); F != S.run.rend(); ++F) {
+        if (std::count(F->cards.begin(), F->cards.end(), &ctx) > 0) {
+            F->events.push_back((cudaEvent_t) event);
             return true;
         }
     }
@@ -1265,7 +1327,10 @@ void ggml_cuda_vm_event_use(const void * event) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
-    bool hit = std::count(S.run_events.begin(), S.run_events.end(), (cudaEvent_t) event) > 0;
+    bool hit = false;
+    for (const vm_flight & F : S.run) {
+        hit = hit || std::count(F.events.begin(), F.events.end(), (cudaEvent_t) event) > 0;
+    }
     for (const auto & e : S.events) {
         hit = hit || e.second == (cudaEvent_t) event;
     }
@@ -1418,7 +1483,7 @@ bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context & ctx, ggml_cgraph * c
             busy = busy || w.ctx->device == ctx.device;
         }
         if (P->first || busy) {
-            ggml_cuda_vm_flush(nullptr);
+            vm_submit();
         }
         if (P->first || (!S.wait.empty() && S.link[0] == P->in && S.link[1] == P->in2 && !P->q4 == !S.wait.back().prog->q4)) {
             S.wait.push_back({ &ctx, cgraph, P, run, {} });
@@ -1435,8 +1500,10 @@ bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context & ctx, ggml_cgraph * c
     ggml_cuda_vm_flush(nullptr);
     ggml_cuda_vm_settle();
     S.run_y = 0;
+    S.quiet = S.more = false;
+    S.want  = true;
     vm_copy_inputs(ctx);
-    g_q4.launch++;
+    g_q4.epoch++;
     ggml_cuda_set_device(ctx.device);
     if (!P) {
         return false;
@@ -1474,6 +1541,9 @@ void ggml_cuda_vm_settle() {}
 bool ggml_cuda_vm_get(const ggml_backend_cuda_context &, const ggml_tensor *, void *, size_t, size_t) { return false; }
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
 bool ggml_cuda_vm_link(const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
+void ggml_cuda_vm_token_hint(bool, bool) {}
+bool ggml_cuda_vm_token_submit() { return false; }
+bool ggml_cuda_vm_token_link(ggml_backend_t, ggml_backend_t, const ggml_tensor *, ggml_tensor *) { return false; }
 bool ggml_cuda_vm_event_record(ggml_backend_cuda_context &, void *) { return false; }
 void ggml_cuda_vm_event_use(const void *) {}
 

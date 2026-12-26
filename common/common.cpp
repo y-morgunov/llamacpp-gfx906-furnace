@@ -14,6 +14,9 @@
 #include "speculative.h"
 #include "unicode.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
@@ -2419,6 +2422,32 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+static constexpr size_t COMMON_HUGE_PAGE = 2u << 20;
+
+void * common_big_alloc(size_t size) {
+#if defined(__linux__)
+    if (size >= 2*COMMON_HUGE_PAGE) {
+        void * p = nullptr;
+        if (posix_memalign(&p, COMMON_HUGE_PAGE, size) != 0) {
+            throw std::bad_alloc();
+        }
+        madvise(p, size, MADV_HUGEPAGE);
+        return p;
+    }
+#endif
+    return ::operator new(size);
+}
+
+void common_big_free(void * p, size_t size) {
+#if defined(__linux__)
+    if (size >= 2*COMMON_HUGE_PAGE) {
+        free(p);
+        return;
+    }
+#endif
+    ::operator delete(p);
 }
 
 size_t common_prompt_checkpoint::size() const {

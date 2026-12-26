@@ -11508,6 +11508,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+    if (strcmp(name, "ggml_backend_token_hint") == 0) {
+        return (void *)ggml_cuda_vm_token_hint;
+    }
+    if (strcmp(name, "ggml_backend_token_submit") == 0) {
+        return (void *)ggml_cuda_vm_token_submit;
+    }
+    if (strcmp(name, "ggml_backend_token_link") == 0) {
+        return (void *)ggml_cuda_vm_token_link;
+    }
     return nullptr;
 }
 

@@ -33,6 +33,13 @@ bool ggml_cuda_vm_get(const ggml_backend_cuda_context & ctx, const ggml_tensor *
 bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy);
 // true: the next launch reads src itself, dst is not written; copy() is called if the regular kernels run instead
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context & ctx, const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy);
+// Tokens in flight: a token is launched behind those that still run, the cards then work on different tokens.
+// logits: the next token needs them, more: another token follows at once
+void ggml_cuda_vm_token_hint(bool logits, bool more);
+// launches a collected token; true: the cards read none of the inputs of its graph any more
+bool ggml_cuda_vm_token_submit();
+// ggml_cuda_vm_link() before the scheduler waits for the destination, nothing is copied
+bool ggml_cuda_vm_token_link(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst);
 // true: the event will be recorded after the launch
 bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event);
 void ggml_cuda_vm_event_use(const void * event);

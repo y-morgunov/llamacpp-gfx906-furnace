@@ -292,6 +292,10 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // the graph of the sequence is used for this ubatch until single_end(); false: the pass is not a plain single token
+    bool single_begin(const llama_ubatch & ubatch);
+    void single_end();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -414,6 +418,24 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // Graphs of single-token passes: one for every sequence that generates, with its own scheduler and compute buffers.
+    // Such a pass does not rebuild its graph after other batches, and it does not wait for the pass before it.
+    struct single_graph {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        llama_seq_id           seq    = -1;
+        uint64_t               used   = 0;
+        bool                   active = false; // res is allocated in sched
+    };
+    std::vector<single_graph> singles;
+    single_graph *            single        = nullptr; // of this ubatch: its scheduler and the one of the context are swapped
+    uint64_t                  single_passes = 0;
+
+    // functions of a backend that keeps several tokens in flight
+    void (*token_hint_fn)(bool logits, bool more) = nullptr;
+    bool (*token_submit_fn)()                     = nullptr;
+    ggml_backend_sched_link_callback token_link_fn = nullptr;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;

@@ -407,6 +407,10 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // true: the backend of the next split reads src where it is, called before the scheduler waits for dst
+    typedef bool (*ggml_backend_sched_link_callback)(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
+    GGML_API void                 ggml_backend_sched_set_link_callback(ggml_backend_sched_t sched, ggml_backend_sched_link_callback callback);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
