@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <deque>
 #include <map>
 #include <vector>
 
@@ -59,6 +60,9 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+
+    void     set_lookahead(llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
+    uint32_t max_lookahead() const;
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -296,6 +300,14 @@ private:
     bool single_begin(const llama_ubatch & ubatch, const llama_memory_context_i * mctx_cur);
     void single_end();
 
+    // the first pass ahead was that of this batch, its results become the outputs
+    bool ahead_adopt(const llama_batch_ext & batch);
+    // starts the passes of these tokens that are not running yet
+    void ahead_launch(llama_seq_id seq, llama_pos pos, const std::vector<llama_token> & tokens);
+    bool ahead_run   (llama_seq_id seq, llama_pos pos, llama_token token);
+    // takes back all but the first keep passes
+    void ahead_drop(size_t keep = 0);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -433,9 +445,32 @@ private:
     uint64_t                  single_passes = 0;
 
     // functions of a backend that keeps several tokens in flight
-    void (*token_hint_fn)(bool logits, bool more) = nullptr;
-    bool (*token_submit_fn)()                     = nullptr;
+    void     (*token_hint_fn)  (bool logits, bool more, bool ahead) = nullptr;
+    bool     (*token_submit_fn)()            = nullptr;
+    uint64_t (*token_ahead_fn) ()            = nullptr;
+    bool     (*token_adopt_fn) (uint64_t id) = nullptr;
+    void     (*token_cancel_fn)(uint64_t id) = nullptr;
     ggml_backend_sched_link_callback token_link_fn = nullptr;
+
+    // Lookahead, see llama_set_lookahead(): passes of tokens that are not confirmed yet, in the order of their positions.
+    // The memory module already has these tokens, the backend keeps the recurrent states before each of them.
+    struct ahead_pass {
+        uint64_t     id;     // in the backend
+        llama_seq_id seq;
+        llama_pos    pos;
+        llama_token  token;
+        float *      logits;
+    };
+    static constexpr size_t n_ahead_max = 3;
+    static constexpr size_t n_ahead_buf = 8;
+
+    std::deque<ahead_pass>           ahead;
+    std::vector<llama_token>         ahead_next;           // wanted with the next decode
+    llama_seq_id                     ahead_next_seq = -1;
+    std::unique_ptr<llama_batch_ext> ahead_batch;
+    ggml_backend_buffer_ptr          ahead_buf;            // logits of the last n_ahead_buf passes
+    uint64_t                         ahead_n     = 0;
+    uint32_t                         ahead_pause = 0;      // decodes without it after a pass that the backend did not take
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;

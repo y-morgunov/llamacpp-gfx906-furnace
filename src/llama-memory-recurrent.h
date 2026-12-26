@@ -58,6 +58,9 @@ public:
 
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
+    // the last tokens of the sequence, from p0 on, are taken back; the caller has the state before them
+    void seq_undo(llama_seq_id seq_id, llama_pos p0);
+
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 

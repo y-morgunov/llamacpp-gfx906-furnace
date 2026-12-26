@@ -564,6 +564,14 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     return success;
 }
 
+void llama_memory_recurrent::seq_undo(llama_seq_id seq_id, llama_pos p0) {
+    const int32_t tail = cells[seq_id].tail;
+    if (tail >= 0 && cells[tail].pos >= p0) {
+        cells[tail].pos    = p0 - 1;
+        cells[tail].rs_max = 0;
+    }
+}
+
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;

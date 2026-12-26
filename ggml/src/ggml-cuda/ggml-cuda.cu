@@ -4577,7 +4577,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
-    ggml_cuda_vm_flush(cuda_ctx);
+    ggml_cuda_vm_flush(cuda_ctx, false);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
@@ -11516,6 +11516,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_token_link") == 0) {
         return (void *)ggml_cuda_vm_token_link;
+    }
+    if (strcmp(name, "ggml_backend_token_ahead") == 0) {
+        return (void *)ggml_cuda_vm_token_ahead;
+    }
+    if (strcmp(name, "ggml_backend_token_adopt") == 0) {
+        return (void *)ggml_cuda_vm_token_adopt;
+    }
+    if (strcmp(name, "ggml_backend_token_cancel") == 0) {
+        return (void *)ggml_cuda_vm_token_cancel;
     }
     return nullptr;
 }

@@ -23,6 +23,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "lookahead.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -435,6 +436,8 @@ struct server_slot {
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
+
+    common_lookahead lookahead;
     int32_t n_gen_last = 0;
 
     void reset() {
@@ -464,6 +467,7 @@ struct server_slot {
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
+        lookahead.reset_stats();
         n_accepted_per_pos.clear();
 
         n_predict_max = -1;
@@ -825,6 +829,10 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        if (lookahead.n_guess > 0) {
+            SLT_INF(*this, "       lookahead = %d of %d tokens guessed, %d right\n", (int) lookahead.n_guess, (int) lookahead.n_all, (int) lookahead.n_right);
+        }
     }
 
     json to_json(bool only_metrics = false) const {
@@ -1133,6 +1141,10 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
+
+    uint32_t     n_lookahead       = 0; // env: LLAMA_LOOKAHEAD, tokens evaluated ahead of time
+    uint32_t     n_lookahead_match = 2; // env: LLAMA_LOOKAHEAD_MATCH, last tokens that an earlier part of the text must share
+    llama_tokens lookahead_next;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1583,6 +1595,17 @@ private:
             };
 
             slot.reset();
+        }
+
+        {
+            const char * LLAMA_LOOKAHEAD       = getenv("LLAMA_LOOKAHEAD");
+            const char * LLAMA_LOOKAHEAD_MATCH = getenv("LLAMA_LOOKAHEAD_MATCH");
+            n_lookahead       = LLAMA_LOOKAHEAD       ? std::max(0, atoi(LLAMA_LOOKAHEAD))       : 0;
+            n_lookahead_match = LLAMA_LOOKAHEAD_MATCH ? std::max(1, atoi(LLAMA_LOOKAHEAD_MATCH)) : 2;
+            n_lookahead       = std::min(n_lookahead, llama_max_lookahead(ctx_tgt));
+            if (n_lookahead) {
+                SRV_INF("up to %u tokens are evaluated ahead after %u matching ones\n", n_lookahead, n_lookahead_match);
+            }
         }
 
         {
@@ -4730,6 +4753,15 @@ private:
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
+        }
+
+        // one chat generates: the tokens that will probably follow are evaluated at once, see llama_set_lookahead()
+        if (n_lookahead > 0 && !spec && batch.view.size() == 1 && has_output && !batch.tokens[off].is_prompt && batch.tokens[off].i_embd < 0) {
+            server_slot * slot = get_slot_by_id(batch.tokens[off].id_slot);
+            if (slot) {
+                slot->lookahead.guess(slot->prompt.tokens.get_tokens(), n_lookahead, n_lookahead_match, lookahead_next);
+                llama_set_lookahead(ctx_tgt, slot->id, lookahead_next.data(), lookahead_next.size());
+            }
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding

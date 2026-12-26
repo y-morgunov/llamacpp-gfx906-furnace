@@ -39,6 +39,12 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 
+// Lookahead: tokens that will probably follow the single token of the next llama_decode() call. A backend that keeps several
+// tokens in flight evaluates them at once. A later llama_decode() of the right token takes over the result, a wrong one is
+// taken back, so the outputs do not depend on it. Only the first llama_max_lookahead() tokens are used, 0: not supported.
+LLAMA_API void     llama_set_lookahead(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
+LLAMA_API uint32_t llama_max_lookahead(const struct llama_context * ctx);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

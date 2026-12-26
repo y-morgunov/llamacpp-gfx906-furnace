@@ -94,6 +94,9 @@ public:
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
 
+    // seq_rm() of the last tokens when the backend itself goes back to the recurrent state before them
+    void seq_undo(llama_seq_id seq_id, llama_pos p0);
+
     // Row that keeps the pooled key of the pool with this last cell, both over all streams.
     int64_t kpool_row(int64_t cell) const;
 

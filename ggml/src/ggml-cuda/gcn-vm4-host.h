@@ -36,6 +36,8 @@ struct q4_prog {
     int       slot = -1;                          // place on the card, from the first launch on
     uint64_t  epoch = 0;                          // the pool arrays of the card are up to date if it is the current one
     uint64_t  skip = 0;                           // input that says nothing for one token
+    uint64_t  rs = 0, rs_size = 0;                // buffer with the states of the card
+    int       cell = -1;                          // the states of the token go to this row
     std::vector<const ggml_tensor *> half;        // residual after every half of a layer
     std::vector<q4_mem>              mem;
 };
@@ -59,6 +61,15 @@ struct q4_how { // kind of a launch
     bool     flag  = false;                       // the cards report the end of launch g_vm.run_seq
     bool     head  = true;                        // the logits are needed
     bool     share = true;                        // all cards compute them
+    uint64_t ahead = 0;                           // number of a token that may be taken back
+};
+
+// States of the sequences. A token ahead writes them to the next one of Q4_COPIES buffers with the same layout, the first one is that of the graph
+static constexpr int Q4_COPIES = VM_FLIGHTS;
+struct q4_states {
+    uint64_t  base = 0, size = 0;
+    uint8_t * copy[Q4_COPIES] = {};
+    std::map<int, std::vector<q4_mem>> rows;      // by cell
 };
 
 static struct q4_state {
@@ -72,6 +83,9 @@ static struct q4_state {
     uint64_t   launch = 0;                        // number of launches
     std::map<const void *, q4_table> tables;      // by the input tensor
     std::map<uint64_t, q4_head> heads;            // by the output matrix
+    q4_states  st[VM_MAXC];
+    std::map<int, int> loc;                       // buffer with the states of a cell, none: 0
+    std::deque<std::pair<uint64_t, int>> ahead;   // tokens that may be taken back: number, cell
     uint8_t *  yh      = nullptr;                 // logits, host memory
     size_t     yh_size = 0;
 } g_q4;
@@ -116,6 +130,13 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
     auto W = [&](const ggml_tensor * t, int64_t K, int64_t M, int64_t n = 1) { return need(q4_is_w(t, K, M, n), t); };
     auto F = [&](const ggml_tensor * t, ggml_type type, int64_t n) { return need(t->type == type && ggml_nelements(t) == n && ggml_is_contiguous(t), t); };
     auto same = [&](uint64_t & a, const ggml_tensor * t) { a = need(a == 0 || a == (uint64_t) t->data, t); };
+    auto state = [&](const ggml_tensor * t) { // all of them are in one buffer
+        const ggml_backend_buffer_t b = t->view_src ? t->view_src->buffer : t->buffer;
+        const uint64_t p = (uint64_t) ggml_backend_buffer_get_base(b);
+        need(P->rs == 0 || P->rs == p, t);
+        P->rs      = p;
+        P->rs_size = ggml_backend_buffer_get_size(b);
+    };
     auto rope = [&](const ggml_tensor * r) {
         const int32_t * s = (const int32_t *) r->op_params + 11;
         need(ggml_get_op_params_i32(r, 1) == 64 && ggml_get_op_params_i32(r, 2) == GGML_ROPE_TYPE_IMROPE && vm_pf(r, 6) == 1.0f && vm_pf(r, 7) == 0.0f &&
@@ -149,6 +170,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
             P->ple.pd   = (uint64_t) n[15]->data;
             P->ple.conv = F(n[17]->src[0], GGML_TYPE_F16, 4*8192);
             P->mem.push_back({ n[15], P->ple.pd, 8192*36, F32, true });
+            state(n[15]);
             Q4_REQ(ok && fabsf(vm_pf(n[4], 0)*sqrtf(2048.0f) - 1.0f) < 1e-6f && ggml_get_op_params_i32(n[16], 4) == 3 && vm_pf(n[7], 0) == 1e-6f &&
                    ggml_nelements(n[15]) == 9*8192 && (uint64_t) n[21]->src[0]->data == xd);
             L.kind |= Q4_K_PLE;
@@ -198,6 +220,12 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 Q4_REQ(vm_pf(n[9], 0) == L.eps_l2 && vm_pf(n[10], 0) == L.l2 && vm_pf(n[18], 0) == eps);
                 P->mem.push_back({ n[3],  L.rd, 24576*4,  F32, true });
                 P->mem.push_back({ n[17], L.sd, 524288*4, F32, true });
+                for (const ggml_tensor * t : { n[0]->src[0], n[3], n[6]->src[0], n[17] }) {
+                    state(t);
+                }
+                const int cell = (int) ((L.sd - L.ss)/(524288*4));
+                need(P->cell < 0 || P->cell == cell, n[17]);
+                P->cell = cell;
             } else if (h == 0) { // full attention over the best pools of 4 cells
                 const auto n = take({ GGML_OP_MUL_MAT, GGML_OP_SET_ROWS, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_SCALE,
                     GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_SET_ROWS });
@@ -262,6 +290,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                     const auto p = take({ GGML_OP_GET_ROWS, GGML_OP_MUL_MAT, GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL });
                     Q4_REQ(C.ok && P->ple.key == 0);
                     P->ple.ps    = (uint64_t) p[0]->src[0]->data;
+                    state(p[0]->src[0]);
                     P->ple.value = W(p[1]->src[0], 2048, 2048);
                     P->ple.emb   = F(p[1]->src[1], F32, 2048);
                     P->ple.key   = W(p[3]->src[0], 2048, 8192);
@@ -393,6 +422,18 @@ static void q4_free_head(q4_head & H) {
 
 static bool q4_free_range(const uint8_t * b, size_t size) {
     bool any = false;
+    for (int c = 0; c < VM_MAXC; c++) {
+        q4_states & D = g_q4.st[c];
+        const uint8_t * p = (const uint8_t *) D.base;
+        if (p && p >= b && p < b + size) {
+            for (uint8_t * m : D.copy) {
+                CUDA_CHECK(hipFree(m));
+            }
+            D = {};
+            g_q4.loc.clear();
+            g_q4.ahead.clear();
+        }
+    }
     for (auto it = g_q4.heads.begin(); it != g_q4.heads.end(); ) {
         const uint8_t * p = (const uint8_t *) it->first;
         if (p >= b && p < b + size) {
@@ -454,6 +495,97 @@ static const q4_head & q4_get_head(const std::vector<q4_prog *> & P) {
         std::fill(H.r, H.r + n, 0);
     }
     return H;
+}
+
+// memory for the states of tokens ahead
+static bool q4_can_go_ahead(const std::vector<vm_wait> & W) {
+    static bool failed = false;
+    const auto & A = g_q4.ahead;
+    if (W[0].prog->q4 && std::count_if(A.begin(), A.end(), [&](const std::pair<uint64_t, int> & a) { return a.second == W[0].prog->q4->cell; }) >= Q4_COPIES - 1) {
+        return false;
+    }
+    for (const vm_wait & w : W) {
+        const q4_prog * p = w.prog->q4.get();
+        if (failed || p == nullptr || p->cell < 0 || p->cell != W[0].prog->q4->cell) {
+            return false;
+        }
+        q4_states & D = g_q4.st[p->card];
+        if (D.base != p->rs || D.size != p->rs_size) {
+            GGML_ASSERT(D.base == 0);
+            D.base = p->rs;
+            D.size = p->rs_size;
+            ggml_cuda_set_device(p->card);
+            for (int k = 1; k < Q4_COPIES; k++) {
+                if (hipMalloc((void **) &D.copy[k], D.size) != hipSuccess) {
+                    (void) hipGetLastError();
+                    GGML_LOG_WARN("%s: no memory for copies of the states on device %d\n", __func__, p->card);
+                    failed = true;
+                    return false;
+                }
+            }
+        }
+        std::vector<q4_mem> & R = D.rows[p->cell];
+        if (R.empty()) {
+            std::copy_if(p->mem.begin(), p->mem.end(), std::back_inserter(R), [&](const q4_mem & m) { return m.p >= D.base && m.p < D.base + D.size; });
+        }
+    }
+    return true;
+}
+
+static bool q4_adopt(uint64_t id) {
+    auto & V = g_q4.ahead;
+    const auto it = std::find_if(V.begin(), V.end(), [&](const std::pair<uint64_t, int> & a) { return a.first == id; });
+    if (it == V.end()) {
+        return false;
+    }
+    V.erase(it);
+    return true;
+}
+
+static void q4_cancel(uint64_t id) {
+    auto & V = g_q4.ahead;
+    const auto it = std::find_if(V.begin(), V.end(), [&](const std::pair<uint64_t, int> & a) { return a.first == id; });
+    if (it == V.end()) {
+        return;
+    }
+    const int cell = it->second;
+    for (auto i = it; i != V.end(); ) {
+        if (i->second == cell) {
+            int & k = g_q4.loc[cell];
+            k = (k + Q4_COPIES - 1) % Q4_COPIES;
+            i = V.erase(i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+// The regular kernels and copies need the states where the graph has them. The cards are idle.
+// Tokens ahead are taken back, whoever asks does not know of them
+static void q4_home() {
+    q4_state & S = g_q4;
+    while (!S.ahead.empty()) {
+        q4_cancel(S.ahead.front().first);
+    }
+    bool any = false;
+    for (const auto & l : S.loc) {
+        for (int c = 0; c < VM_MAXC && l.second != 0; c++) {
+            const q4_states & D = S.st[c];
+            const auto rows = D.rows.find(l.first);
+            if (D.base == 0 || rows == D.rows.end()) {
+                continue;
+            }
+            ggml_cuda_set_device(c);
+            for (const q4_mem & m : rows->second) {
+                CUDA_CHECK(hipMemcpyDtoDAsync((hipDeviceptr_t) m.p, (hipDeviceptr_t) (D.copy[l.second] + (m.p - D.base)), m.size, g_vm.card[c].stream));
+            }
+            any = true;
+        }
+    }
+    S.loc.clear();
+    for (int c = 0; c < g_vm.ncards && any; c++) {
+        CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
+    }
 }
 
 // the tokens in flight are done with the arrays
@@ -663,6 +795,24 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
             }
             A.hx = share ? (uint64_t) (host + Q4_H_X) : 0;
             A.yh = how.yh;
+        }
+    }
+    if (P[0]->cell >= 0) { // where the states are
+        const int  cs = T[0].tk.s_copy, cd = P[0]->cell;
+        const auto ls = S.loc.find(cs);
+        const int  from = ls == S.loc.end() ? 0 : ls->second;
+        const int  to   = how.ahead ? (from + 1) % Q4_COPIES : cs == cd ? from : 0;
+        GGML_ASSERT(how.ahead == 0 || cs == cd);
+        for (int i = 0; i < n; i++) {
+            const q4_states & D = S.st[P[i]->card];
+            T[i].ds = from ? (uint64_t) D.copy[from] - D.base : 0;
+            T[i].dd = to   ? (uint64_t) D.copy[to]   - D.base : 0;
+        }
+        if (from != 0 || to != 0) {
+            S.loc[cd] = to;
+        }
+        if (how.ahead) {
+            S.ahead.push_back({ how.ahead, cd });
         }
     }
     if (how.flag) {

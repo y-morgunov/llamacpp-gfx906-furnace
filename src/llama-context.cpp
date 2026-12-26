@@ -525,6 +525,9 @@ llama_context::llama_context(
                     token_hint_fn   = (decltype(token_hint_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_hint");
                     token_submit_fn = (decltype(token_submit_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_submit");
                     token_link_fn   = (decltype(token_link_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_link");
+                    token_ahead_fn  = (decltype(token_ahead_fn))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_ahead");
+                    token_adopt_fn  = (decltype(token_adopt_fn))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_adopt");
+                    token_cancel_fn = (decltype(token_cancel_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_cancel");
                 }
                 auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
                 if (ggml_backend_set_n_threads_fn) {
@@ -559,6 +562,9 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->on_access = [this] { ahead_drop(); };
+        }
     }
 
     // init backends
@@ -1569,6 +1575,7 @@ void llama_context::set_embeddings(bool value) {
     // the toggle changes the graph shape (pooled: logits only; pooling NONE: the reserve graph outputs all tokens,
     // which crashed ggml_gallocr on the first /completion), so re-reserve on every toggle
     if (cparams.embeddings != value) {
+        ahead_drop();
         sched_need_reserve = true;
     }
 
@@ -1580,6 +1587,7 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 
     if (cparams.embeddings_nextn != value || cparams.embeddings_nextn_masked != masked) {
         // these flags change the graph shape
+        ahead_drop();
         sched_need_reserve = true;
     }
 
@@ -1978,6 +1986,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
+    if (cparams.causal_attn != value) {
+        ahead_drop();
+    }
+
     // no scheduler reserve needed because graph shapes must not depend on causal_attn, a flip only rebuilds the graph
 
     cparams.causal_attn = value;
@@ -1991,6 +2003,8 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
+
+    ahead_drop();
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
@@ -2051,6 +2065,8 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         return;
     }
 
+    ahead_drop();
+
     loras.reset(new llama_adapter_loras());
 
     for (size_t i = 0; i < n_adapters; i ++) {
@@ -2094,6 +2110,7 @@ bool llama_context::set_adapter_cvec(
                 int32_t   n_embd,
                 int32_t   il_start,
                 int32_t   il_end) {
+    ahead_drop();
     LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
 
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
@@ -2449,6 +2466,13 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// LLAMA_SINGLE_TOKEN_PASSES=n: batches of up to n tokens (several slots decoding) run one token per pass,
+// which pays off when a backend has a fast path for single tokens
+static uint32_t single_token_passes() {
+    static const uint32_t n = getenv("LLAMA_SINGLE_TOKEN_PASSES") ? (uint32_t) atoi(getenv("LLAMA_SINGLE_TOKEN_PASSES")) : 0;
+    return n;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2464,6 +2488,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                 __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
         return -1;
+    }
+
+    std::vector<llama_token> next;
+    next.swap(ahead_next);
+    if (!ahead.empty()) {
+        if (ahead_adopt(batch_inp)) {
+            if (*batch_inp.tokens[0].seq_ids.begin() == ahead_next_seq) {
+                ahead_launch(ahead_next_seq, batch_inp.tokens[0].pos[0] + 1, next);
+            }
+            return 0;
+        }
+        ahead_drop();
+    }
+    if (batch_inp.tokens.size() != 1 || !batch_inp.tokens[0].output || batch_inp.tokens[0].seq_ids.count(ahead_next_seq) == 0 || max_lookahead() == 0) {
+        next.clear();
+    } else if (ahead_pause > 0) {
+        ahead_pause--;
+        next.clear();
     }
 
     const bool has_embd_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0;
@@ -2637,9 +2679,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
-    // LLAMA_SINGLE_TOKEN_PASSES=n: batches of up to n tokens (several slots decoding) run one token per pass,
-    // which pays off when a backend has a fast path for single tokens
-    static const uint32_t n_single = getenv("LLAMA_SINGLE_TOKEN_PASSES") ? (uint32_t) atoi(getenv("LLAMA_SINGLE_TOKEN_PASSES")) : 0;
+    const uint32_t n_single = single_token_passes();
     const uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : cparams.n_ubatch;
 
     while (true) {
@@ -2759,8 +2799,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // the graph of a single token always has its output, the backend leaves it out if nobody reads it
         const uint32_t n_outputs_cur = n_outputs;
         if (n_tokens_all <= n_single && single_begin(ubatch, mctx.get())) {
-            token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all);
+            token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all || !next.empty(), false);
             n_outputs = 1;
+        } else {
+            next.clear();
         }
 
         // a reallocation earlier in this batch (a multi-sequence decode ubatch ahead of the prompt tokens)
@@ -3021,7 +3063,126 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
 
+    if (!next.empty()) {
+        ahead_launch(ahead_next_seq, batch_inp.tokens[0].pos[0] + 1, next);
+    }
+
     return 0;
+}
+
+//
+// lookahead
+//
+
+void llama_context::set_lookahead(llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens) {
+    ahead_next.assign(tokens, tokens + n_tokens);
+    ahead_next_seq = seq_id;
+}
+
+uint32_t llama_context::max_lookahead() const {
+    const bool ok = token_ahead_fn && token_adopt_fn && token_cancel_fn && token_submit_fn && single_token_passes() > 0 && cparams.n_rs_seq == 0 &&
+        !cparams.embeddings && !cparams.embeddings_nextn && dynamic_cast<const llama_memory_hybrid_idx *>(memory.get()) != nullptr;
+    return ok ? n_ahead_max : 0;
+}
+
+bool llama_context::ahead_adopt(const llama_batch_ext & batch) {
+    const ahead_pass a = ahead.front();
+    const auto & t = batch.tokens[0];
+    if (batch.tokens.size() != 1 || t.id != a.token || t.pos[0] != a.pos || t.seq_ids.size() != 1 || *t.seq_ids.begin() != a.seq || !t.output ||
+            t.has_embd || t.has_state || t.embd_row >= 0 || t.state_row >= 0 || !token_adopt_fn(a.id)) {
+        return false;
+    }
+    ahead.pop_front();
+
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+    n_queued_tokens++;
+
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+    std::fill(output_ids.begin(), output_ids.end(), -1);
+    output_ids[0] = 0;
+    n_outputs = 1;
+    logits    = { a.logits, (size_t) model.vocab.n_tokens() };
+
+    return true;
+}
+
+void llama_context::ahead_launch(llama_seq_id seq, llama_pos pos, const std::vector<llama_token> & tokens) {
+    size_t k = 0;
+    while (k < ahead.size() && k < tokens.size() && ahead[k].token == tokens[k]) {
+        k++;
+    }
+    if (k < ahead.size() && k < tokens.size()) {
+        ahead_drop(k);
+    }
+    for (k = ahead.size(); k < std::min(tokens.size(), n_ahead_max); k++) {
+        if (!ahead_run(seq, pos + (llama_pos) k, tokens[k])) {
+            ahead_pause = 64;
+            break;
+        }
+    }
+}
+
+bool llama_context::ahead_run(llama_seq_id seq, llama_pos pos, llama_token token) {
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    if (!ahead_batch) {
+        ahead_batch = std::make_unique<llama_batch_ext>(this);
+        ahead_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(buf_output.get()), n_ahead_buf*n_vocab*sizeof(float)));
+    }
+    if (!ahead_buf) {
+        return false;
+    }
+    ahead_batch->clear();
+    const int32_t i = ahead_batch->add_token(seq);
+    if (i != 0 || !ahead_batch->set_token_id(i, token) || !ahead_batch->set_token_pos(i, &pos) || !ahead_batch->set_output(i, true) ||
+            !balloc->init(*ahead_batch, model.vocab, false)) {
+        return false;
+    }
+
+    const auto mctx = memory->init_batch(*balloc, 1, false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !single_begin(mctx->get_ubatch(), mctx.get())) {
+        return false;
+    }
+
+    float * out = (float *) ggml_backend_buffer_get_base(ahead_buf.get()) + (ahead_n++ % n_ahead_buf)*n_vocab;
+
+    token_hint_fn(true, true, true);
+    const auto n_outputs_cur = n_outputs;
+    n_outputs = 1;
+    ggml_status status;
+    const auto * res = process_ubatch(mctx->get_ubatch(), ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+    n_outputs = n_outputs_cur;
+    if (res) {
+        ggml_tensor * t = res->get_logits();
+        ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), t), t, out, 0, n_vocab*sizeof(float));
+    }
+    const uint64_t id = token_ahead_fn();
+    single_end();
+    mctx->next();
+
+    if (!res || id == 0) {
+        LLAMA_LOG_DEBUG("%s: token at %d is not evaluated ahead\n", __func__, pos);
+        if (id != 0) {
+            token_cancel_fn(id);
+        }
+        static_cast<llama_memory_hybrid_idx *>(memory.get())->seq_undo(seq, pos);
+        return false;
+    }
+
+    ahead.push_back({ id, seq, pos, token, out });
+    return true;
+}
+
+void llama_context::ahead_drop(size_t keep) {
+    if (ahead.size() <= keep) {
+        return;
+    }
+    token_cancel_fn(ahead[keep].id);
+    static_cast<llama_memory_hybrid_idx *>(memory.get())->seq_undo(ahead[keep].seq, ahead[keep].pos);
+    ahead.erase(ahead.begin() + keep, ahead.end());
 }
 
 //
@@ -4563,6 +4724,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_write_data(llama_io_write_i & io) {
+    ahead_drop();
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
     // write model info
@@ -4583,6 +4745,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    ahead_drop();
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4609,6 +4772,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ahead_drop();
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -4617,6 +4781,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ahead_drop();
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -5194,6 +5359,14 @@ bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
 }
 
+void llama_set_lookahead(llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens) {
+    ctx->set_lookahead(seq_id, tokens, n_tokens);
+}
+
+uint32_t llama_max_lookahead(const llama_context * ctx) {
+    return ctx->max_lookahead();
+}
+
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
@@ -5393,10 +5566,18 @@ int32_t llama_set_adapter_cvec(
 // memory
 //
 
+static void llama_memory_access(llama_memory_t mem) {
+    if (mem->on_access) {
+        mem->on_access();
+    }
+}
+
 void llama_memory_clear(llama_memory_t mem, bool data) {
     if (!mem) {
         return;
     }
+
+    llama_memory_access(mem);
 
     mem->clear(data);
 }
@@ -5409,6 +5590,8 @@ bool llama_memory_seq_rm(
     if (!mem) {
         return true;
     }
+
+    llama_memory_access(mem);
 
     return mem->seq_rm(seq_id, p0, p1);
 }
@@ -5423,6 +5606,8 @@ void llama_memory_seq_cp(
         return;
     }
 
+    llama_memory_access(mem);
+
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
@@ -5432,6 +5617,8 @@ void llama_memory_seq_keep(
     if (!mem) {
         return;
     }
+
+    llama_memory_access(mem);
 
     mem->seq_keep(seq_id);
 }
@@ -5446,6 +5633,8 @@ void llama_memory_seq_add(
         return;
     }
 
+    llama_memory_access(mem);
+
     mem->seq_add(seq_id, p0, p1, delta);
 }
 
@@ -5459,6 +5648,8 @@ void llama_memory_seq_div(
         return;
     }
 
+    llama_memory_access(mem);
+
     mem->seq_div(seq_id, p0, p1, d);
 }
 
@@ -5469,6 +5660,8 @@ llama_pos llama_memory_seq_pos_min(
         return -1;
     }
 
+    llama_memory_access(mem);
+
     return mem->seq_pos_min(seq_id);
 }
 
@@ -5478,6 +5671,8 @@ llama_pos llama_memory_seq_pos_max(
     if (!mem) {
         return -1;
     }
+
+    llama_memory_access(mem);
 
     return mem->seq_pos_max(seq_id);
 }

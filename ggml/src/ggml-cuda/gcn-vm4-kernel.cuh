@@ -131,6 +131,7 @@ struct q4_args {
     int32_t          embd;                  // the input is an embedding, all streams start with it
     int32_t          cut;                   // tests: number of operations, 0: all
     q4_upd           up[4];                 // pool arrays, n-gram embedding
+    uint64_t         ds, dd;                // copies of the states: added to the addresses of the old, the new ones
     q4_tok           tk;
 };
 
@@ -612,7 +613,7 @@ static __device__ __forceinline__ void q4_qkvz(const q4_args & A, q4_lds L, cons
     v2_u2 wb = { 0, 0 };
     float nw = 0.0f;
     uint32_t db = 0;
-    const uint64_t rs = Y.rs + (uint64_t) q4_tk(L, s_copy)*(8192*12);
+    const uint64_t rs = Y.rs + A.ds + (uint64_t) q4_tk(L, s_copy)*(8192*12);
     if (v < nv) {
         const int ch = 64*sh + (u & 63) + (u & 64 ? 4096 : 0);
         if (u < 128) { // convolution: state and taps of the channels of (q, k) and v
@@ -672,7 +673,7 @@ static __device__ __forceinline__ void q4_qkvz(const q4_args & A, q4_lds L, cons
             const v2_f3 s3 = *(VM_L v2_f3 *) c;
             const vm_f4 k4 = *(VM_L vm_f4 *) (c + 4);
             const float y  = q4_silu(s3.x*k4.x + s3.y*k4.y + s3.z*k4.z + x*k4.w);
-            *(VM_G v2_f3 *) (Y.rd + (uint64_t) (64*sh + i + g*4096)*12) = (v2_f3) { s3.y, s3.z, x };
+            *(VM_G v2_f3 *) (Y.rd + A.dd + (uint64_t) (64*sh + i + g*4096)*12) = (v2_f3) { s3.y, s3.z, x };
             (g == 0 ? T + 144 + v*64 : (VM_L float *) (S + Q4_L_V))[i] = y;
             if (g == 0) {
                 ((VM_L float *) (S + Q4_L_Z))[i] = q4_sigm(x2)*T[v*64 + i];
@@ -702,7 +703,7 @@ static __device__ __forceinline__ void q4_gdn(const q4_args & A, q4_lds L, const
     Q4_OP("gdn");
     const int t = v2_tid(), b = q4_bid(), v = t >> 8, u = t & 255, nv = q4_nsh(b), sh0 = q4_sh0(b), sh = sh0 + v, h = sh >> 1, hq = h & 15, col = u >> 2;
     const uint64_t so = (uint64_t) h*65536 + (64*(sh & 1) + col)*512 + (u & 3)*16;
-    const uint64_t ss = Y.ss + (uint64_t) q4_tk(L, s_copy)*(524288*4);
+    const uint64_t ss = Y.ss + A.ds + (uint64_t) q4_tk(L, s_copy)*(524288*4), sd = Y.sd + A.dd;
     vm_f4 S[8];
 #pragma unroll
     for (int j = 0; j < 8; j++) {
@@ -745,7 +746,7 @@ static __device__ __forceinline__ void q4_gdn(const q4_args & A, q4_lds L, const
         for (int j = 0; j < 8; j++) {
             S[j] = eg*S[j] + k[j*4]*de;
             o   += q4_dot4(S[j], q[j*4]);
-            *(VM_G vm_f4 *) (Y.sd + so + j*64) = S[j];
+            *(VM_G vm_f4 *) (sd + so + j*64) = S[j];
         }
         o = q4_sum4(o)*nq*Y.l2;
         if ((u & 3) == 0) {
@@ -1826,7 +1827,7 @@ static __device__ __forceinline__ void q4_ngram(const q4_args & A, q4_lds L, con
     __syncthreads();
     const int  v = t >> 7, i = t & 127, st = i >> 5, j = i & 31, sh = sh0 + v, e = st*2048 + 32*sh + j;
     const bool on = v < nv;
-    const uint64_t ps = Y.ps + (uint64_t) q4_tk(L, s_copy)*(8192*36) + e*36;
+    const uint64_t ps = Y.ps + A.ds + (uint64_t) q4_tk(L, s_copy)*(8192*36) + e*36;
     float wc = 0.0f, h8 = 0.0f;
     vm_f4 h0 = { 0.0f, 0.0f, 0.0f, 0.0f }, h4 = h0;
     v2_u2 cw = { 0, 0 };
@@ -1861,7 +1862,7 @@ static __device__ __forceinline__ void q4_ngram(const q4_args & A, q4_lds L, con
         const float g = G[st], gv = VL[v*32 + j]*g, x = gv*rsqrtf(g*g*G[4]/2048.0f + eps)*wc;
         const float y = q4_silu(vm_h2f(cw.x & 0xFFFF)*h0.x + vm_h2f(cw.x >> 16)*h0.w + vm_h2f(cw.y & 0xFFFF)*h4.z + vm_h2f(cw.y >> 16)*x);
         ((VM_L float *) (L + v*Q4_L_SH + Q4_L_R))[i] += gv + y;
-        const uint64_t pd = Y.pd + e*36;
+        const uint64_t pd = Y.pd + A.dd + e*36;
         *(VM_G vm_f4u *) pd        = (vm_f4) { h0.y, h0.z, h0.w, h4.x };
         *(VM_G vm_f4u *) (pd + 16) = (vm_f4) { h4.y, h4.z, h4.w, h8 };
         *(VM_G float *) (pd + 32)  = x;
