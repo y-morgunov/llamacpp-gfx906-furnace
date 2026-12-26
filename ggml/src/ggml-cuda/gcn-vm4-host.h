@@ -11,8 +11,8 @@ static constexpr size_t Q4_HOST = 2048*16;        // residual on its way to the 
 static constexpr int    Q4_DESC = Q4_MAXL + 2;    // descriptors of a program: layers, inputs, n-gram layer
 
 // host memory behind the residuals: token inputs as the cards last got them
-static constexpr size_t Q4_POOLS = Q4_NB*Q4_MAXP, Q4_H_EMB = 1u << 20, Q4_H_POOL = Q4_H_EMB + 65536; // cells, members, mask
-static_assert(Q4_HOST*VM_MAXC <= Q4_H_EMB && Q4_H_POOL + Q4_POOLS*22 <= VM_HOST);
+static constexpr size_t Q4_POOLS = Q4_NB*Q4_MAXP, Q4_H_EMB = 1u << 20, Q4_H_POOL = Q4_H_EMB + 65536; // cells, members
+static_assert(Q4_HOST*VM_MAXC <= Q4_H_EMB && Q4_H_POOL + Q4_POOLS*20 <= VM_HOST);
 static_assert(sizeof(q4_inputs) <= sizeof(q4_layer) && sizeof(q4_ple) <= sizeof(q4_layer));
 
 struct q4_mem { // part of a tensor that the program changes
@@ -27,7 +27,7 @@ struct q4_prog {
     ~q4_prog();
     std::vector<q4_layer> D;
     q4_inputs I    = {};
-    struct { uint64_t pos, cell, vcell, icell, s_copy, tail, nidx, nrep, npos; } T = {}; // token inputs on the card: i32[4], 3 x i64, i32, i32[3], i32[4], i64, i32[4]
+    struct { uint64_t pos, cell, vcell, icell, s_copy, tail, nidx, nrep, npos, vis; } T = {}; // token inputs on the card: i32[4], 3 x i64, i32, i32[3], i32[4], i64, i32[4], i32[2]
     q4_ple    ple  = {};
     q4_args   A    = {};
     int       card = 0;
@@ -204,7 +204,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 same(P->T.vcell, q[10]->src[1]);
                 same(P->T.pos,   rope(s[4]));
                 same(P->I.pcell, s[5]->src[1]);
-                same(P->I.pmask, s[7]->src[3]);
+                same(P->T.vis,   s[7]->src[3]);
                 same(P->I.pidx,  s[9]->src[3]);
                 same(P->T.tail,  s[9]->src[4]);
                 P->I.npool = (int32_t) s[5]->src[1]->ne[0];
@@ -216,7 +216,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 Q4_REQ(q[9]->nb[1] == 1024 && q[10]->nb[1] == 1024 && q[9]->type == GGML_TYPE_F16 && q[10]->type == GGML_TYPE_F16);
                 Q4_REQ((uint64_t) K->data == L.kc && (uint64_t) Vv->data == L.vc && K->nb[1] == 1024 && Vv->nb[1] == 1024 && K->nb[2] == 512 && Vv->nb[2] == 512);
                 Q4_REQ(K->ne[2] == 2 && fa->src[0]->ne[2] == 16 && fa->src[0]->ne[1] == 1 && vm_pf(fa, 0) == 0.0625f && vm_pf(fa, 1) == 0.0f);
-                Q4_REQ(s[9]->src[3]->ne[0] == 4 && s[9]->src[3]->ne[1] == P->I.npool && s[9]->src[4]->ne[0] == 3 && s[7]->src[3]->type == GGML_TYPE_F16);
+                Q4_REQ(s[9]->src[3]->ne[0] == 4 && s[9]->src[3]->ne[1] == P->I.npool && s[9]->src[4]->ne[0] == 3 && s[7]->src[3]->type == GGML_TYPE_I32);
                 Q4_REQ(P->I.npool <= Q4_NB*Q4_MAXP && P->I.ntop <= 512 && P->I.ntop <= P->I.npool);
                 eps = eps == 0.0f ? vm_pf(n[10], 0) : eps;
                 for (const ggml_tensor * r : { n[10], q[1], q[6], s[2] }) {
@@ -352,8 +352,8 @@ static void q4_range(const uint8_t * x, const uint8_t * y, size_t n, size_t & a,
 // inputs of the token: the small ones go with the arguments, the embedding and changes of the pool arrays through host memory
 static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A) {
     q4_state & S = g_q4;
-    const ggml_tensor * done[3] = {};
-    size_t from[3] = {}, to[3] = {};
+    const ggml_tensor * done[2] = {};
+    size_t from[2] = {}, to[2] = {};
     for (size_t i = 0; i < P.size(); i++) {
         q4_prog & p = *P[i];
         auto get = [&](uint64_t src, void * dst, size_t n) {
@@ -377,6 +377,7 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A) 
         get(p.T.npos,   K.npos, 16);
         get(p.T.nidx,   K.nidx, 16);
         get(p.T.tail,   K.tail, 12);
+        get(p.T.vis,    K.vis,  8);
         get(p.T.s_copy, &K.s_copy, 4);
         get64(p.T.cell,  K.cell);
         int32_t vcell = 0;
@@ -397,16 +398,16 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A) 
                 A[i].up[3] = { (uint64_t) h, p.ple.emb, 512 };
             }
         }
-        const uint64_t dst[3] = { p.I.pcell, p.I.pidx, p.I.pmask };
-        const size_t   len[3] = { (size_t) p.I.npool*4, (size_t) p.I.npool*16, (size_t) p.I.npool*2 };
+        const uint64_t dst[2] = { p.I.pcell, p.I.pidx };
+        const size_t   len[2] = { (size_t) p.I.npool*4, (size_t) p.I.npool*16 };
         bool all = p.I.pcell != 0;
-        for (int k = 0; k < 3 && p.I.pcell; k++) {
+        for (int k = 0; k < 2 && p.I.pcell; k++) {
             const ggml_tensor * t = vm_deferred(p.card, dst[k]);
             if (t == nullptr) { // the regular copy
                 all = false;
                 continue;
             }
-            uint8_t * h = g_vm.host + Q4_H_POOL + (k == 0 ? 0 : k == 1 ? 4 : 20)*Q4_POOLS;
+            uint8_t * h = g_vm.host + Q4_H_POOL + (k == 0 ? 0 : 4)*Q4_POOLS;
             if (done[k] != t) {
                 GGML_ASSERT(done[k] == nullptr && ggml_nbytes(t) == len[k] && len[k] % 16 == 0);
                 q4_range((const uint8_t *) t->data, h, len[k], from[k], to[k]);

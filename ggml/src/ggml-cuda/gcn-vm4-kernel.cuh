@@ -91,7 +91,7 @@ struct q4_layer {
 };
 
 struct q4_inputs { // the same for all layers
-    uint64_t pcell, pidx, pmask;            // pools: cell of the pooled key, 4 cells, f16 mask
+    uint64_t pcell, pidx;                   // pools: cell of the pooled key, 4 cells
     int32_t  npool, ntop, nkv;
     float    theta;                         // step of the rotary frequencies, 0: no full attention
 };
@@ -101,6 +101,7 @@ struct q4_tok { // inputs of the token, travel with the arguments
     int32_t nidx[4];                        // cells of this pool
     int32_t tail[4];                        // 3 cells after the last pool
     int32_t cell, icell, s_copy, nrep;      // cache row, that of the indexer, row of the states, cell of the pooled key
+    int32_t vis[4];                         // first visible pool, number of visible pools
 };
 struct q4_upd { // changes of an input array: chunks of 16 bytes from host memory
     uint64_t src, dst;
@@ -1478,11 +1479,12 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
     const int  n     = (I.npool + Q4_NB - 1)/Q4_NB;
     VM_L uint32_t * const SC = W + 1024;
     {
+        const uint32_t v0 = q4_tk(L, vis[0]), nv = q4_tk(L, vis[1]);
         int k = 0;
         do {
             const int i = t + 512*k, p = q4_pool(b, i);
             if (i < n) {
-                const bool vis = p < I.npool && ((const VM_G uint16_t *) I.pmask)[p] == 0;
+                const bool vis = p < I.npool && (uint32_t) p - v0 < nv;
                 const int  c   = p < I.npool ? ((const VM_G int32_t *) I.pcell)[p] : 0;
                 SC[i] = vis ? (uint32_t) c : 0xFFFFFFFFu;
             }
