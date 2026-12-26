@@ -23,6 +23,7 @@ struct q4_mem { // part of a tensor that the program changes
     size_t              size;
     ggml_type           type;
     bool                state; // the regular kernels start from the old value
+    bool                rep = false; // row of the pooled key, written only by a token that completes a pool
 };
 
 struct q4_prog {
@@ -251,6 +252,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 L.kc  = (uint64_t) q[9]->data;
                 L.vc  = (uint64_t) q[10]->data;
                 L.ic  = (uint64_t) n[1]->data;
+                L.pk  = (uint64_t) n[11]->data;
                 same(P->T.icell, n[1]->src[1]);
                 same(P->T.nidx,  n[2]->src[1]);
                 same(P->T.npos,  rope(n[10]));
@@ -268,8 +270,8 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 P->I.ntop  = (int32_t) s[8]->ne[0];
                 P->I.nkv   = (int32_t) K->ne[1];
                 Q4_REQ(ok);
-                Q4_REQ(n[2]->ne[1] == 4 && n[2]->type == F32 && vm_pf(n[7], 0) == 0.25f && n[1]->nb[1] == 512 && n[1]->type == GGML_TYPE_F16);
-                Q4_REQ(n[11]->nb[1] == 512 && (uint64_t) n[11]->data == L.ic + 256);
+                Q4_REQ(n[2]->ne[1] == 4 && n[2]->type == F32 && vm_pf(n[7], 0) == 0.25f && n[1]->nb[1] == 256 && n[1]->type == GGML_TYPE_F16);
+                Q4_REQ(n[11]->nb[1] == 256 && n[11]->type == GGML_TYPE_F16 && s[5]->src[0]->data == n[11]->data && s[5]->src[0]->nb[1] == 256);
                 Q4_REQ(q[9]->nb[1] == 1024 && q[10]->nb[1] == 1024 && q[9]->type == GGML_TYPE_F16 && q[10]->type == GGML_TYPE_F16);
                 Q4_REQ((uint64_t) K->data == L.kc && (uint64_t) Vv->data == L.vc && K->nb[1] == 1024 && Vv->nb[1] == 1024 && K->nb[2] == 512 && Vv->nb[2] == 512);
                 Q4_REQ(K->ne[2] == 2 && fa->src[0]->ne[2] == 16 && fa->src[0]->ne[1] == 1 && vm_pf(fa, 0) == 0.0625f && vm_pf(fa, 1) == 0.0f);
@@ -281,7 +283,8 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 }
                 P->mem.push_back({ q[9],  L.kc, 1024, GGML_TYPE_F16, false });
                 P->mem.push_back({ q[10], L.vc, 1024, GGML_TYPE_F16, false });
-                P->mem.push_back({ n[1],  L.ic, 512,  GGML_TYPE_F16, false });
+                P->mem.push_back({ n[1],  L.ic, 256,  GGML_TYPE_F16, false });
+                P->mem.push_back({ n[11], L.pk, 256,  GGML_TYPE_F16, false, true });
             } else { // experts
                 const auto n = take({ GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_ARGSORT, GGML_OP_GET_ROWS, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID,
                     GGML_OP_GLU, GGML_OP_MUL_MAT_ID, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD });
@@ -883,11 +886,12 @@ static void q4_check(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, q4_p
     const size_t nh = P.half.size();
     uint8_t * dump = nullptr;
     CUDA_CHECK(hipMalloc((void **) &dump, nh*32768 + 32768));
-    int64_t cell = 0;
+    int64_t cell = 0, rep = 0;
     if (P.T.cell) {
         CUDA_CHECK(hipMemcpy(&cell, (const void *) P.T.cell, 8, hipMemcpyDeviceToHost));
+        CUDA_CHECK(hipMemcpy(&rep,  (const void *) P.T.nrep, 8, hipMemcpyDeviceToHost));
     }
-    auto place = [&](const q4_mem & m) { return m.p + (m.type == GGML_TYPE_F16 ? (uint64_t) cell*m.size : 0); };
+    auto place = [&](const q4_mem & m) { return m.p + (m.type == GGML_TYPE_F16 ? (uint64_t) (m.rep ? rep : cell)*m.size : 0); };
     std::vector<std::vector<uint8_t>> old, got, res;
     for (const q4_mem & m : P.mem) {
         old.push_back(m.state ? read(place(m), m.size) : std::vector<uint8_t>());

@@ -85,7 +85,7 @@ struct q4_layer {
     uint64_t router, shgate, gex, uex, dex, gsh, ush, dsh;               // experts
     union {
         struct { uint64_t qkvz, ab, conv, dt, a, onorm, rs, rd, ss, sd; };             // linear attention: weights, conv state (all cells, own), state
-        struct { uint64_t wq, wk, wv, ik, iq, qn, kn, ikn, iqn, kc, vc, ic; };         // full attention: weights, norms, caches of key, value, indexer
+        struct { uint64_t wq, wk, wv, ik, iq, qn, kn, ikn, iqn, kc, vc, ic, pk; };     // full attention: weights, norms, caches of key, value, indexer, pooled keys
     };
     uint64_t ple;
 };
@@ -1281,7 +1281,7 @@ static __device__ __forceinline__ void q4_scores(const q4_args & A, const VM_C q
     auto load = [&](int p, int r) Q4_INL {
         const int i = r*32 + wave*4 + gr;
         c[p] = i < n ? (int) SC[i] : -1;
-        k[p] = *(const VM_G vm_u4 *) (Y.ic + (uint64_t) (c[p] < 0 ? 0 : c[p])*512 + 256 + seg*16);
+        k[p] = *(const VM_G vm_u4 *) (Y.pk + (uint64_t) (c[p] < 0 ? 0 : c[p])*256 + seg*16);
     };
     auto dot = [&](vm_u4 h, vm_f4 a, vm_f4 e) Q4_INL {
         float s = 0.0f;
@@ -1480,7 +1480,7 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
     if (t < 64 && real) {
 #pragma unroll
         for (int k = 0; k < 4; k++) {
-            old[k] = *(const VM_G uint32_t *) (Y.ic + (uint64_t) nid[k]*512 + t*4);
+            old[k] = *(const VM_G uint32_t *) (Y.ic + (uint64_t) nid[k]*256 + t*4);
         }
     }
     const float ikn0 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t] : 0.0f, ikn1 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t + 1] : 0.0f;
@@ -1547,9 +1547,9 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
             *(VM_G vm_u4 *) (Y.kc + (uint64_t) cur*1024 + t*16) = ((VM_L vm_u4 *) KC)[t];
             *(VM_G vm_u4 *) (Y.vc + (uint64_t) cur*1024 + t*16) = ((VM_L vm_u4 *) VC)[t];
             if (t < 16) {
-                *(VM_G vm_u4 *) (Y.ic + (uint64_t) icur*512 + t*16) = ((VM_L vm_u4 *) RK)[t];
+                *(VM_G vm_u4 *) (Y.ic + (uint64_t) icur*256 + t*16) = ((VM_L vm_u4 *) RK)[t];
             } else if (t < 32 && real) {
-                *(VM_G vm_u4 *) (Y.ic + (uint64_t) rep*512 + 256 + (t & 15)*16) = ((VM_L vm_u4 *) NP)[t & 15];
+                *(VM_G vm_u4 *) (Y.pk + (uint64_t) rep*256 + (t & 15)*16) = ((VM_L vm_u4 *) NP)[t & 15];
             }
         }
     }

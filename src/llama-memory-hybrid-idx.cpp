@@ -51,8 +51,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
         std::fill(hparams_idx.n_head_kv_arr.begin(), hparams_idx.n_head_kv_arr.end(), 1);
-        // a k-pool indexer caches its per-token rows and the pooled key side by side
-        // (glm5-next: key | gate | pooled, qwen4exp: key | pooled)
+        // a k-pool indexer caches its per-token rows and the pooled key side by side (glm5-next: key | gate | pooled)
+        // or the pooled keys in a tensor of their own (qwen4exp)
         hparams_idx.n_embd_head_k_full = model.hparams.indexer_head_size * (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool_row : 1);
 
         // the cached indexer keys are raw, rotation happens after pooling at read time, so a
@@ -68,7 +68,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, hparams_idx.indexer_kpool_by_order ? hparams_idx.indexer_head_size : 0);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -400,10 +400,15 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     return *kpool_lay;
 }
 
-// Every 4th row of 512 bytes lies in 2 of 16 memory channels, so groups of 4 rows are permuted in turns.
-// This needs a graph that writes the raw keys alone: a whole row would erase the pooled key of another cell.
+// The last cells of the pools of a sequence are mostly kpool apart. In a tensor of their own the pooled keys of such cells are
+// neighbours: a scan over all pools reads one dense block of memory.
 int64_t llama_memory_hybrid_idx::kpool_row(int64_t cell) const {
-    return hparams_idx.indexer_kpool_by_order && mem_idx->get_size() % 4 == 0 ? cell ^ ((cell >> 3) & 3) : cell;
+    const int64_t n = mem_idx->get_size(), k = get_kpool();
+    if (!get_kpool_by_order() || n % k != 0) {
+        return cell;
+    }
+    const int64_t c = cell % n;
+    return cell - c + c % k*(n/k) + c/k;
 }
 
 // Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
@@ -621,9 +626,9 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
-    // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
-    const int64_t n_tok = k->ne[0] - n_embd;
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * aux, int64_t n_embd) : ctx(ctx) {
+    // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key unless it is in aux
+    const int64_t n_tok = k->ne[0] - (aux ? 0 : n_embd);
     GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
 
     const int64_t n_cells = k->ne[1]*k->ne[2];
@@ -631,7 +636,7 @@ llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, 
     // Pool indices can refer to other streams. Revisit these full-storage views if that changes:
     // https://github.com/ggml-org/llama.cpp/pull/27773#discussion_r4130905603
     key_gate = ggml_view_2d(ctx, k, n_tok,  n_cells, k->nb[1], 0);
-    pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
+    pooled   = aux ? ggml_view_2d(ctx, aux, n_embd, n_cells, aux->nb[1], 0) : ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
 }
 
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggml_tensor * idxs) const {
@@ -654,7 +659,7 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), mem->get_mem_idx()->get_aux_storage(il), n_embd);
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)
@@ -673,7 +678,7 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // Pool cache lifecycle:
 // 1. The graph writes each token's key | gate into its idx cache row (glm5-next zeroes the pooled slot of the row).
 // 2. This marks the pools the ubatch touches or completes as new, during decode that's one pool every kpool tokens, zero elsewise.
-// 3. The graph pools only the new pools and set_rows each result into the pooled slot of the row of the pool's last member (see kpool_row).
+// 3. The graph pools only the new pools and set_rows each result into the row that belongs to the pool's last member (see kpool_row).
 // 4. All pools are gathered in one get_rows via pool_cells, fresh ones just written, older ones from whatever batch last wrote them.
 // A seq_* edit regroups the pools from the edited position on, so it stales them and the first ubatch of the next batch
 // rebuilds them from the still-valid key | gate rows, rewriting the (possibly different) rep rows.

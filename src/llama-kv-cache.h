@@ -116,7 +116,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // values per cell of one more tensor per layer, the owner can restore them from K: neither saved nor copied
+                   uint32_t   n_embd_aux = 0);
 
     ~llama_kv_cache() = default;
 
@@ -168,6 +170,7 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_aux_storage(int32_t il) const; // [n_embd_aux, kv_size, n_stream] or nullptr
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -273,6 +276,7 @@ private:
 
         ggml_tensor * k;
         ggml_tensor * v;
+        ggml_tensor * aux;
 
         ggml_tensor * k_scale;
         ggml_tensor * v_scale;

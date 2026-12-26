@@ -97,7 +97,7 @@ public:
     // seq_rm() of the last tokens when the backend itself goes back to the recurrent state before them
     void seq_undo(llama_seq_id seq_id, llama_pos p0);
 
-    // Row that keeps the pooled key of the pool with this last cell, both over all streams.
+    // Row of the pooled key of the pool with this last cell, both over all streams.
     int64_t kpool_row(int64_t cell) const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
@@ -150,7 +150,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * aux, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
