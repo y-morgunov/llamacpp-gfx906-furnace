@@ -1496,11 +1496,10 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
         if (t < 64) {
             *(VM_G vm_u4 *) (Y.kc + (uint64_t) cur*1024 + t*16) = ((VM_L vm_u4 *) KC)[t];
             *(VM_G vm_u4 *) (Y.vc + (uint64_t) cur*1024 + t*16) = ((VM_L vm_u4 *) VC)[t];
-            const vm_u4 zero = { 0, 0, 0, 0 }, np = ((VM_L vm_u4 *) NP)[t & 15];
-            if (t < 32) {
-                *(VM_G vm_u4 *) (Y.ic + (uint64_t) icur*512 + t*16) = t < 16 ? ((VM_L vm_u4 *) RK)[t] : real && rep == icur ? np : zero;
-            } else if (t < 48 && real && rep != icur) {
-                *(VM_G vm_u4 *) (Y.ic + (uint64_t) rep*512 + 256 + (t & 15)*16) = np;
+            if (t < 16) {
+                *(VM_G vm_u4 *) (Y.ic + (uint64_t) icur*512 + t*16) = ((VM_L vm_u4 *) RK)[t];
+            } else if (t < 32 && real) {
+                *(VM_G vm_u4 *) (Y.ic + (uint64_t) rep*512 + 256 + (t & 15)*16) = ((VM_L vm_u4 *) NP)[t & 15];
             }
         }
     }

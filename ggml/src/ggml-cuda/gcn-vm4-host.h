@@ -170,7 +170,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 P->mem.push_back({ n[3],  L.rd, 24576*4,  F32, true });
                 P->mem.push_back({ n[17], L.sd, 524288*4, F32, true });
             } else if (h == 0) { // full attention over the best pools of 4 cells
-                const auto n = take({ GGML_OP_MUL_MAT, GGML_OP_FILL, GGML_OP_CONCAT, GGML_OP_SET_ROWS, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_SCALE,
+                const auto n = take({ GGML_OP_MUL_MAT, GGML_OP_SET_ROWS, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_SCALE,
                     GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_SET_ROWS });
                 Q4_REQ(C.ok);
                 const auto q = take({ GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE,
@@ -182,7 +182,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 const ggml_tensor * fa = s[10], * K = fa->src[1], * Vv = fa->src[2];
                 L.kind |= Q4_K_ATTN;
                 L.ik  = F(n[0]->src[0],  GGML_TYPE_BF16, 2048*128);
-                L.ikn = F(n[11]->src[1], F32, 128);
+                L.ikn = F(n[9]->src[1], F32, 128);
                 L.wq  = W(q[0]->src[0],  2048, 8192);
                 L.qn  = F(q[2]->src[1],  F32, 256);
                 L.wv  = W(q[4]->src[0],  2048, 512);
@@ -193,11 +193,11 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 L.out = W(s[14]->src[0], 4096, 2048);
                 L.kc  = (uint64_t) q[9]->data;
                 L.vc  = (uint64_t) q[10]->data;
-                L.ic  = (uint64_t) n[3]->data;
-                same(P->T.icell, n[3]->src[1]);
-                same(P->T.nidx,  n[4]->src[1]);
-                same(P->T.npos,  rope(n[12]));
-                same(P->T.nrep,  n[13]->src[1]);
+                L.ic  = (uint64_t) n[1]->data;
+                same(P->T.icell, n[1]->src[1]);
+                same(P->T.nidx,  n[2]->src[1]);
+                same(P->T.npos,  rope(n[10]));
+                same(P->T.nrep,  n[11]->src[1]);
                 same(P->T.pos,   rope(q[3]));
                 same(P->T.pos,   rope(q[8]));
                 same(P->T.cell,  q[9]->src[1]);
@@ -211,20 +211,20 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 P->I.ntop  = (int32_t) s[8]->ne[0];
                 P->I.nkv   = (int32_t) K->ne[1];
                 Q4_REQ(ok);
-                Q4_REQ(n[4]->ne[1] == 4 && n[4]->type == F32 && vm_pf(n[9], 0) == 0.25f && n[3]->nb[1] == 512 && n[3]->type == GGML_TYPE_F16);
-                Q4_REQ(n[13]->nb[1] == 512 && (uint64_t) n[13]->data == L.ic + 256);
+                Q4_REQ(n[2]->ne[1] == 4 && n[2]->type == F32 && vm_pf(n[7], 0) == 0.25f && n[1]->nb[1] == 512 && n[1]->type == GGML_TYPE_F16);
+                Q4_REQ(n[11]->nb[1] == 512 && (uint64_t) n[11]->data == L.ic + 256);
                 Q4_REQ(q[9]->nb[1] == 1024 && q[10]->nb[1] == 1024 && q[9]->type == GGML_TYPE_F16 && q[10]->type == GGML_TYPE_F16);
                 Q4_REQ((uint64_t) K->data == L.kc && (uint64_t) Vv->data == L.vc && K->nb[1] == 1024 && Vv->nb[1] == 1024 && K->nb[2] == 512 && Vv->nb[2] == 512);
                 Q4_REQ(K->ne[2] == 2 && fa->src[0]->ne[2] == 16 && fa->src[0]->ne[1] == 1 && vm_pf(fa, 0) == 0.0625f && vm_pf(fa, 1) == 0.0f);
                 Q4_REQ(s[9]->src[3]->ne[0] == 4 && s[9]->src[3]->ne[1] == P->I.npool && s[9]->src[4]->ne[0] == 3 && s[7]->src[3]->type == GGML_TYPE_I32);
                 Q4_REQ(P->I.npool <= Q4_NB*Q4_MAXP && P->I.ntop <= 512 && P->I.ntop <= P->I.npool);
-                eps = eps == 0.0f ? vm_pf(n[10], 0) : eps;
-                for (const ggml_tensor * r : { n[10], q[1], q[6], s[2] }) {
+                eps = eps == 0.0f ? vm_pf(n[8], 0) : eps;
+                for (const ggml_tensor * r : { n[8], q[1], q[6], s[2] }) {
                     Q4_REQ(vm_pf(r, 0) == eps);
                 }
                 P->mem.push_back({ q[9],  L.kc, 1024, GGML_TYPE_F16, false });
                 P->mem.push_back({ q[10], L.vc, 1024, GGML_TYPE_F16, false });
-                P->mem.push_back({ n[3],  L.ic, 512,  GGML_TYPE_F16, false });
+                P->mem.push_back({ n[1],  L.ic, 512,  GGML_TYPE_F16, false });
             } else { // experts
                 const auto n = take({ GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_ARGSORT, GGML_OP_GET_ROWS, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID,
                     GGML_OP_GLU, GGML_OP_MUL_MAT_ID, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD });
