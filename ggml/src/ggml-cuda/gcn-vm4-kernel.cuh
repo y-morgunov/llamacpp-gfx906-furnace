@@ -408,6 +408,10 @@ template <bool TWO> static __device__ __forceinline__ void q5_poll(const q4_args
             }
         }
     }
+    x.w &= 0xFFFFFF00u; // the values must not depend on the token
+    if (TWO) {
+        x.y &= 0xFFFFFF00u;
+    }
 }
 static __device__ __forceinline__ float q5_f(uint32_t x) { return __uint_as_float(x); }
 
@@ -446,8 +450,9 @@ template <int C1, int C2> static __device__ __forceinline__ void q5_quantc(float
     float m = fabsf(x);
     m = fmaxf(m, vm_dppf<C1>(m));
     m = fmaxf(m, vm_dppf<C2>(m));
-    d = (__float_as_uint(m*(1.0f/127.0f)) & 0xFFFFFF00u) | tok;
+    d = __float_as_uint(m*(1.0f/127.0f)) & 0xFFFFFF00u;
     const float v = x*__builtin_amdgcn_rcpf(q5_f(d)) + 128.0f;
+    d |= tok;
     asm("v_cvt_pk_u8_f32 %0, %1, %2, 0" : "=v"(q) : "v"(v), "v"(i));
     q |= vm_dpp<C1>(q);
     q |= vm_dpp<C2>(q);
@@ -459,8 +464,9 @@ static __device__ __forceinline__ void q5_quant(float x, uint32_t tok, uint32_t 
 // the same for 4 values of a lane
 static __device__ __forceinline__ void q5_quant4(vm_f4 v, uint32_t tok, uint32_t & q, uint32_t & d) {
     const float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    d = (__float_as_uint(m*(1.0f/127.0f)) & 0xFFFFFF00u) | tok;
+    d = __float_as_uint(m*(1.0f/127.0f)) & 0xFFFFFF00u;
     const vm_f4 x = v*__builtin_amdgcn_rcpf(q5_f(d)) + 128.0f;
+    d |= tok;
     asm("v_cvt_pk_u8_f32 %0, %1, 0, 0\n\tv_cvt_pk_u8_f32 %0, %2, 1, %0\n\tv_cvt_pk_u8_f32 %0, %3, 2, %0\n\tv_cvt_pk_u8_f32 %0, %4, 3, %0"
         : "=&v"(q) : "v"(x.x), "v"(x.y), "v"(x.z), "v"(x.w));
     q ^= 0x80808080u;
@@ -953,7 +959,7 @@ static __device__ __forceinline__ void q5_gdn(const q4_args & A, q4_lds L, const
     {
         const uint32_t tk = q5_tok(to);
         uint32_t q, d;
-        q5_quantc<0x124, 0x128>(o*z, I.p, tk, q, d); // the columns are 4 lanes apart
+        q5_quantc<0x124, 0x128>(o*z, I.p, 0, q, d); // the columns are 4 lanes apart
         if (I.on && (l & 15) == 0) {
             q5_st16(A, I.k*16, Q5_X_A + I.c0*16, (vm_u4) { q, d, 0, (__float_as_uint(ss) & 0xFFFFFF00u) | tk });
         }
@@ -1932,7 +1938,7 @@ static __device__ __forceinline__ void q5_att3(const q4_args & A, q4_lds L, uint
         const int i = t & 63;
         const uint32_t tk = q5_tok(to);
         uint32_t q, d;
-        q5_quant4(((VM_L vm_f4 *) (O + wave*64))[i & 15], tk, q, d);
+        q5_quant4(((VM_L vm_f4 *) (O + wave*64))[i & 15], 0, q, d);
         if (i < 16) {
             q5_st16(A, i*16, Q5_X_A + (sh0 + wave)*256, (vm_u4) { q, d, 0, tk });
         }
