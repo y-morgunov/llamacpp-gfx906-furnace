@@ -1847,6 +1847,27 @@ private:
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }
 
+    // save the idle slots to the prompt cache, with a unified KV cache also free their cells
+    void store_idle_slots(int id_except) {
+        for (auto & slot : slots) {
+            if (slot.is_processing() || slot.id == id_except) {
+                continue;
+            }
+
+            SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+
+            if (slot.prompt_save(*prompt_cache)) {
+                SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                prompt_cache->update();
+            }
+
+            if (params_base.kv_unified) {
+                // [TAG_IDLE_SLOT_CLEAR]
+                slot.prompt_clear();
+            }
+        }
+    }
+
     // return true if at least one slot has been cleared
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
@@ -3091,6 +3112,10 @@ private:
 
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
+                        // unified KV cache: the restored prompt may need the cells of the idle slots
+                        if (params_base.cache_idle_slots && params_base.kv_unified) {
+                            store_idle_slots(slot->id);
+                        }
                         update_prompt_cache(*slot, task);
                     }
 
@@ -3105,21 +3130,7 @@ private:
                     }
 
                     if (params_base.cache_idle_slots) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-
-                                if (slot.prompt_save(*prompt_cache)) {
-                                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
-                                }
-
-                                if (params_base.kv_unified) {
-                                    // [TAG_IDLE_SLOT_CLEAR]
-                                    slot.prompt_clear();
-                                }
-                            }
-                        }
+                        store_idle_slots(-1);
                     }
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
