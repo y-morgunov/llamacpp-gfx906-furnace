@@ -1568,7 +1568,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
 
     // auto-generates positions locally when batch_inp.pos is null, continuing from memory
     std::vector<llama_pos> pos_next(batch_ext->n_seq_max);
-    for (llama_seq_id s = 0; s < (llama_seq_id) batch_ext->n_seq_max; ++s) {
+    for (llama_seq_id s = 0; batch_inp.pos == nullptr && s < (llama_seq_id) batch_ext->n_seq_max; ++s) {
         pos_next[s] = llama_memory_seq_pos_max(batch_ext->mem, s) + 1; // assume next pos
     }
 
