@@ -293,7 +293,7 @@ private:
     llm_graph_result * get_gf_res_prev();
 
     // the graph of the sequence is used for this ubatch until single_end(); false: the pass is not a plain single token
-    bool single_begin(const llama_ubatch & ubatch);
+    bool single_begin(const llama_ubatch & ubatch, const llama_memory_context_i * mctx_cur);
     void single_end();
 
     llm_graph_params graph_params(

@@ -764,6 +764,18 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
 }
 
+bool llama_memory_hybrid_idx_context::kpool_rebuild(llama_seq_id seq_id) const {
+    const llama_pos stale = mem_idx_stale_batch[seq_id];
+    return i_cur == 0 && stale != llama_memory_hybrid_idx::POS_CLEAN && mem->get_mem_idx() != nullptr && mem->get_mem_idx()->seq_pos_max(seq_id) >= stale;
+}
+
+void llama_memory_hybrid_idx_context::kpool_reserve_new(uint32_t n_new) {
+    if (kpool_st) {
+        kpool_st->n_new   = std::min(kpool_st->n_new, n_new);
+        kpool_st->n_new_g = std::max(kpool_st->n_new, 1u);
+    }
+}
+
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
     return kpool_cur().n_new_g;
 }

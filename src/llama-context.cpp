@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -2757,7 +2758,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // the graph of a single token always has its output, the backend leaves it out if nobody reads it
         const uint32_t n_outputs_cur = n_outputs;
-        if (n_tokens_all <= n_single && single_begin(ubatch)) {
+        if (n_tokens_all <= n_single && single_begin(ubatch, mctx.get())) {
             token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all);
             n_outputs = 1;
         }
@@ -3342,7 +3343,7 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
-bool llama_context::single_begin(const llama_ubatch & ubatch) {
+bool llama_context::single_begin(const llama_ubatch & ubatch, const llama_memory_context_i * mctx_cur) {
     if (ubatch.n_tokens != 1 || !ubatch.token || ubatch.embd || ubatch.n_seq_id[0] != 1 || !token_hint_fn || !token_submit_fn ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.embeddings || cparams.cb_eval || !sampling.samplers.empty() ||
             turboprefill.stage != 0 || !cparams.causal_attn) {
@@ -3350,6 +3351,11 @@ bool llama_context::single_begin(const llama_ubatch & ubatch) {
     }
 
     const llama_seq_id seq = ubatch.seq_id[0][0];
+    const auto * idx = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx_cur);
+    if (idx && idx->kpool_rebuild(seq)) {
+        return false; // more than the graph is reserved for
+    }
+
     constexpr size_t n_max = 4;
 
     single_graph * cur = nullptr;
@@ -3369,6 +3375,9 @@ bool llama_context::single_begin(const llama_ubatch & ubatch) {
         // worst case: the pool arrays grow with the sequence
         ggml_backend_sched_synchronize(sched.get());
         const auto mctx = memory->init_full();
+        if (auto * full = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx.get())) {
+            full->kpool_reserve_new(1);
+        }
         std::swap(sched, s.sched);
         const bool ok = mctx && graph_reserve(1, 1, 1, mctx.get()) != nullptr;
         size_t size = 0;
