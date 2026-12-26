@@ -5,27 +5,38 @@
 // leaves each query a part of the cells. Eight neighbouring queries share the reads of K and V: the blocks of four cells that
 // any of them takes are sorted by the set of queries that take them and dealt to packs of 16 blocks, a key per lane, so the
 // queries that take nothing of a pack skip it. A row is a group of queries with one KV head.
+#define FA_APART 0x80000000u // the cells of some block are not neighbours
+
 struct ggml_cuda_fa_args {
+    const int32_t * top;  // [T][st] pools that a query takes: n_top of them in ascending order, -1 for none
+    const int32_t * pidx; // [pool][4] cells of a pool
+    const int32_t * tail; // [T][3] more cells, n_kv for none
+    int32_t      st, n_top, n_kv;
     const char * q;       // F32 [256, T, 16]
     int64_t      sqt, sqh;
     const char * k;       // F16 [256, 2, cells], contiguous
     const char * v;
-    const char * mask;    // F16 [cells, T], 0 or -inf
-    int64_t      sm;
     float *      y;       // [256, 16, T]
     float        scale;
     int32_t      T, G;    // queries, groups of queries
-    int32_t      n_kv;
     int32_t      ng;      // workgroups of fa_values
     int32_t      LP;      // packs reserved for a group of queries
     int32_t      CAP;     // records reserved for a row
     char *       qf;      // [row] FA_QS: queries as fp16, [step][query][head][32 values]
-    uint32_t *   ids;     // [G][LP*16] first cell of a block
-    uint32_t *   bits;    // [G][LP*16] the cells of it that the queries take, 4 bits each
-    uint32_t *   info;    // [G][LP*2] of half a pack: queries that take something | number of its first record << 8
-    uint32_t *   np;      // [G] packs
+    int32_t *    cells;   // [G][LP*16][4] cells of a block
+    uint32_t *   bits;    // [G][LP*16] those of them that the queries take, 4 bits each
+    uint32_t *   info;    // [G][LP*2] of half a pack: queries that take something | number of its first record << 8 | FA_APART
+    uint32_t *   np;      // [G] packs | records << 16
     char *       rec;     // [row][CAP] records, one more for what nobody reads
-    uint32_t *   start;   // [ng + 1] row << 16 | half pack: where the workgroups of fa_values start
+    uint32_t *   start;   // [ng + 1] row << 16 | half pack: where the workgroups of fa_values start, from fa_query
     float *      part;    // [ng][2][wave] sums of rows that are cut
     uint32_t *   cnt;     // [0] next unit of work, [row] units done, [row][wave] half packs done
 };
+
+#define FA_TOP 512 // pools of a query at most
+#define FA_LP  264
+
+#if defined(GGML_USE_HIP)
+size_t ggml_cuda_fa_plan(ggml_cuda_fa_args & a, int n_pool, char * mem); // sizes and places of the buffers, returns the bytes they take
+void   ggml_cuda_fa_run(const ggml_cuda_fa_args & a, cudaStream_t stream);
+#endif
