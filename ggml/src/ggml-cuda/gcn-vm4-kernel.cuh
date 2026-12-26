@@ -316,8 +316,8 @@ static __device__ __forceinline__ vm_f4 q4_take_mixed(const q4_args & A, q4_lds 
 // ns steps with Q4_P loads in flight. The slots are loaded in a fixed order and unconditionally (load() returns zeros beyond the
 // end), so the compiler waits for one step at a time; the last round has no loads that would delay the results.
 // extra() runs after the first E steps
-template <int E, class LD, class ST, class EX>
-static __device__ __forceinline__ void q4_run(q4_slot * s, int ns, LD && load, ST && step, EX && extra) {
+template <int E, class S, class LD, class ST, class EX>
+static __device__ __forceinline__ void q4_run(S * s, int ns, LD && load, ST && step, EX && extra) {
     for (int i = 0; ; i += Q4_P) {
         if (i + Q4_P >= ns) {
 #pragma unroll
@@ -1942,6 +1942,7 @@ static __device__ __forceinline__ void q4_logits(const q4_args & A, q4_lds L, ui
 #define Q4_CUT(k)
 #endif
 
+#ifndef GCN_VM_HELPERS
 static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgpr(128))) vm4_main(const q4_args A) {
     __shared__ __align__(16) uint8_t lds[Q4_LDS];
     if (!vm_enter(A.gate, (uint32_t *) lds)) {
@@ -2038,3 +2039,4 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
     }
     q4_done(A);
 }
+#endif

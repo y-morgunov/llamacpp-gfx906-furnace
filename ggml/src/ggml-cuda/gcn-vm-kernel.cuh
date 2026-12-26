@@ -204,8 +204,8 @@ static __device__ __forceinline__ vm_u4 vm_ld16(uint64_t p) {
     asm volatile("global_load_dwordx4 %0, %1, off glc slc\n\ts_waitcnt vmcnt(0)" : "=v"(r) : "v"(p) : "memory");
     return r;
 }
-static __device__ __forceinline__ void vm_st16(uint64_t p, vm_u4 v) {
-    asm volatile("global_store_dwordx4 %0, %1, off glc slc" :: "v"(p), "v"(v) : "memory");
+static __device__ __forceinline__ void vm_st16(uint64_t p, vm_u4 v) { // the next instruction must not write the data registers yet
+    asm volatile("global_store_dwordx4 %0, %1, off glc slc\n\ts_nop 0" :: "v"(p), "v"(v) : "memory");
 }
 
 static __device__ __forceinline__ vm_u4 vm_poll(uint64_t p, uint32_t tok, uint32_t * abort) {
@@ -818,6 +818,7 @@ static __device__ __forceinline__ void vm_op_attn_out(const VM_C vm_ins & I, uin
 
 // ----------------------------------------------------------------
 
+#ifndef GCN_VM_HELPERS
 static __global__ void __launch_bounds__(VM_NTH, 2) vm_main(const vm_args A) {
     __shared__ __align__(16) uint8_t lds[VM_LDS];
     __builtin_amdgcn_s_dcache_inv();
@@ -848,3 +849,4 @@ static __global__ void __launch_bounds__(VM_NTH, 2) vm_main(const vm_args A) {
         }
     }
 }
+#endif

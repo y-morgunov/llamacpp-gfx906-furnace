@@ -935,6 +935,7 @@ static __device__ __forceinline__ void v2_comm(const v2_args & A, uint8_t * lds)
     }
 }
 
+#ifndef GCN_VM_HELPERS
 static __global__ void __launch_bounds__(VM_NTH, 2) vm2_main(const v2_args A) {
     __shared__ __align__(16) uint8_t lds[V2_LDS];
     if (!vm_enter(A.gate, (uint32_t *) lds)) {
@@ -948,3 +949,4 @@ static __global__ void __launch_bounds__(VM_NTH, 2) vm2_main(const v2_args A) {
         v2_worker(A, lds, (int) blockIdx.x - V2_NC);
     }
 }
+#endif
