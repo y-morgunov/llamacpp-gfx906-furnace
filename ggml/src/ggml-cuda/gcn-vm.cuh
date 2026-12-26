@@ -23,8 +23,12 @@ void ggml_cuda_vm_free_range(const void * base, size_t size);
 
 // The splits of a token are collected and launched as one program after the last one. Until then the backend functions report
 // what happens between the splits.
-// launches the waiting splits if ctx is among them, nullptr: in any case
+// launches the waiting splits if ctx is among them, nullptr: in any case, and waits for the results of a whole token
 void ggml_cuda_vm_flush(const ggml_backend_cuda_context * ctx);
+// before copies by the DMA engines: the caches of the cards have to be written back
+void ggml_cuda_vm_settle();
+// true: dst gets the logits before the next flush of ctx, the tensor itself is not written
+bool ggml_cuda_vm_get(const ggml_backend_cuda_context & ctx, const ggml_tensor * t, void * dst, size_t offset, size_t size);
 // true: dst belongs to the next split of the program, no copy needed; copy() is called if the splits run separately after all
 bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy);
 // true: the next launch reads src itself, dst is not written; copy() is called if the regular kernels run instead

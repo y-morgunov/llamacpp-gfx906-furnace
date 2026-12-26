@@ -119,6 +119,13 @@ struct q4_args {
     q4_hc            hd;                    // output head, 0: none
     uint64_t         wout, y;
     int32_t          vrows, r0, r1;         // rows of wout, own part
+    int32_t          yo;                    // logit of row 0 of wout
+    uint32_t         xt;                    // token of the input of wout
+    uint64_t         hx;                    // host memory: this input on its way to the other cards
+    uint64_t         yh;                    // host memory: logits, 0: they go to y
+    uint32_t *       fin;                   // blocks of this card that are done, null: not counted
+    uint32_t *       done;                  // host memory: the last launch that is done
+    uint32_t         fin_last, run;         // fin after this launch, its number
     uint32_t         tok0;
     int32_t          nl;
     int32_t          embd;                  // the input is an embedding, all streams start with it
@@ -414,6 +421,15 @@ static __device__ __forceinline__ void q4_res(const q4_args & A, q4_lds L, int m
     q4_mark(A, tok - 1, 0);
 }
 
+// tells the host that everything is written
+static __device__ __forceinline__ void q4_done(const q4_args & A) {
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (A.fin && threadIdx.x < 64 && vm_s_add(vm_sptr(A.fin), 1) + 1 == A.fin_last && threadIdx.x == 0) {
+        *(VM_G volatile uint32_t *) A.done = A.run;
+    }
+}
+
 // takes the residual from the previous card
 static __device__ __forceinline__ void q4_recv(const q4_args & A, q4_lds L) {
     Q4_OP("recv");
@@ -496,7 +512,7 @@ static __device__ __forceinline__ void q4_down(const q4_args & A, q4_lds L, uint
 
 // ---------------------------------------------------------------- hyper-connection, up projection (256 x 8192) and mean of the gated streams
 
-static __device__ __forceinline__ void q4_up(const q4_args & A, q4_lds L, uint64_t w, uint32_t ti, uint32_t to) {
+static __device__ __forceinline__ void q4_up(const q4_args & A, q4_lds L, uint64_t w, uint32_t ti, uint32_t to, uint64_t hx) {
     Q4_OP("up");
     const int t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4, sh0 = q4_sh0(b), nv = q4_nsh(b);
     q4_slot s[8];
@@ -549,7 +565,12 @@ static __device__ __forceinline__ void q4_up(const q4_args & A, q4_lds L, uint64
     __syncthreads();
     q4_mark(A, ti, 1);
     if (t < 128 && (t & 63) < 8 && (t >> 6) < nv) {
-        vm_st16(A.x + Q4_X_M + ((sh0 + (t >> 6))*8 + l)*16, q4_pack4(((VM_L vm_f4 *) (L + (t >> 6)*Q4_L_SH + Q4_L_MX))[l], to));
+        const uint32_t o = ((sh0 + (t >> 6))*8 + l)*16;
+        const vm_u4    v = q4_pack4(((VM_L vm_f4 *) (L + (t >> 6)*Q4_L_SH + Q4_L_MX))[l], to);
+        vm_st16(A.x + Q4_X_M + o, v);
+        if (hx) {
+            vm_st16(hx + o, v);
+        }
     }
     q4_mark(A, ti, 2);
 }
@@ -1224,6 +1245,25 @@ static __device__ __forceinline__ uint32_t q4_ds_add(VM_L uint32_t * p, uint32_t
     return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
 }
 
+static __device__ __forceinline__ int q4_mbcnt(uint64_t m) {
+    return __builtin_amdgcn_mbcnt_hi((uint32_t) (m >> 32), __builtin_amdgcn_mbcnt_lo((uint32_t) m, 0));
+}
+
+// C: a count of every wave. Sum of the waves before this one: a fixed order, whichever wave comes first
+static __device__ __forceinline__ int q4_before(VM_L const uint32_t * C, int & sum) {
+    const int      wave = __builtin_amdgcn_readfirstlane(v2_tid() >> 6);
+    const uint32_t x    = C[v2_tid() & 7];
+    int before = 0;
+    sum = 0;
+#pragma unroll
+    for (int w = 0; w < 8; w++) {
+        const int c = (int) __builtin_amdgcn_readlane(x, w);
+        before += w < wave ? c : 0;
+        sum    += c;
+    }
+    return before;
+}
+
 // score of every own pool: replaces its cell in SC, -1: not visible
 static __device__ __forceinline__ void q4_scores(const q4_args & A, const VM_C q4_layer & Y, VM_L uint32_t * SC, VM_L const float * IQ, VM_L const vm_u4 * NP,
                                                  int n, int fresh, float g0, float g1, float g2, float g3) {
@@ -1358,22 +1398,34 @@ static __device__ __forceinline__ uint32_t q4_select(const q4_args & A, VM_L con
             }
             if (t == 0) {
                 R[2] = 0;
-                R[3] = 0;
+            }
+            uint64_t tie[4];
+            uint32_t nt = 0;
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                tie[k] = __builtin_amdgcn_ballot_w64(key[k] != 0xFFFFFFFFu && (key[k] >> sft) == path);
+                nt += __builtin_popcountll(tie[k]);
             }
             __syncthreads();
             if (before) {
                 (void) q4_ds_add(R + 2, before);
             }
+            if ((t & 63) == 0) {
+                H[t >> 6] = nt;
+            }
             __syncthreads();
-            const uint32_t bf = R[2], quota = need > bf ? need - bf : 0;
+            const uint32_t bf = R[2];
+            const int      quota = need > bf ? (int) (need - bf) : 0;
+            int sum, rank = q4_before(H, sum);
 #pragma unroll
             for (int k = 0; k < 4; k++) {
                 if (key[k] != 0xFFFFFFFFu) {
                     const uint32_t x = key[k] >> sft;
-                    if (x > path || (x == path && q4_ds_add(R + 3, 1) < quota)) {
+                    if (x > path || (x == path && rank + q4_mbcnt(tie[k]) < quota)) {
                         sel |= 1u << k;
                     }
                 }
+                rank += __builtin_popcountll(tie[k]);
             }
         }
     }
@@ -1431,9 +1483,6 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
         }
     }
     const float ikn0 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t] : 0.0f, ikn1 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t + 1] : 0.0f;
-    if (t == 0) {
-        N[0] = 0;
-    }
     __syncthreads();
     q4_mark(A, ti, 0);
     const int   l = t & 63;
@@ -1515,14 +1564,32 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
     } else if (t < n) {
         sel = SC[t] != 0xFFFFFFFFu ? 1 : 0;
     }
+    {
+        uint64_t pick[4];
+        uint32_t np = 0;
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
-        if (sel >> k & 1) {
-            const vm_u4 m = ((const VM_G vm_u4 *) I.pidx)[q4_pool(b, t + 512*k)];
-            const uint32_t o = q4_ds_add(N, 4);
-            if (o + 4 <= Q4_MAXC - 4) {
-                *(VM_L vm_u4 *) (CL + o) = m;
+        for (int k = 0; k < 4; k++) {
+            pick[k] = __builtin_amdgcn_ballot_w64((sel >> k & 1) != 0);
+            np += __builtin_popcountll(pick[k]);
+        }
+        if ((t & 63) == 0) {
+            W[t >> 6] = np;
+        }
+        __syncthreads();
+        int sum, o = q4_before(W, sum);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            if (sel >> k & 1) {
+                const vm_u4 m  = ((const VM_G vm_u4 *) I.pidx)[q4_pool(b, t + 512*k)];
+                const int   at = 4*(o + q4_mbcnt(pick[k]));
+                if (at + 4 <= Q4_MAXC - 4) {
+                    *(VM_L vm_u4 *) (CL + at) = m;
+                }
             }
+            o += __builtin_popcountll(pick[k]);
+        }
+        if (t == 0) {
+            N[0] = 4*sum;
         }
     }
     if (t == 0 && b >= Q4_NB - 3) { // cells after the last complete pool
@@ -1804,12 +1871,34 @@ static __device__ __forceinline__ void q4_ngram(const q4_args & A, q4_lds L, con
 
 // ---------------------------------------------------------------- logits: rows r0..r1, every wave has its own
 
+// passes the input of the output matrix on from the last card; every block takes a part, the wait takes milliseconds
+static __device__ __forceinline__ void q4_relay(const q4_args & A, uint32_t tok) {
+    Q4_OP("relay");
+    const int t = v2_tid(), b = q4_bid(), c0 = 512*b/Q4_NB, n = 512*(b + 1)/Q4_NB - c0;
+    const uint64_t p = A.hx + (uint64_t) c0*16;
+    tok &= 0xFFFF;
+    if (t < 64) {
+        uint32_t spin = 0;
+        while (__builtin_amdgcn_readfirstlane(((const VM_G volatile uint32_t *) p)[3] >> 16) != tok) {
+            __builtin_amdgcn_s_sleep(12);
+            if (v2_give_up(spin, A.abort, tok | 0x60000)) {
+                break;
+            }
+        }
+        if (t < n) {
+            vm_st16(A.x + Q4_X_M + (c0 + t)*16, v2_wait(p + t*16, tok, true, A.abort));
+        }
+    }
+    __syncthreads();
+}
+
 static __device__ __forceinline__ void q4_logits(const q4_args & A, q4_lds L, uint32_t ti) {
     Q4_OP("logits");
     const int t = v2_tid(), b = q4_bid(), l = t & 63, w = b*8 + (t >> 6), n = A.r1 - A.r0;
     const int a0 = A.r0 + (int) ((int64_t) n*w/(Q4_NB*8)), a1 = A.r0 + (int) ((int64_t) n*(w + 1)/(Q4_NB*8));
     const int M = A.vrows;
-    const uint64_t wp = A.wout, y = A.y;
+    const uint64_t wp = A.wout, y = (A.yh ? A.yh : A.y) + (int64_t) A.yo*4;
+    const bool host = A.yh != 0;
     q4_slot s[4][2];
     auto load = [&](q4_slot * p, int r) Q4_INL {
         p[0] = q4_row<65>(wp, M, r < a1 ? r : -1, l*16, (l >> 1)*2);
@@ -1834,7 +1923,11 @@ static __device__ __forceinline__ void q4_logits(const q4_args & A, q4_lds L, ui
         if (((r - a0) & 63) == 60 || r + 4 >= a1) {
             const int k = a0 + ((r - a0) & ~63) + l;
             if (k < a1 && k < r + 4) {
-                ((VM_G float *) y)[k] = acc;
+                if (host) {
+                    asm volatile("global_store_dword %0, %1, off glc slc" :: "v"(y + (int64_t) k*4), "v"(acc) : "memory");
+                } else {
+                    ((VM_G float *) y)[k] = acc;
+                }
             }
         }
     }
@@ -1905,7 +1998,7 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
             Q4_CUT(1)
             q4_down(A, L, q4_lay(Y).hc[half].down, 260, Y.eps, T, T + 1);
             Q4_CUT(2)
-            q4_up(A, L, q4_lay(Y).hc[half].up, T + 1, T + 2);
+            q4_up(A, L, q4_lay(Y).hc[half].up, T + 1, T + 2, 0);
             Q4_CUT(3)
             if (half == 0) {
                 if (Y.kind & Q4_K_ATTN) {
@@ -1935,8 +2028,12 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
     if (A.hd.norm) {
         const uint32_t T = A.tok0 + 2*A.nl*Q4_OPS;
         q4_down(A, L, A.hd.down, 256, prog[0].eps, T, T + 1);
-        q4_up(A, L, A.hd.up, T + 1, T + 2);
-        q4_logits(A, L, T + 2);
+        q4_up(A, L, A.hd.up, T + 1, A.xt, A.hx);
+    } else if (A.hx) {
+        q4_relay(A, A.xt);
     }
-    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    if (A.hd.norm || A.hx) {
+        q4_logits(A, L, A.xt);
+    }
+    q4_done(A);
 }

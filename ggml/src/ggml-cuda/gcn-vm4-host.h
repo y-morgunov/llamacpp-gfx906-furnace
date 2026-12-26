@@ -12,6 +12,7 @@ static constexpr int    Q4_DESC = Q4_MAXL + 2;    // descriptors of a program: l
 
 // host memory behind the residuals: token inputs as the cards last got them
 static constexpr size_t Q4_POOLS = Q4_NB*Q4_MAXP, Q4_H_EMB = 1u << 20, Q4_H_POOL = Q4_H_EMB + 65536; // cells, members
+static constexpr size_t Q4_H_X = Q4_H_EMB + 32768; // input of the output matrix, 8 KB
 static_assert(Q4_HOST*VM_MAXC <= Q4_H_EMB && Q4_H_POOL + Q4_POOLS*20 <= VM_HOST);
 static_assert(sizeof(q4_inputs) <= sizeof(q4_layer) && sizeof(q4_ple) <= sizeof(q4_layer));
 
@@ -33,8 +34,16 @@ struct q4_prog {
     int       card = 0;
     int       slot = -1;                          // place on the card, from the first launch on
     uint64_t  launch = 0;                         // last launch, the pool arrays of the card are from it
+    uint64_t  skip = 0;                           // input that says nothing for one token
     std::vector<const ggml_tensor *> half;        // residual after every half of a layer
     std::vector<q4_mem>              mem;
+};
+
+struct q4_head { // rows [r[i], r[i + 1]) of the output matrix on the cards of a launch, the last one has the tensor itself
+    int       n = 0;
+    int       card[VM_MAXC]  = {};
+    int       r[VM_MAXC + 1] = {};
+    uint8_t * w[VM_MAXC]     = {};
 };
 
 static struct q4_state {
@@ -45,6 +54,9 @@ static struct q4_state {
     int        next[VM_MAXC]  = {};
     uint32_t   tok = 8;
     uint64_t   launch = 0;                        // number of the last launch, regular graphs count too
+    std::map<uint64_t, q4_head> heads;            // by the output matrix
+    uint8_t *  yh      = nullptr;                 // logits, host memory
+    size_t     yh_size = 0;
 } g_q4;
 
 q4_prog::~q4_prog() {
@@ -259,6 +271,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
             if (C.peek() == GGML_OP_GET_ROWS) { // output selection, one row
                 const auto n = take({ GGML_OP_GET_ROWS, GGML_OP_GET_ROWS, GGML_OP_GET_ROWS });
                 Q4_REQ(C.ok && ggml_nrows(n[0]) == 1 && ggml_nelements(n[1]) == 8192 && ggml_nelements(n[2]) == 4);
+                P->skip = (uint64_t) n[0]->src[1]->data;
                 if (head) {
                     P->A.in = V.in = xd = (uint64_t) n[1]->src[0]->data;
                 }
@@ -340,6 +353,92 @@ static void q4_upload(q4_prog & P) {
     CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
 }
 
+static uint8_t * q4_logits_mem(size_t n) {
+    q4_state & S = g_q4;
+    if (S.yh_size < n) {
+        if (S.yh) {
+            CUDA_CHECK(hipHostFree(S.yh));
+        }
+        CUDA_CHECK(hipHostMalloc((void **) &S.yh, n, hipHostMallocCoherent | hipHostMallocMapped));
+        S.yh_size = n;
+    }
+    return S.yh;
+}
+
+static void q4_free_head(q4_head & H) {
+    for (uint8_t *& w : H.w) {
+        if (w) {
+            CUDA_CHECK(hipFree(w));
+        }
+        w = nullptr;
+    }
+}
+
+static bool q4_free_range(const uint8_t * b, size_t size) {
+    bool any = false;
+    for (auto it = g_q4.heads.begin(); it != g_q4.heads.end(); ) {
+        const uint8_t * p = (const uint8_t *) it->first;
+        if (p >= b && p < b + size) {
+            q4_free_head(it->second);
+            it  = g_q4.heads.erase(it);
+            any = true;
+        } else {
+            ++it;
+        }
+    }
+    return any;
+}
+
+// the cards share the output matrix if there is memory for it
+static const q4_head & q4_get_head(const std::vector<q4_prog *> & P) {
+    static const bool split = vm_env("GGML_CUDA_VM_HEAD", 1) != 0;
+    const q4_args & A = P.back()->A;
+    q4_head & H = g_q4.heads[A.wout];
+    const int n = (int) P.size(), owner = P.back()->card;
+    bool same = H.n == n;
+    for (int i = 0; i < n; i++) {
+        same = same && H.card[i] == P[i]->card;
+    }
+    if (same) {
+        return H;
+    }
+    q4_free_head(H);
+    H   = {};
+    H.n = n;
+    const int64_t M = A.vrows;
+    const size_t  bn = 65*32, bs = 65*2; // bytes per row, see q4_row: values, then the scales of all rows
+    bool ok = split;
+    for (int i = 0; i < n; i++) {
+        H.card[i] = P[i]->card;
+        H.r[i]    = (int) (M*i/n) & ~63;
+    }
+    H.r[n] = (int) M;
+    for (int i = 0; i + 1 < n && ok; i++) {
+        const int     c = H.card[i];
+        const int64_t a = H.r[i], m = H.r[i + 1] - a;
+        const size_t  size = m*(bn + bs);
+        size_t mfree = 0, mtotal = 0;
+        ggml_cuda_set_device(c);
+        CUDA_CHECK(hipMemGetInfo(&mfree, &mtotal));
+        if (mfree < size + (256u << 20) || hipMalloc((void **) &H.w[i], size) != hipSuccess) {
+            GGML_LOG_WARN("%s: no memory for a part of the output matrix on device %d\n", __func__, c);
+            H.w[i] = nullptr;
+            ok = false;
+            break;
+        }
+        const uint8_t * src = (const uint8_t *) A.wout;
+        vm_copy(H.w[i],        c, src + a*bn,        owner, m*bn);
+        vm_copy(H.w[i] + m*bn, c, src + M*bn + a*bs, owner, m*bs);
+        ggml_cuda_set_device(c);
+        CUDA_CHECK(hipDeviceSynchronize());
+    }
+    if (!ok) {
+        q4_free_head(H);
+        std::fill(H.r, H.r + n, 0);
+    }
+    return H;
+}
+
 // range [a, b) in which n bytes differ, in chunks of 16
 static void q4_range(const uint8_t * x, const uint8_t * y, size_t n, size_t & a, size_t & b) {
     constexpr size_t B = 1024;
@@ -419,6 +518,9 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A) 
             A[i].up[k] = { (uint64_t) (h + a), dst[k] + a, (int64_t) (b - a)/16 };
         }
         p.launch = all ? S.launch + 1 : 0;
+        if (p.skip) {
+            (void) vm_deferred(p.card, p.skip);
+        }
         for (const vm_input & x : g_vm.inputs[p.card]) { // inputs the program does not take
             if (!x.used) {
                 static bool told = false;
@@ -435,7 +537,8 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A) 
 }
 
 // the splits of a token; the residual goes from card to card through host memory
-static void q4_launch(const std::vector<q4_prog *> & P) {
+// yh: host memory for the logits, all cards compute them and report the end of launch g_vm.run_seq; 0: the last card writes the tensor
+static void q4_launch(const std::vector<q4_prog *> & P, uint64_t yh = 0) {
     q4_state & S = g_q4;
     static const bool prof = vm_env("GGML_CUDA_VM_PROF", 0) != 0;
     uint32_t need = 0;
@@ -457,6 +560,7 @@ static void q4_launch(const std::vector<q4_prog *> & P) {
             }
         }
         memset(g_vm.host, 0, Q4_HOST*VM_MAXC);
+        memset(g_vm.host + Q4_H_X, 0, 8192);
         S.tok = 8;
     }
     std::vector<q4_args> T;
@@ -464,6 +568,29 @@ static void q4_launch(const std::vector<q4_prog *> & P) {
         T.push_back(p->A);
     }
     q4_feed(P, T);
+    const int n = (int) P.size();
+    if (yh) {
+        const q4_head & H = q4_get_head(P);
+        g_vm.run_seq++;
+        for (int i = 0; i < n; i++) {
+            vm_card & C = g_vm.card[P[i]->card];
+            q4_args & A = T[i];
+            const int rows = H.r[i + 1] - H.r[i];
+            if (i + 1 < n && rows > 0) {
+                A.wout  = (uint64_t) H.w[i];
+                A.vrows = A.r1 = rows;
+                A.yo    = H.r[i];
+            } else if (i + 1 == n) {
+                A.r0 = H.r[i];
+            }
+            A.hx       = H.r[n - 1] > 0 ? (uint64_t) (g_vm.host + Q4_H_X) : 0;
+            A.yh       = yh;
+            A.fin      = C.gate + 32;
+            A.done     = g_vm.done + 16*P[i]->card;
+            A.fin_last = C.fin += Q4_NB;
+            A.run      = g_vm.run_seq;
+        }
+    }
     vm_gang(cards, (int) P.size(), Q4_NB, [&](int i, const vm_gate & gate) {
         const q4_prog & p = *P[i];
         q4_args A = T[i];
@@ -475,6 +602,7 @@ static void q4_launch(const std::vector<q4_prog *> & P) {
         A.prof  = prof ? S.prof[p.card] : nullptr;
         A.gate  = gate;
         A.tok0  = S.tok;
+        A.xt    = S.tok + need - 1;
         vm4_main<<<Q4_NB, Q4_NT, 0, g_vm.card[p.card].stream>>>(A);
     });
     S.tok += need;
