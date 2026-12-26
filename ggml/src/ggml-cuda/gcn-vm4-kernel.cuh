@@ -2219,26 +2219,32 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
         if (Y.kind & Q4_K_PLE) {
             q5_ngram(A, L, *(const VM_C q4_ple *) Y.ple, Y.eps, T - 2, Y.hc[0].norm, T);
         }
-        q5_down(A, L, Y.eps, T, T + 1, q5_ld_down { q4_lay(Y).hc[0].down, 260 }, s, n);
         const uint64_t tap = (A.tapm >> n) & 1 ? A.tap + 8192*__builtin_popcount(A.tapm & ((1u << n) - 1)) : 0;
-        if (attn) {
-            q5_up(A, L, T + 1, T + 2, Q5_M_OLD, tap, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
-            q4_att1(A, L, q4_lay(Y), T + 2, T + 3, n);
-            q4_att2(A, L, q4_lay(Y), T + 3, T + 5, T + 8, n);
-            q5_att3(A, L, T + 8, T + 4, n);
-        } else {
-            q5_up(A, L, T + 1, T + 2, Q5_M_Q | Q5_M_TAP, tap, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
-            q5_qkvz(A, L, q4_lay(Y), T + 2, T + 3, s, n);
-            vm_f4 S[8];
-            q5_gdn(A, L, q4_lay(Y), T + 3, T + 4, S, n);
+        // one copy of the shared stages for both halves: the code of a layer has to fit into the instruction cache (32 KB)
+#pragma clang loop unroll(disable)
+        for (int h = 0; h < 2; h++) {
+            asm volatile("" : "+s"(h));
+            const uint32_t H = T + h*Q4_OPS;
+            q5_down(A, L, Y.eps, H, H + 1, q5_ld_down { q4_lay(Y).hc[h].down, 260 }, s, n);
+            q5_up(A, L, H + 1, H + 2, h ? Q5_M_Q | Q5_M_F : attn ? Q5_M_OLD : Q5_M_Q | Q5_M_TAP, h ? 0 : tap, q5_ld_up { q4_lay(Y).hc[h].up }, s, n);
+            if (h == 0) {
+                if (attn) {
+                    q4_att1(A, L, q4_lay(Y), T + 2, T + 3, n);
+                    q4_att2(A, L, q4_lay(Y), T + 3, T + 5, T + 8, n);
+                    q5_att3(A, L, T + 8, T + 4, n);
+                } else {
+                    q5_qkvz(A, L, q4_lay(Y), T + 2, T + 3, s, n);
+                    vm_f4 S[8];
+                    q5_gdn(A, L, q4_lay(Y), T + 3, T + 4, S, n);
+                }
+                q5_out(A, L, q4_lay(Y).out, Y.eps, !attn, T + 4, T + 1, Y.hc[1].norm, Y.hc[0].dump, U, s, n);
+            } else {
+                q5_router(A, L, U + 2, U + 3, q5_ld_router { q4_lay(Y).router, q4_lay(Y).shgate }, s, n);
+                q5_exp1(A, L, q4_lay(Y), U + 2, U + 3, U + 4, s, n);
+                const bool last = n + 1 == A.nl, ple = !last && (prog[n + 1].kind & Q4_K_PLE) != 0;
+                q5_exp2(A, L, q4_lay(Y), U + 4, U + 1, last ? A.hd.norm : ple ? 0 : prog[n + 1].hc[0].norm, last ? A.out : Y.hc[1].dump, last ? A.hout : 0, U + Q4_OPS, s, n);
+            }
         }
-        q5_out(A, L, q4_lay(Y).out, Y.eps, !attn, T + 4, T + 1, Y.hc[1].norm, Y.hc[0].dump, U, s, n);
-        q5_down(A, L, Y.eps, U, U + 1, q5_ld_down { q4_lay(Y).hc[1].down, 260 }, s, n);
-        q5_up(A, L, U + 1, U + 2, Q5_M_Q | Q5_M_F, 0, q5_ld_up { q4_lay(Y).hc[1].up }, s, n);
-        q5_router(A, L, U + 2, U + 3, q5_ld_router { q4_lay(Y).router, q4_lay(Y).shgate }, s, n);
-        q5_exp1(A, L, q4_lay(Y), U + 2, U + 3, U + 4, s, n);
-        const bool last = n + 1 == A.nl, ple = !last && (prog[n + 1].kind & Q4_K_PLE) != 0;
-        q5_exp2(A, L, q4_lay(Y), U + 4, U + 1, last ? A.hd.norm : ple ? 0 : prog[n + 1].hc[0].norm, last ? A.out : Y.hc[1].dump, last ? A.hout : 0, U + Q4_OPS, s, n);
         asm volatile("" :: "s"(tk[0]), "s"(tk[1]), "s"(tk[2]), "s"(tk[3]));
     }
     if (A.hd.norm) {
