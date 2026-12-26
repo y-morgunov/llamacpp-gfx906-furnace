@@ -1,4 +1,5 @@
 #include "gcn-vm.cuh"
+#include "gcn-df.cuh"
 #include "repack-gcn.cuh"
 
 #include "ggml-backend-impl.h"
@@ -197,6 +198,8 @@ struct vm_flight { // qwen4exp: a whole token on the cards, its end is a flag in
     uint32_t                 seq = 0;
     const uint8_t *          h   = nullptr;    // its logits
     uint64_t                 ahead = 0;        // nobody has asked for it yet
+    int32_t                  chat = -1, pos = 0; // place of the token
+    uint64_t                 launch = 0;       // number for the drafter
 };
 
 struct vm_chain {
@@ -237,6 +240,8 @@ static struct vm_state {
     uint64_t              n_ahead = 0;             // number of the last one
     bool                  quiet   = false;         // the last graph was a whole token, it has taken its inputs
     std::deque<vm_flight> run;                     // the tokens that run, as far as we know
+    std::deque<vm_flight> late;                    // the last ones that ended before anybody asked for them
+    int32_t               chat = -1, pos = 0;      // place of the next token
     uint32_t *            done    = nullptr;       // host: last finished launch of every card, 16 words apart
     uint32_t              run_seq = 0;
     std::atomic<uint64_t> run_y   = 0;             // logits of the last one: the tensor, not written, and the host memory that has them; 0: none
@@ -999,6 +1004,14 @@ static void vm_finish(size_t keep) {
         for (const vm_get & g : F.gets) {
             memcpy(g.dst, F.h + g.off, g.n);
         }
+        if (F.chat >= 0 && F.ahead == 0) {
+            ggml_cuda_draft_note(F.chat, F.pos, F.launch);
+        } else if (F.chat >= 0) {
+            S.late.push_back(F);
+            if (S.late.size() > VM_FLIGHTS) {
+                S.late.pop_front();
+            }
+        }
         S.run.pop_front();
     }
     S.waiting = !S.wait.empty() || !S.run.empty();
@@ -1128,6 +1141,7 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
                 how.head  = want;
                 how.share = !more;
                 how.ahead = ahead ? ++S.n_ahead : 0;
+                how.tap   = S.chat >= 0;
             }
             q4_launch(Q, how);
             for (const vm_wait & w : W) {
@@ -1146,6 +1160,9 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
             F.seq   = S.run_seq;
             F.h     = (const uint8_t *) dst;
             F.ahead = ahead ? S.n_ahead : 0;
+            F.chat  = S.chat;
+            F.pos   = S.pos;
+            F.launch = g_q4.launch - 1;
             S.run.push_back(std::move(F));
             S.events.clear();
             S.waiting = S.open = S.quiet = true;
@@ -1259,12 +1276,14 @@ static void vm_submit() {
     }
 }
 
-void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead) {
+void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead, int32_t seq, int32_t pos) {
     std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
     vm_submit(); // the hint is for the next one
     g_vm.want    = logits;
     g_vm.more    = more;
     g_vm.ahead   = ahead;
+    g_vm.chat    = seq;
+    g_vm.pos     = pos;
     g_vm.refused = false;
 }
 
@@ -1284,12 +1303,23 @@ bool ggml_cuda_vm_token_adopt(uint64_t id) {
     for (vm_flight & F : g_vm.run) {
         F.ahead = F.ahead == id ? 0 : F.ahead;
     }
+    for (vm_flight & F : g_vm.late) {
+        if (F.ahead == id) {
+            ggml_cuda_draft_note(F.chat, F.pos, F.launch);
+            F.ahead = 0;
+        }
+    }
     return true;
 }
 
 void ggml_cuda_vm_token_cancel(uint64_t id) {
     std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
     q4_cancel(id);
+}
+
+cudaStream_t ggml_cuda_vm_stream(int device) {
+    std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
+    return vm_init(device) ? g_vm.card[device].stream : nullptr;
 }
 
 bool ggml_cuda_vm_token_submit() {
@@ -1610,7 +1640,8 @@ void ggml_cuda_vm_settle() {}
 bool ggml_cuda_vm_get(const ggml_backend_cuda_context &, const ggml_tensor *, void *, size_t, size_t) { return false; }
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
 bool ggml_cuda_vm_link(const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
-void ggml_cuda_vm_token_hint(bool, bool, bool) {}
+void ggml_cuda_vm_token_hint(bool, bool, bool, int32_t, int32_t) {}
+cudaStream_t ggml_cuda_vm_stream(int) { return nullptr; }
 uint64_t ggml_cuda_vm_token_ahead() { return 0; }
 bool ggml_cuda_vm_token_adopt(uint64_t) { return false; }
 void ggml_cuda_vm_token_cancel(uint64_t) {}

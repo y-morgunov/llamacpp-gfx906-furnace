@@ -36,7 +36,8 @@ bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const s
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context & ctx, const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy);
 // Tokens in flight: a token is launched behind those that still run, the cards then work on different tokens.
 // logits: the next token needs them, more: another token follows at once, ahead: it may turn out to be the wrong one
-void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead);
+// seq, pos: place of the token, for the drafter
+void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead, int32_t seq, int32_t pos);
 // A token ahead keeps the states before it. Number of its launch, 0: not launched, only whole tokens can be taken back
 uint64_t ggml_cuda_vm_token_ahead();
 // it was the right one; false: its states are lost, somebody has read or written the memory of the cards since
@@ -50,3 +51,5 @@ bool ggml_cuda_vm_token_link(ggml_backend_t backend_src, ggml_backend_t backend_
 // true: the event will be recorded after the launch
 bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event);
 void ggml_cuda_vm_event_use(const void * event);
+// stream of the programs of a card, null: not supported
+cudaStream_t ggml_cuda_vm_stream(int device);

@@ -32,6 +32,7 @@
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/gcn-vm.cuh"
+#include "ggml-cuda/gcn-df.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
@@ -11528,6 +11529,24 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_token_cancel") == 0) {
         return (void *)ggml_cuda_vm_token_cancel;
+    }
+    if (strcmp(name, "ggml_backend_draft_load") == 0) {
+        return (void *)ggml_cuda_draft_load;
+    }
+    if (strcmp(name, "ggml_backend_draft_rows") == 0) {
+        return (void *)ggml_cuda_draft_rows;
+    }
+    if (strcmp(name, "ggml_backend_draft_feed") == 0) {
+        return (void *)ggml_cuda_draft_feed;
+    }
+    if (strcmp(name, "ggml_backend_draft_launch") == 0) {
+        return (void *)ggml_cuda_draft_launch;
+    }
+    if (strcmp(name, "ggml_backend_draft_result") == 0) {
+        return (void *)ggml_cuda_draft_result;
+    }
+    if (strcmp(name, "ggml_backend_draft_clear") == 0) {
+        return (void *)ggml_cuda_draft_clear;
     }
     return nullptr;
 }

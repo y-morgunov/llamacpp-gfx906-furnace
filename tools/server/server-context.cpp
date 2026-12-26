@@ -438,6 +438,7 @@ struct server_slot {
     int64_t t_print_last = 0;
 
     common_lookahead lookahead;
+    uint64_t         n_ahead_prev[2] = {}; // llama_lookahead_stats() at the start
     int32_t n_gen_last = 0;
 
     void reset() {
@@ -468,6 +469,7 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         lookahead.reset_stats();
+        llama_lookahead_stats(ctx_tgt, &n_ahead_prev[0], &n_ahead_prev[1]);
         n_accepted_per_pos.clear();
 
         n_predict_max = -1;
@@ -833,6 +835,12 @@ struct server_slot {
         if (lookahead.n_guess > 0) {
             SLT_INF(*this, "       lookahead = %d of %d tokens guessed, %d right\n", (int) lookahead.n_guess, (int) lookahead.n_all, (int) lookahead.n_right);
         }
+
+        uint64_t n_ahead[2] = {};
+        llama_lookahead_stats(ctx_tgt, &n_ahead[0], &n_ahead[1]);
+        if (n_ahead[0] > n_ahead_prev[0]) {
+            SLT_INF(*this, "  started ahead = %d of %d tokens\n", (int) (n_ahead[1] - n_ahead_prev[1]), (int) (n_ahead[0] - n_ahead_prev[0]));
+        }
     }
 
     json to_json(bool only_metrics = false) const {
@@ -1144,6 +1152,8 @@ private:
 
     uint32_t     n_lookahead       = 0; // env: LLAMA_LOOKAHEAD, tokens evaluated ahead of time
     uint32_t     n_lookahead_match = 2; // env: LLAMA_LOOKAHEAD_MATCH, last tokens that an earlier part of the text must share
+    bool         lookahead_drafter = false; // env: LLAMA_DRAFTER
+    uint32_t     n_lookahead_trust = 8;     // env: LLAMA_LOOKAHEAD_TRUST, matching tokens from which on the drafter is not asked
     llama_tokens lookahead_next;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
@@ -1605,6 +1615,13 @@ private:
             n_lookahead       = std::min(n_lookahead, llama_max_lookahead(ctx_tgt));
             if (n_lookahead) {
                 SRV_INF("up to %u tokens are evaluated ahead after %u matching ones\n", n_lookahead, n_lookahead_match);
+                const char * LLAMA_DRAFTER = getenv("LLAMA_DRAFTER"); // DFlash2 model, guesses where the text has no repetitions
+                if (LLAMA_DRAFTER && *LLAMA_DRAFTER) {
+                    lookahead_drafter = llama_load_drafter(ctx_tgt, LLAMA_DRAFTER);
+                    const char * LLAMA_LOOKAHEAD_TRUST = getenv("LLAMA_LOOKAHEAD_TRUST");
+                    n_lookahead_trust = LLAMA_LOOKAHEAD_TRUST ? std::max(1, atoi(LLAMA_LOOKAHEAD_TRUST)) : n_lookahead_trust;
+                    SRV_INF("drafter %s: %s\n", LLAMA_DRAFTER, lookahead_drafter ? "loaded" : "not supported");
+                }
             }
         }
 
@@ -4760,6 +4777,9 @@ private:
             server_slot * slot = get_slot_by_id(batch.tokens[off].id_slot);
             if (slot) {
                 slot->lookahead.guess(slot->prompt.tokens.get_raw_tokens(), n_lookahead, n_lookahead_match, lookahead_next);
+                if (lookahead_drafter && slot->lookahead.n_match < n_lookahead_trust) {
+                    lookahead_next.clear(); // the drafter knows better
+                }
                 llama_set_lookahead(ctx_tgt, slot->id, lookahead_next.data(), lookahead_next.size());
             }
         }

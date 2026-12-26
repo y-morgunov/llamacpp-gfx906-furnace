@@ -45,6 +45,12 @@ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, b
 LLAMA_API void     llama_set_lookahead(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
 LLAMA_API uint32_t llama_max_lookahead(const struct llama_context * ctx);
 
+// DFlash2 drafter for llama_set_lookahead(): it guesses the tokens when none are given. Runs in the backend, false: not supported
+LLAMA_API bool llama_load_drafter(struct llama_context * ctx, const char * path);
+
+// tokens decoded with a drafter or given guesses, those of them whose pass had been started ahead
+LLAMA_API void llama_lookahead_stats(const struct llama_context * ctx, uint64_t * n_tokens, uint64_t * n_ready);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

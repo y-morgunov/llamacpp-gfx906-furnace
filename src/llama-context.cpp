@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -215,6 +217,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev  = false;
     cparams.embeddings_layer_inp_attn = false;
+    cparams.embeddings_layer_inp_many = false;
     cparams.embeddings_nextn_dev      = false;
     cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
@@ -528,6 +531,12 @@ llama_context::llama_context(
                     token_ahead_fn  = (decltype(token_ahead_fn))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_ahead");
                     token_adopt_fn  = (decltype(token_adopt_fn))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_adopt");
                     token_cancel_fn = (decltype(token_cancel_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_cancel");
+                    draft_load_fn   = (decltype(draft_load_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_load");
+                    draft_rows_fn   = (decltype(draft_rows_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_rows");
+                    draft_feed_fn   = (decltype(draft_feed_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_feed");
+                    draft_launch_fn = (decltype(draft_launch_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_launch");
+                    draft_result_fn = (decltype(draft_result_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_result");
+                    draft_clear_fn  = (decltype(draft_clear_fn))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_clear");
                 }
                 auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
                 if (ggml_backend_set_n_threads_fn) {
@@ -2492,21 +2501,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     std::vector<llama_token> next;
     next.swap(ahead_next);
+    bool want = ahead_want && (drafter || !next.empty()); // guesses follow
+    ahead_want = false;
     if (!ahead.empty()) {
         if (ahead_adopt(batch_inp)) {
-            if (*batch_inp.tokens[0].seq_ids.begin() == ahead_next_seq) {
-                ahead_launch(ahead_next_seq, batch_inp.tokens[0].pos[0] + 1, next);
+            if (want && *batch_inp.tokens[0].seq_ids.begin() == ahead_next_seq) {
+                ahead_all++;
+                ahead_hit++;
+                ahead_launch(ahead_next_seq, batch_inp.tokens[0].pos[0] + 1, batch_inp.tokens[0].id, std::move(next));
             }
             return 0;
         }
         ahead_drop();
     }
     if (batch_inp.tokens.size() != 1 || !batch_inp.tokens[0].output || batch_inp.tokens[0].seq_ids.count(ahead_next_seq) == 0 || max_lookahead() == 0) {
-        next.clear();
+        want = false;
     } else if (ahead_pause > 0) {
         ahead_pause--;
-        next.clear();
+        want = false;
     }
+    ahead_all += want;
 
     const bool has_embd_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0;
     if (has_embd_row && !supports_embd_row()) {
@@ -2680,6 +2694,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     const uint32_t n_single = single_token_passes();
+    if (draft_rows_new && n_tokens_all <= n_single) {
+        draft_import();
+    }
     const uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : cparams.n_ubatch;
 
     while (true) {
@@ -2799,10 +2816,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // the graph of a single token always has its output, the backend leaves it out if nobody reads it
         const uint32_t n_outputs_cur = n_outputs;
         if (n_tokens_all <= n_single && single_begin(ubatch, mctx.get())) {
-            token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all || !next.empty(), false);
+            token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all || want, false, drafter ? ubatch.seq_id[0][0] : -1, ubatch.pos[0]);
             n_outputs = 1;
         } else {
-            next.clear();
+            want = false;
         }
 
         // a reallocation earlier in this batch (a multi-sequence decode ubatch ahead of the prompt tokens)
@@ -2977,6 +2994,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
         }
 
+        for (uint32_t i = 0; drafter && ubatch.n_tokens > 1 && i < ubatch.n_tokens; i++) {
+            const bool ok = ubatch.token && !ubatch.embd && ubatch.n_seq_id[i] == 1;
+            draft_rows[ubatch.data->batch_idxs[i]] = { ok ? ubatch.seq_id[i][0] : -1, ubatch.pos[i] };
+            draft_rows_new = true;
+        }
+
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
         turboprefill.finish_ubatch();
@@ -2986,7 +3009,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // The scheduler only reads turboprefill.stage while processing one ubatch graph.
     turboprefill.finish_batch();
 
-    if (layer_inp_dev && ev_layer_inp_written) {
+    if (layer_inp_dev && ev_layer_inp_written && !drafter) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
     if (write_h_nextn) {
@@ -3063,8 +3086,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
 
-    if (!next.empty()) {
-        ahead_launch(ahead_next_seq, batch_inp.tokens[0].pos[0] + 1, next);
+    if (draft_rows_new && n_outputs_all > 0) {
+        draft_import();
+    }
+    if (want) {
+        ahead_launch(ahead_next_seq, batch_inp.tokens[0].pos[0] + 1, batch_inp.tokens[0].id, std::move(next));
     }
 
     return 0;
@@ -3077,6 +3103,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 void llama_context::set_lookahead(llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens) {
     ahead_next.assign(tokens, tokens + n_tokens);
     ahead_next_seq = seq_id;
+    ahead_want     = true;
 }
 
 uint32_t llama_context::max_lookahead() const {
@@ -3109,13 +3136,26 @@ bool llama_context::ahead_adopt(const llama_batch_ext & batch) {
     return true;
 }
 
-void llama_context::ahead_launch(llama_seq_id seq, llama_pos pos, const std::vector<llama_token> & tokens) {
+// last: the token in front of pos
+void llama_context::ahead_launch(llama_seq_id seq, llama_pos pos, llama_token last, std::vector<llama_token> tokens) {
     size_t k = 0;
     while (k < ahead.size() && k < tokens.size() && ahead[k].token == tokens[k]) {
         k++;
     }
     if (k < ahead.size() && k < tokens.size()) {
         ahead_drop(k);
+    }
+    if (drafter && tokens.empty() && ahead.size() < n_ahead_max) {
+        for (const ahead_pass & a : ahead) {
+            tokens.push_back(a.token);
+        }
+        token_submit_fn(); // the last token goes first
+        if (draft_launch_fn(seq, pos - 1, last, (int) ahead.size() + 1)) {
+            llama_token out[n_ahead_max];
+            float       prob[n_ahead_max];
+            const int n = draft_result_fn(tokens.data(), out, prob);
+            tokens.insert(tokens.end(), out, out + n);
+        }
     }
     for (k = ahead.size(); k < std::min(tokens.size(), n_ahead_max); k++) {
         if (!ahead_run(seq, pos + (llama_pos) k, tokens[k])) {
@@ -3149,7 +3189,7 @@ bool llama_context::ahead_run(llama_seq_id seq, llama_pos pos, llama_token token
 
     float * out = (float *) ggml_backend_buffer_get_base(ahead_buf.get()) + (ahead_n++ % n_ahead_buf)*n_vocab;
 
-    token_hint_fn(true, true, true);
+    token_hint_fn(true, true, true, drafter ? seq : -1, pos);
     const auto n_outputs_cur = n_outputs;
     n_outputs = 1;
     ggml_status status;
@@ -3174,6 +3214,65 @@ bool llama_context::ahead_run(llama_seq_id seq, llama_pos pos, llama_token token
 
     ahead.push_back({ id, seq, pos, token, out });
     return true;
+}
+
+bool llama_context::load_drafter(const char * path) {
+    if (!draft_load_fn || !draft_rows_fn || !draft_feed_fn || !draft_launch_fn || !draft_result_fn || !draft_clear_fn || max_lookahead() == 0 || model.layers.empty()) {
+        return false;
+    }
+    std::vector<int32_t> ids(std::min<size_t>(65536, model.vocab.n_tokens())); // the most frequent ones
+    std::iota(ids.begin(), ids.end(), 0);
+
+    int32_t layers[8];
+    const int n = draft_load_fn(path, (int) n_seq_max(), model.layers[0].ffn_down_exps, model.output, model.tok_embd, ids.data(), ids.size(), layers);
+    if (n == 0 || !set_embeddings_layer_inp_attn(true)) {
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        set_embeddings_layer_inp(layers[i], true);
+    }
+    cparams.embeddings_layer_inp_many = true;
+    set_embeddings_layer_inp_dev(true);
+    draft_rows.assign(cparams.n_batch, {});
+    drafter = layer_inp_dev != nullptr;
+    return drafter;
+}
+
+// the attention inputs of the last graphs go to the drafter
+void llama_context::draft_import() {
+    constexpr size_t n_max = 512; // its window
+    draft_rows_new = false;
+    std::map<llama_seq_id, std::vector<std::pair<llama_pos, size_t>>> rows;
+    for (size_t i = 0; i < draft_rows.size(); i++) {
+        if (draft_rows[i].seq >= 0) {
+            rows[draft_rows[i].seq].push_back({ draft_rows[i].pos, i });
+            draft_rows[i].seq = -1;
+        }
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    for (auto & r : rows) {
+        auto & v = r.second;
+        std::sort(v.begin(), v.end());
+        v.erase(v.begin(), v.end() - std::min(v.size(), n_max));
+        float * dst = draft_rows_fn((int) v.size());
+        if (!dst) {
+            continue;
+        }
+        const size_t size = layer_inp_dev->nb[1];
+        std::vector<int32_t> pos;
+        for (size_t i = 0; i < v.size(); ) {
+            size_t n = 1;
+            while (i + n < v.size() && v[i + n].second == v[i].second + n) {
+                n++;
+            }
+            ggml_backend_tensor_get(layer_inp_dev, (uint8_t *) dst + i*size, v[i].second*size, n*size);
+            i += n;
+        }
+        for (const auto & x : v) {
+            pos.push_back(x.first);
+        }
+        draft_feed_fn(r.first, pos.data(), (int) pos.size());
+    }
 }
 
 void llama_context::ahead_drop(size_t keep) {
@@ -4782,6 +4881,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ahead_drop();
+    if (drafter && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
+        draft_clear_fn(seq_id); // another text
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -5365,6 +5467,14 @@ void llama_set_lookahead(llama_context * ctx, llama_seq_id seq_id, const llama_t
 
 uint32_t llama_max_lookahead(const llama_context * ctx) {
     return ctx->max_lookahead();
+}
+
+bool llama_load_drafter(llama_context * ctx, const char * path) {
+    return ctx->load_drafter(path);
+}
+
+void llama_lookahead_stats(const llama_context * ctx, uint64_t * n_tokens, uint64_t * n_ready) {
+    ctx->lookahead_stats(*n_tokens, *n_ready);
 }
 
 void llama_synchronize(llama_context * ctx) {

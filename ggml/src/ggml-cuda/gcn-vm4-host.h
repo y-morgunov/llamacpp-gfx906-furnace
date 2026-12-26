@@ -39,6 +39,7 @@ struct q4_prog {
     uint64_t  skip = 0;                           // input that says nothing for one token
     uint64_t  rs = 0, rs_size = 0;                // buffer with the states of the card
     int       cell = -1;                          // the states of the token go to this row
+    int       il0  = 0;                           // number of the first layer
     std::vector<const ggml_tensor *> half;        // residual after every half of a layer
     std::vector<q4_mem>              mem;
 };
@@ -63,6 +64,7 @@ struct q4_how { // kind of a launch
     bool     head  = true;                        // the logits are needed
     bool     share = true;                        // all cards compute them
     uint64_t ahead = 0;                           // number of a token that may be taken back
+    bool     tap   = false;                       // features for the drafter
 };
 
 // States of the sequences. A token ahead writes them to the next one of Q4_COPIES buffers with the same layout, the first one is that of the graph
@@ -305,6 +307,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
                 const auto s = take({ GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, SIGM, GGML_OP_MUL, GGML_OP_ADD });
                 Q4_REQ(C.ok);
                 L.router = F(n[0]->src[0], F32, 2048*256);
+                need(il > 0 || sscanf(n[0]->src[0]->name, "blk.%d.", &P->il0) == 1, n[0]->src[0]);
                 L.gex    = W(n[7]->src[0],  2048, 512, 256);
                 L.uex    = W(n[8]->src[0],  2048, 512, 256);
                 L.dex    = W(n[10]->src[0], 512, 2048, 256);
@@ -781,8 +784,18 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         T.push_back(p->A);
     }
     uint8_t * const host = g_vm.host + (S.launch % VM_FLIGHTS)*Q4_FLIGHT;
+    uint8_t * const row = how.tap ? ggml_cuda_draft_row(S.launch) : nullptr;
     q4_feed(P, T, host);
     const int n = (int) P.size();
+    for (size_t k = 0; row && k < ggml_cuda_draft_layers().size(); k++) {
+        for (int i = 0; i < n; i++) {
+            const int il = ggml_cuda_draft_layers()[k] - P[i]->il0;
+            if (il >= 0 && il < P[i]->A.nl) {
+                T[i].tap   = T[i].tapm ? T[i].tap : (uint64_t) (row + k*8192);
+                T[i].tapm |= 1u << il;
+            }
+        }
+    }
     if (!how.head) {
         T[n - 1].hd = {};
     } else if (how.yh) {

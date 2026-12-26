@@ -42,6 +42,7 @@ public:
                 out.push_back(t);
             }
         }
+        n_match = best_len;
         first = out.empty() ? LLAMA_TOKEN_NULL : out[0];
         n_all++;
         n_guess += !out.empty();
@@ -49,6 +50,7 @@ public:
 
     void reset_stats() { n_all = n_guess = n_right = 0; first = LLAMA_TOKEN_NULL; }
 
+    size_t   n_match = 0; // tokens in front of the last guess that match
     uint64_t n_all = 0, n_guess = 0, n_right = 0; // calls, with a guess, with a right first guess
 
 private:

@@ -4787,7 +4787,7 @@ void llm_graph_context::build_logits() const {
 }
 
 void llm_graph_context::build_layer_inp_dev() const {
-    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
+    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr || (cparams.embeddings_layer_inp_many && n_tokens == 1)) {
         return;
     }
 

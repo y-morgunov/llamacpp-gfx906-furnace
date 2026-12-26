@@ -63,6 +63,8 @@ struct llama_context {
 
     void     set_lookahead(llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
     uint32_t max_lookahead() const;
+    bool     load_drafter(const char * path);
+    void     lookahead_stats(uint64_t & n_tokens, uint64_t & n_ready) const { n_tokens = ahead_all; n_ready = ahead_hit; }
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -303,7 +305,7 @@ private:
     // the first pass ahead was that of this batch, its results become the outputs
     bool ahead_adopt(const llama_batch_ext & batch);
     // starts the passes of these tokens that are not running yet
-    void ahead_launch(llama_seq_id seq, llama_pos pos, const std::vector<llama_token> & tokens);
+    void ahead_launch(llama_seq_id seq, llama_pos pos, llama_token last, std::vector<llama_token> tokens);
     bool ahead_run   (llama_seq_id seq, llama_pos pos, llama_token token);
     // takes back all but the first keep passes
     void ahead_drop(size_t keep = 0);
@@ -445,7 +447,7 @@ private:
     uint64_t                  single_passes = 0;
 
     // functions of a backend that keeps several tokens in flight
-    void     (*token_hint_fn)  (bool logits, bool more, bool ahead) = nullptr;
+    void     (*token_hint_fn)  (bool logits, bool more, bool ahead, int32_t seq, int32_t pos) = nullptr;
     bool     (*token_submit_fn)()            = nullptr;
     uint64_t (*token_ahead_fn) ()            = nullptr;
     bool     (*token_adopt_fn) (uint64_t id) = nullptr;
@@ -467,10 +469,32 @@ private:
     std::deque<ahead_pass>           ahead;
     std::vector<llama_token>         ahead_next;           // wanted with the next decode
     llama_seq_id                     ahead_next_seq = -1;
+    bool                             ahead_want  = false;  // the next decode is followed by guesses
+    uint64_t                         ahead_all   = 0, ahead_hit = 0;
     std::unique_ptr<llama_batch_ext> ahead_batch;
     ggml_backend_buffer_ptr          ahead_buf;            // logits of the last n_ahead_buf passes
     uint64_t                         ahead_n     = 0;
     uint32_t                         ahead_pause = 0;      // decodes without it after a pass that the backend did not take
+
+    // drafter in the backend, see llama_load_drafter(); it reads the attention inputs of some layers. Single tokens leave them in the backend,
+    // the other graphs in layer_inp_dev
+    int     (*draft_load_fn)  (const char * path, int n_seq, const ggml_tensor * first, const ggml_tensor * output, const ggml_tensor * embd,
+                               const int32_t * ids, size_t n_ids, int32_t * layers) = nullptr;
+    float * (*draft_rows_fn)  (int n) = nullptr;
+    void    (*draft_feed_fn)  (int seq, const int32_t * pos, int n) = nullptr;
+    bool    (*draft_launch_fn)(int seq, int32_t pos, int32_t token, int p0) = nullptr;
+    int     (*draft_result_fn)(const int32_t * given, int32_t * out, float * prob) = nullptr;
+    void    (*draft_clear_fn) (int seq) = nullptr;
+
+    struct draft_row {
+        llama_seq_id seq = -1; // -1: nothing new
+        llama_pos    pos = 0;
+    };
+    bool                   drafter = false;
+    std::vector<draft_row> draft_rows; // of layer_inp_dev
+    bool                   draft_rows_new = false;
+
+    void draft_import();
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;

@@ -144,6 +144,8 @@ struct q4_args {
     int32_t          embd;                  // the input is an embedding, all streams start with it
     q4_upd           up[4];                 // pool arrays, n-gram embedding
     uint64_t         ds, dd;                // copies of the states: added to the addresses of the old, the new ones
+    uint64_t         tap;                   // host memory: inputs of the attention of the layers in tapm, 512 chunks each
+    uint32_t         tapm;
     q4_tok           tk;
 };
 
@@ -755,7 +757,7 @@ static __device__ __forceinline__ void q5_down(const q4_args & A, q4_lds L, floa
 
 // ---------------------------------------------------------------- hyper-connection, up projection (256 x 8192) and mean of the gated streams
 
-enum : int { Q5_M_Q = 1, Q5_M_F = 2, Q5_M_OLD = 4 }; // int8, floats, the format of the first version
+enum : int { Q5_M_Q = 1, Q5_M_F = 2, Q5_M_OLD = 4, Q5_M_TAP = 8 }; // int8, floats, the format of the first version, the same for the host only
 
 static __device__ __forceinline__ void q5_mixed(const q4_args & A, int what, float m, int unit, uint32_t to, uint64_t hx) {
     const int l = v2_tid() & 63;
@@ -778,6 +780,12 @@ static __device__ __forceinline__ void q5_mixed(const q4_args & A, int what, flo
                     vm_st16(hx + unit*16, x);
                 }
             }
+        }
+    }
+    if ((what & Q5_M_TAP) && hx) {
+        const vm_f4 v = q5_quad4(m);
+        if (l == 0) {
+            vm_st16(hx + unit*16, q4_pack4(v, to));
         }
     }
 }
@@ -2144,13 +2152,14 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
             q5_ngram(A, L, *(const VM_C q4_ple *) Y.ple, Y.eps, T - 2, Y.hc[0].norm, T);
         }
         q5_down(A, L, Y.eps, T, T + 1, q5_ld_down { q4_lay(Y).hc[0].down, 260 }, s, n);
+        const uint64_t tap = (A.tapm >> n) & 1 ? A.tap + 8192*__builtin_popcount(A.tapm & ((1u << n) - 1)) : 0;
         if (attn) {
-            q5_up(A, L, T + 1, T + 2, Q5_M_OLD, 0, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
+            q5_up(A, L, T + 1, T + 2, Q5_M_OLD, tap, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
             q4_att1(A, L, q4_lay(Y), T + 2, T + 3, n);
             q4_att2(A, L, q4_lay(Y), T + 3, T + 5, T + 8, n);
             q5_att3(A, L, T + 8, T + 4, n);
         } else {
-            q5_up(A, L, T + 1, T + 2, Q5_M_Q, 0, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
+            q5_up(A, L, T + 1, T + 2, Q5_M_Q | Q5_M_TAP, tap, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
             q5_qkvz(A, L, q4_lay(Y), T + 2, T + 3, s, n);
             vm_f4 S[8];
             q5_gdn(A, L, q4_lay(Y), T + 3, T + 4, S, n);
