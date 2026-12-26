@@ -561,6 +561,7 @@ static void q4_cancel(uint64_t id) {
         if (i->second == cell) {
             int & k = g_q4.loc[cell];
             k = (k + Q4_COPIES - 1) % Q4_COPIES;
+            vm_stop(i->first);
             i = V.erase(i);
         } else {
             ++i;
@@ -839,7 +840,7 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
             vm_card & C = g_vm.card[P[i]->card];
             T[i].fin      = C.gate + 32;
             T[i].done     = g_vm.done + 16*P[i]->card;
-            T[i].fin_last = C.fin += Q4_NB;
+            T[i].fin_last = C.fin += Q4_NB*Q4_NT/64;
             T[i].run      = g_vm.run_seq;
         }
     }
@@ -851,6 +852,7 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         A.hin   = i > 0 ? (uint64_t) (host + Q4_HOST*(i - 1)) : 0;
         A.hout  = i + 1 < n ? (uint64_t) (host + Q4_HOST*i) : 0;
         A.abort = g_vm.abort;
+        A.stop  = g_vm.card[p.card].stop + (how.flag ? A.run % VM_STOPS : VM_STOPS);
         A.prof  = prof ? S.prof[p.card] : nullptr;
         A.gate  = {};
         A.tok0  = S.tok;

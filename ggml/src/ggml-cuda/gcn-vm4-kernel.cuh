@@ -22,7 +22,8 @@ template <typename T> static __device__ __forceinline__ T q4_any() {
 #ifndef Q4_P
 #define Q4_P   4                    // steps in flight
 #endif
-#define Q4_LDS (60*1024 + 128)
+#define Q4_L_DEAD (60*1024 + 128)   // LDS: not 0 if a wave of the block has quit
+#define Q4_LDS (Q4_L_DEAD + 16)
 
 typedef VM_L uint8_t * q4_lds;
 typedef float    v2_f3 __attribute__((ext_vector_type(3), aligned(4))); // takes 16 bytes in arrays
@@ -127,6 +128,7 @@ struct q4_args {
     uint64_t         in, out;               // residual in VRAM
     uint64_t         hin, hout;             // residual in host memory: from the previous, for the next card
     uint32_t *       abort;
+    const uint32_t * stop;                  // the host writes the number of the launch here when nobody needs it any more
     uint64_t *       prof;
     vm_gate          gate;
     q4_hc            hd;                    // output head, 0: none
@@ -136,7 +138,7 @@ struct q4_args {
     uint32_t         xt;                    // token of the input of wout
     uint64_t         hx;                    // host memory: this input on its way to the other cards
     uint64_t         yh;                    // host memory: logits, 0: they go to y
-    uint32_t *       fin;                   // blocks of this card that are done, null: not counted
+    uint32_t *       fin;                   // waves of this card that are done, null: not counted
     uint32_t *       done;                  // host memory: the last launch that is done
     uint32_t         fin_last, run;         // fin after this launch, its number
     uint32_t         tok0;
@@ -198,6 +200,66 @@ static __device__ __forceinline__ int q4_nsh(int b) { return b < Q4_N1 ? 1 : 2; 
 // barrier for LDS only: __syncthreads() also waits for all loads and stores in flight
 static __device__ __forceinline__ void q4_lsync() {
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+// Launches that nobody needs. A wave that finds out ends at once: barriers do not wait for it, and the others miss its results
+// and look at the flag themselves. For the compiler the wave goes on, the way out is a piece of assembler that all of them share.
+#ifndef Q4_SPINS
+#define Q4_SPINS 31                         // rounds of a poll before the flag is looked at, 2^n - 1
+#endif
+#define Q4_ARG(f) [f] "i"(offsetof(q4_args, f))
+#define Q4_KA     [ka] "s"((uint64_t) __builtin_amdgcn_kernarg_segment_ptr())
+static_assert(offsetof(q4_args, done) == offsetof(q4_args, fin) + 8 && offsetof(q4_args, run) == offsetof(q4_args, fin_last) + 4, "");
+
+// vcc: arguments, m0: place of a poll that has waited too long; once per kernel, before the first use
+static __device__ __forceinline__ void q4_way_out() {
+    asm volatile("s_branch 9f\nq4_hang:\n\ts_load_dwordx2 s[0:1], vcc, %[abort]\n\ts_waitcnt lgkmcnt(0)\n\tv_mov_b32_e32 v0, 0\n\tv_mov_b32_e32 v1, m0\n\t"
+                 "global_store_dword v0, v1, s[0:1]\n"
+                 "q4_quit:\n\ts_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_mov_b64 exec, 1\n\tv_mov_b32_e32 v0, %[dead]\n\tv_mov_b32_e32 v1, 1\n\tds_write_b32 v0, v1\n\t"
+                 "s_load_dwordx4 s[0:3], vcc, %[fin]\n\ts_load_dwordx2 s[4:5], vcc, %[fin_last]\n\ts_waitcnt lgkmcnt(0)\n\ts_cmp_eq_u64 s[0:1], 0\n\ts_cbranch_scc1 8f\n\t"
+                 "s_mov_b32 s6, 1\n\ts_atomic_add s6, s[0:1], 0x0 glc\n\ts_waitcnt lgkmcnt(0)\n\ts_add_u32 s6, s6, 1\n\ts_cmp_eq_u32 s6, s4\n\ts_cbranch_scc0 8f\n\t"
+                 "v_mov_b32_e32 v0, 0\n\tv_mov_b32_e32 v1, s5\n\tglobal_store_dword v0, v1, s[2:3]\n\ts_waitcnt vmcnt(0)\n8:\n\ts_endpgm\n9:"
+                 :: Q4_ARG(abort), Q4_ARG(fin), Q4_ARG(fin_last), [dead] "i"(Q4_L_DEAD) : "memory");
+}
+// asks for the number of the launch to stop, takes about 1 us; the wave may go on with something else meanwhile
+static __device__ __forceinline__ uint32_t q4_ask_stop() {
+    uint32_t v;
+    asm volatile("s_load_dwordx2 vcc, %[ka], %[stop]\n\ts_waitcnt lgkmcnt(0)\n\ts_load_dword %[v], vcc, 0x0 glc" : [v] "=&s"(v) : Q4_KA, Q4_ARG(stop) : "vcc", "memory");
+    return v;
+}
+static __device__ __forceinline__ void q4_check_stop(uint32_t v) {
+    asm volatile("s_load_dword vcc_lo, %[ka], %[run]\n\ts_waitcnt lgkmcnt(0)\n\ts_cmp_eq_u32 vcc_lo, %[v]\n\ts_mov_b64 vcc, %[ka]\n\ts_cbranch_scc1 q4_quit"
+                 :: [v] "s"(v), Q4_KA, Q4_ARG(run) : "vcc", "scc", "memory");
+}
+// behind a barrier, where the results of the other waves become addresses
+static __device__ __forceinline__ void q4_check_dead() {
+    uint32_t v = Q4_L_DEAD;
+    asm volatile("ds_read_b32 %[v], %[v]\n\ts_waitcnt lgkmcnt(0)\n\tv_readfirstlane_b32 vcc_lo, %[v]\n\ts_cmp_lg_u32 vcc_lo, 0\n\ts_mov_b64 vcc, %[ka]\n\ts_cbranch_scc1 q4_quit"
+                 : [v] "+v"(v) : Q4_KA : "vcc", "scc", "memory");
+}
+// after spin rounds without the data
+template <int PLACE> static __device__ __forceinline__ void q4_look_up(uint32_t spin) {
+    q4_check_stop(q4_ask_stop());
+    asm volatile("s_mov_b32 m0, %[place]\n\ts_cmp_ge_u32 %[spin], %[most]\n\ts_cbranch_scc1 q4_hang"
+                 :: [spin] "s"(spin), [place] "i"(PLACE), [most] "i"(V2_SPIN) : "scc", "m0", "memory");
+}
+// 16-byte chunks, the token is the upper half of the last word
+static __device__ __forceinline__ vm_u4 q4_wait(uint64_t p, uint32_t tok) {
+    vm_u4 r = vm_ld16(p);
+    uint32_t spin = 0;
+    for (;;) {
+        const bool miss = (r.w >> 16) != tok;
+        if (__builtin_amdgcn_ballot_w64(miss) == 0) {
+            break;
+        }
+        if (miss) {
+            r = vm_ld16(p);
+        }
+        if (__builtin_expect((++spin & Q4_SPINS) == 0, 0)) {
+            q4_look_up<1>(spin);
+        }
+    }
+    return r;
 }
 
 struct q4_slot {
@@ -285,7 +347,7 @@ static __device__ __forceinline__ void q4_gather(const q4_args & A, uint32_t tok
         if (o != Q4_NONE) {
             vm_u4 x = v[k];
             if ((x.w >> 16) != tok) {
-                x = v2_wait(A.x + o, tok, true, A.abort);
+                x = q4_wait(A.x + o, tok);
             }
             put(c, x);
         }
@@ -360,8 +422,7 @@ template <int F> static __device__ __forceinline__ void q4_take_extra(const q4_a
 // tells the host that everything is written
 static __device__ __forceinline__ void q4_done(const q4_args & A) {
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    __syncthreads();
-    if (A.fin && threadIdx.x < 64 && vm_s_add(vm_sptr(A.fin), 1) + 1 == A.fin_last && threadIdx.x == 0) {
+    if (A.fin && vm_s_add(vm_sptr(A.fin), 1) + 1 == A.fin_last && (threadIdx.x & 63) == 0) {
         *(VM_G volatile uint32_t *) A.done = A.run;
     }
 }
@@ -400,14 +461,8 @@ template <bool TWO> static __device__ __forceinline__ void q5_poll(const q4_args
         if (miss) {
             x = q5_ld(A, vo, so);
         }
-        if (__builtin_expect((++spin & 1023) == 0, 0)) {
-            VM_G volatile uint32_t * a = (VM_G volatile uint32_t *) A.abort;
-            if (spin >= V2_SPIN) {
-                *a = tok | 0x70000;
-            }
-            if (__builtin_amdgcn_readfirstlane(*a) != 0) {
-                break;
-            }
+        if (__builtin_expect((++spin & Q4_SPINS) == 0, 0)) {
+            q4_look_up<2>(spin);
         }
     }
     x.w &= 0xFFFFFF00u; // the values must not depend on the token
@@ -561,12 +616,10 @@ static __device__ __forceinline__ void q5_first(const q4_args & A, q4_lds L, uin
             uint32_t spin = 0;
             while (__builtin_amdgcn_readfirstlane(((const VM_G volatile uint32_t *) p)[3] >> 16) != tok) { // takes milliseconds
                 __builtin_amdgcn_s_sleep(12);
-                if (v2_give_up(spin, A.abort, tok | 0x50000)) {
-                    break;
-                }
+                q4_look_up<3>(++spin);
             }
             if (l < ni) {
-                const vm_f4 v = q4_unpack4(v2_wait(p, tok, true, A.abort));
+                const vm_f4 v = q4_unpack4(q4_wait(p, tok));
                 const int   j = l & 3;
                 r = j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
             }
@@ -696,6 +749,11 @@ struct q5_ld_exp2 { // two steps of 16 rows per expert, then unit 8 of 4 experts
 static __device__ __forceinline__ void q5_down(const q4_args & A, q4_lds L, float eps, uint32_t ti, uint32_t to, const q5_ld_down & ld, q4_slot * s, int n) {
     Q4_OP("down");
     const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid(), g2 = ld.second(b);
+    const bool ask = b == 0 && w == 7; // the others find out when its results do not come
+    uint32_t st = 0;
+    if (ask) {
+        st = q4_ask_stop();
+    }
     const uint32_t tok = q5_tok(ti);
 #pragma unroll
     for (int p = 0; p < 4; p++) {
@@ -720,6 +778,9 @@ static __device__ __forceinline__ void q5_down(const q4_args & A, q4_lds L, floa
     }
     q5_poll<true>(A, x0, t*32, Q5_X_XN, tok, true);
     q5_poll<true>(A, x1, t*32, Q5_X_XN + 16, tok, true);
+    if (ask) {
+        q4_check_stop(st);
+    }
     q4_mark(A, n, 0);
     const vm_u4 a = { x0.x, x0.z, x1.x, x1.z };
     const vm_f4 d = { q5_f(x0.y), q5_f(x0.w), q5_f(x1.y), q5_f(x1.w) };
@@ -1563,6 +1624,7 @@ static __device__ __forceinline__ uint32_t q4_select(const q4_args & A, VM_L con
             }
         });
         __syncthreads();
+        q4_check_dead();
         if (t < 64) { // sums from the largest score down
             const uint32_t g = G[63 - t], hi = g >> 16, own = hi + (g & 0xFFFF);
             uint32_t x = own;
@@ -1687,6 +1749,7 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
     }
     const float ikn0 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t] : 0.0f, ikn1 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t + 1] : 0.0f;
     __syncthreads();
+    q4_check_dead();
     q4_mark(A, il, 30);
     const int   l = t & 63;
     const float eps = Y.eps;
@@ -2048,12 +2111,10 @@ static __device__ __forceinline__ void q4_relay(const q4_args & A, uint32_t tok)
         uint32_t spin = 0;
         while (__builtin_amdgcn_readfirstlane(((const VM_G volatile uint32_t *) p)[3] >> 16) != tok) {
             __builtin_amdgcn_s_sleep(12);
-            if (v2_give_up(spin, A.abort, tok | 0x60000)) {
-                break;
-            }
+            q4_look_up<4>(++spin);
         }
         if (t < n) {
-            vm_st16(A.x + Q4_X_M + (c0 + t)*16, v2_wait(p + t*16, tok, true, A.abort));
+            vm_st16(A.x + Q4_X_M + (c0 + t)*16, q4_wait(p + t*16, tok));
         }
     }
     __syncthreads();
@@ -2108,6 +2169,12 @@ static __device__ __forceinline__ void q5_start(const q4_args & A, q4_lds L) { /
     if (t < (int) (sizeof(q4_tok)/4)) {
         ((VM_L int32_t *) (L + Q4_L_TK))[t] = tk[t];
     }
+    if (t < 8) { // addresses
+        ((VM_L uint32_t *) (L + Q5_L_ID))[t] = 0;
+    }
+    if (t == 0) {
+        *(VM_L uint32_t *) (L + Q4_L_DEAD) = 0;
+    }
     const float theta = q4_in(A).theta;
     if (t < 64 && theta != 0.0f) { // angles of the token and of the first member of the pool it completes; the components take turns
         const int   j  = t & 31, k = j % 3;
@@ -2136,6 +2203,7 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
     __builtin_amdgcn_buffer_wbinvl1();
     const q4_lds L = (q4_lds) lds;
     const VM_C q4_layer * const prog = (const VM_C q4_layer *) (uint64_t) A.L;
+    q4_way_out();
     q5_start(A, L);
     q5_first(A, L, prog[0].kind & Q4_K_PLE ? 0 : prog[0].hc[0].norm);
     for (int n = 0; n < A.nl; n++) {

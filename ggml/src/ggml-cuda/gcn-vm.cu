@@ -108,6 +108,7 @@ static constexpr size_t VM_SCRATCH = 16u << 20;
 static constexpr size_t VM_HOST    = 8u << 20;
 static constexpr size_t VM_HLAYER  = 512u << 10;   // exchange area of one layer, two of them alternate
 static constexpr int    VM_FLIGHTS = 4;            // whole tokens on the cards at the same time
+static constexpr int    VM_STOPS   = 64;           // launches that can be stopped
 
 static int vm_env(const char * name, int def) {
     const char * e = getenv(name);
@@ -130,7 +131,9 @@ struct vm_card {
     uint64_t *   prof    = nullptr;
     uint32_t *   gate    = nullptr; // arrival counter
     uint32_t     arrived = 0;
-    uint32_t     fin     = 0;       // blocks that have reported their end, gate[32]
+    uint32_t     fin     = 0;       // waves that have reported their end, gate[32]
+    uint32_t *   stop    = nullptr; // numbers of the launches that nobody needs, a ring; VRAM, the host writes it
+    volatile uint32_t * hdp = nullptr; // register that flushes the writes of the host
     uint32_t     k       = 0;
     int          ncu     = 0;
 };
@@ -285,6 +288,50 @@ static size_t vm_sm_off(int64_t rows, int64_t K) { return (size_t) rows*vm_nsp(K
 static size_t vm_dd_off(int64_t rows, int64_t K) { return ((size_t) rows*vm_nsp(K)*18 + 3) & ~(size_t) 3; }
 static size_t vm_w_size(int64_t rows, int64_t K) { return GGML_PAD(vm_dd_off(rows, K) + (size_t) rows*(K/256)*4, 256); }
 
+static void vm_fence() {
+#if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__)
+    __builtin_ia32_sfence();
+#endif
+}
+
+// the cards look at these numbers all the time, so they are in VRAM if the host can write there
+static void vm_init_stop(int device, vm_card & C) {
+    const size_t size = 4096;
+    hipDeviceProp_t P;
+    CUDA_CHECK(hipGetDeviceProperties(&P, device));
+    if (P.isLargeBar && P.hdpMemFlushCntl && hipExtMallocWithFlags((void **) &C.stop, size, hipDeviceMallocUncached) == hipSuccess) {
+        C.hdp = P.hdpMemFlushCntl;
+    } else {
+        (void) hipGetLastError();
+        CUDA_CHECK(hipHostMalloc((void **) &C.stop, size, hipHostMallocCoherent | hipHostMallocMapped));
+    }
+    for (int i = 0; i <= VM_STOPS; i++) { // the last one is for launches that go on in any case
+        ((volatile uint32_t *) C.stop)[i] = 0xFFFFFFFFu;
+    }
+    vm_fence();
+    if (C.hdp) {
+        *C.hdp = 1;
+    }
+}
+
+// the launches of a token ahead end as soon as they can
+static void vm_stop(uint64_t id) {
+    static const bool on = vm_env("GGML_CUDA_VM_STOP", 1) != 0;
+    for (const vm_flight & F : g_vm.run) {
+        if (!on || F.ahead != id) {
+            continue;
+        }
+        for (const ggml_backend_cuda_context * ctx : F.cards) {
+            const vm_card & C = g_vm.card[ctx->device];
+            ((volatile uint32_t *) C.stop)[F.seq % VM_STOPS] = F.seq;
+            vm_fence();
+            if (C.hdp) {
+                *C.hdp = 1;
+            }
+        }
+    }
+}
+
 static bool vm_init(int device) {
     vm_state & S = g_vm;
     if (S.ready || S.failed) {
@@ -318,6 +365,7 @@ static bool vm_init(int device) {
         CUDA_CHECK(hipHostMalloc((void **) &C.prog_h, sizeof(vm_ins)*VM_MAXI*VM_SLOTS, 0));
         CUDA_CHECK(hipMemset(C.bar, 0, sizeof(vm_bar)));
         CUDA_CHECK(hipDeviceGetAttribute(&C.ncu, hipDeviceAttributeMultiprocessorCount, c));
+        vm_init_stop(c, C);
     }
     ggml_cuda_set_device(device);
     S.ready = true;
