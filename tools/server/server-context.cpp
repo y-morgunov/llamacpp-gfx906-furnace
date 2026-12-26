@@ -4759,7 +4759,7 @@ private:
         if (n_lookahead > 0 && !spec && batch.view.size() == 1 && has_output && !batch.tokens[off].is_prompt && batch.tokens[off].i_embd < 0) {
             server_slot * slot = get_slot_by_id(batch.tokens[off].id_slot);
             if (slot) {
-                slot->lookahead.guess(slot->prompt.tokens.get_tokens(), n_lookahead, n_lookahead_match, lookahead_next);
+                slot->lookahead.guess(slot->prompt.tokens.get_raw_tokens(), n_lookahead, n_lookahead_match, lookahead_next);
                 llama_set_lookahead(ctx_tgt, slot->id, lookahead_next.data(), lookahead_next.size());
             }
         }
