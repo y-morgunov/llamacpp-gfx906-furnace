@@ -1,9 +1,11 @@
 #pragma once
 
-// persistent decode kernel for gfx906: one token of qwen4exp 35B-A3B (Q8_0) through the layers of one card.
-// The 2048 rows of the residual streams are divided into 64 shares. 60 blocks, one per CU: 56 own one share, the last 4 own two
-// and leave a part of their matrix rows to the others. The owner keeps the rows in LDS, does the element-wise steps and
-// computes the matrix rows that end up in its share. Vectors travel in 16-byte chunks with a token, there are no grid barriers.
+// persistent decode kernel for gfx906: one token of qwen4exp 35B-A3B (Q8_0) through the layers of one card, 60 blocks with a CU each.
+// A block owns 8 or 9 units of 4 rows of the residual, keeps them in LDS and computes the matrix rows that end there, and 17 or 18
+// units of the linear attention and of the experts. Every wave has its part of the final work of a stage, there are no grid barriers.
+// Vectors travel with tokens. q5_: a unit is 4 floats or 4 int8 with their scale, the low byte of the last float is the token.
+// q4_ (full attention, output matrix, other cards): chunks of 16 bytes with a 16-bit token; the 2048 rows are divided into 64
+// shares, 56 blocks own one, the last 4 own two and leave a part of their matrix rows to the others.
 
 #include "gcn-vm2-kernel.cuh"
 
@@ -29,42 +31,53 @@ typedef vm_f4    vm_f4u __attribute__((aligned(4)));
 
 // exchange area of a card
 enum : uint32_t {
-    Q4_X_XN   = 0,                          // quantized residual * norm weight, 256 groups of 3 chunks
-    Q4_X_SS   = Q4_X_XN + 256*48,           // sums of squares of the streams, kind*64 + share
-    Q4_X_C    = Q4_X_SS + 2*64*16,          // rows of the down projection, 2 chunks per block
-    Q4_X_M    = Q4_X_C  + 2*64*16,          // mixed input, 512 chunks of 4 values
-    Q4_X_QK   = Q4_X_M  + 512*16,           // q and k, 16 chunks per share
-    Q4_X_AB   = Q4_X_QK + 64*16*16,         // beta, exp(gate), 1 chunk per share
-    Q4_X_A    = Q4_X_AB + 64*16,            // input of the output projection, 128 groups
-    Q4_X_AS   = Q4_X_A  + 128*48,           // sums of squares of its half heads, 1 chunk per share
-    Q4_X_RL   = Q4_X_AS + 64*16,            // router logits, 2 chunks per block
-    Q4_X_H    = Q4_X_RL + 2*64*16,          // hidden values of the 8 experts and the shared one, 1152 chunks of 4 values
-    Q4_X_E    = Q4_X_H  + 1152*16,          // rows computed for the owners of two shares, 3 areas: block, wave, 2 chunks
-    // full attention
-    Q4_X_AQ   = Q4_X_E  + 3*Q4_N1*8*2*16,   // queries (1024 chunks), key, value, indexer query (128 each), sums (2*64)
+    Q4_X_M    = 0,                          // mixed input, 512 chunks of 4 values
+    Q4_X_E    = Q4_X_M  + 512*16,           // rows computed for the owners of two shares: block, wave, 2 chunks
+    Q4_X_AQ   = Q4_X_E  + Q4_N1*8*2*16,     // queries (1024 chunks), key, value, indexer query (128 each), sums (2*64)
     Q4_X_SEL  = Q4_X_AQ + 1536*16,          // histograms of the pool scores, two areas: 22 chunks per block
     Q4_X_AC   = Q4_X_SEL + 2*Q4_NB*22*16,   // partial results: block, head, 64 chunks
     Q4_X_PM   = Q4_X_AC + Q4_NB*16*64*16,   // their maximum and sum: block, head
-    Q4_X_PL   = Q4_X_PM + Q4_NB*16*16,      // sums of the n-gram layer, 5 per share
-    Q4_X_SIZE = Q4_X_PL + 5*64*16,
+    Q5_X_XN   = (Q4_X_PM + Q4_NB*16*16 + 255) & ~255u, // quantized residual * norm weight: stream, 512 units of 8 bytes
+    Q5_X_SS   = Q5_X_XN + 2048*8,           // sums of squares: stream, block
+    Q5_X_C    = Q5_X_SS + 4*Q4_NB*16,       // rows of the down projection, 64 units of 8 bytes
+    Q5_X_GT   = Q5_X_C  + 64*8,             // weights of the block output, 1 chunk per stream
+    Q5_X_M    = Q5_X_GT + 4*16,             // mixed input: 512 units of 8 bytes
+    Q5_X_MF   = Q5_X_M  + 512*8,            // the same, 4 floats per unit
+    Q5_X_QK   = Q5_X_MF + 512*16,           // q and k, 4 floats per unit
+    Q5_X_AB   = Q5_X_QK + 1024*16,          // beta, exp(gate), 1 chunk per half head
+    Q5_X_A    = Q5_X_AB + 64*16,            // input of the output projection: unit, scale, -, sum of squares
+    Q5_X_RL   = Q5_X_A  + 1024*16,          // router logits, 4 per chunk; the gate of the shared expert
+    Q5_X_H    = Q5_X_RL + 65*16 + 48,       // hidden values of the 8 experts and the shared one, 1152 units of 8 bytes
+    Q5_X_PL   = Q5_X_H  + 1152*8,           // sums of the n-gram layer: stream or value, block
+    Q4_X_SIZE = Q5_X_PL + 5*64*16,
 };
 #define Q4_NONE 0xFFFFFFF0u                 // offset beyond every buffer: the load returns 0
 
 // LDS
 enum : int {
-    Q4_L_R   = 0,                           // residual [4][32] of the share, Q4_L_SH bytes per share
-    Q4_L_XN  = 512,                         // the same times the norm weight
-    Q4_L_MX  = 1024,                        // mixed input [32]
-    Q4_L_O   = 1152,                        // block output [32]
-    Q4_L_V   = 1280,                        // [64]
-    Q4_L_Z   = 1536,                        // [64]
-    Q4_L_SH  = 1792,
-    Q4_L_G   = 2*Q4_L_SH,                   // 1/rms of the streams [4], weights of the block output [4]
-    Q4_L_ID  = Q4_L_G + 32,                 // experts [8] (int), their weights and the gate of the shared expert [9]
-    Q4_L_X   = Q4_L_ID + 96,                // quantized mixed input [2048], scales [64]
-    Q4_L_RT  = Q4_L_X + 2048 + 256,         // cos, sin of the token and of the pool it completes [2][32]
+    Q5_L_R   = 0,                           // residual [4][64]
+    Q5_L_XN  = Q5_L_R  + 1024,              // the same times the norm weight [4][64]
+    Q4_L_Z   = Q5_L_XN + 1024,              // full attention: gates [2 shares][64]
+    Q5_L_G   = Q4_L_Z  + 512,               // 1/rms of the streams [4]
+    Q5_L_ID  = Q5_L_G  + 16,                // experts [8] (int), their weights and the gate of the shared expert [9]
+    Q4_L_X   = Q5_L_ID + 80,                // quantized mixed input [2048], scales [64]
+    Q4_L_RT  = Q4_L_X  + 2048 + 256,        // cos, sin of the token and of the pool it completes [2][32]
     Q4_L_TK  = Q4_L_RT + 512,               // q4_tok
     Q4_L_W   = Q4_L_TK + 128,               // work area
+    // the same area in the other stages, the parts of neighbours do not overlap
+    Q5_L_PD = Q4_L_W,                       // down: [2 groups][4 rows][4 streams][8]
+    Q5_L_U9 = Q5_L_PD + 1024,               // up: unit 8 [4][4]
+    Q5_L_V  = Q5_L_U9 + 64,                 // v, z [2][64]
+    Q5_L_Z  = Q5_L_V + 512,
+    Q5_L_PQ = Q5_L_Z + 512,                 // q, k, v, z: [56 steps][4 rows][8]
+    Q5_L_QL = Q5_L_PQ + 56*128,             // q, k of two heads [2][2][128]
+    Q5_L_NL = Q5_L_QL + 2048,               // norms of q, k, their product [2][4]
+    Q5_L_EL = Q5_L_NL + 32,                 // beta, exp(gate) [2][2]
+    Q5_L_PO = Q5_L_EL + 16,                 // out: [40 rows][16]
+    Q5_L_PR = Q5_L_PO + 40*64,              // router: [2 groups][4 rows][32]
+    Q5_L_PH = Q5_L_PR + 1024,               // hidden values: [8 + 40 steps][4 rows][8]
+    Q5_L_HL = Q5_L_PH + 48*128,             // input of the last matrix [1152][2]
+    Q5_L_PE = Q5_L_HL + 9216,               // experts: [36 rows][8]
 };
 
 struct q4_hc {
@@ -129,7 +142,6 @@ struct q4_args {
     uint32_t         tok0;
     int32_t          nl;
     int32_t          embd;                  // the input is an embedding, all streams start with it
-    int32_t          cut;                   // tests: number of operations, 0: all
     q4_upd           up[4];                 // pool arrays, n-gram embedding
     uint64_t         ds, dd;                // copies of the states: added to the addresses of the old, the new ones
     q4_tok           tk;
@@ -157,16 +169,17 @@ static __device__ __forceinline__ const VM_C q4_layer & q4_lay(const VM_C q4_lay
 #define Q4_OPS 12                           // tokens per half layer
 
 #ifdef Q4_PROF
-static __device__ __forceinline__ void q4_mark(const q4_args & A, uint32_t tok, int phase) {
-    if (threadIdx.x < 64 && A.prof) {
+#define Q4_MARKS 40
+static __device__ __forceinline__ void q4_mark(const q4_args & A, int n, int id) { // clock of every wave: layer, place, block, wave
+    if (A.prof) {
         const uint64_t t = __builtin_amdgcn_s_memrealtime();
-        if (threadIdx.x == 0) {
-            ((VM_G uint64_t *) A.prof)[((tok - A.tok0) % (4*Q4_OPS)*4 + phase)*64 + blockIdx.x] = t;
+        if ((threadIdx.x & 63) == 0) {
+            ((VM_G uint64_t *) A.prof)[((n*Q4_MARKS + id)*Q4_NB + blockIdx.x)*8 + (threadIdx.x >> 6)] = t;
         }
     }
 }
 #else
-#define q4_mark(A, op, phase)
+#define q4_mark(A, n, id)
 #endif
 
 // ---------------------------------------------------------------- helpers
@@ -250,16 +263,6 @@ static __device__ __forceinline__ uint32_t q4_quant(vm_f4 v, float & d) {
     const int q0 = (int) roundf(v.x*inv), q1 = (int) roundf(v.y*inv), q2 = (int) roundf(v.z*inv), q3 = (int) roundf(v.w*inv);
     return (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((uint32_t) (q3 & 0xFF) << 24);
 }
-// lane j of the group sends a part of it: [q0 q1 q2 t] [q3 q4 q5 t] [q6 q7 d t]
-static __device__ __forceinline__ void q4_emit(vm_f4 v, int j, uint32_t tok, uint64_t dst) {
-    float d;
-    const uint32_t q  = q4_quant(v, d);
-    const uint32_t a1 = vm_dpp<0x101>(q), a2 = vm_dpp<0x102>(q); // from the next lanes
-    if (j == 0 || j == 3 || j == 6) {
-        vm_st16(dst + (j == 0 ? 0 : j == 3 ? 16 : 32), (vm_u4) { q, a1, j == 6 ? __float_as_uint(d) : a2, tok << 16 });
-    }
-}
-
 // lane t takes the chunks t, t + 512, ... < N; off(c): place in the exchange area or Q4_NONE, put(c, words)
 template <int N, class O, class F>
 static __device__ __forceinline__ void q4_gather(const q4_args & A, uint32_t tok, O && off, F && put) {
@@ -284,18 +287,6 @@ static __device__ __forceinline__ void q4_gather(const q4_args & A, uint32_t tok
             }
             put(c, x);
         }
-    }
-}
-
-// chunk c = 3*group + j of a quantized vector
-static __device__ __forceinline__ void q4_put_q(int c, vm_u4 v, VM_L uint8_t * X, VM_L float * XS) {
-    const int g = c/3, j = c - g*3;
-    VM_L uint32_t * p = (VM_L uint32_t *) X + g*8 + j*3;
-    if (j < 2) {
-        *(VM_L v2_u3 *) p = (v2_u3) { v.x, v.y, v.z };
-    } else {
-        *(VM_L v2_u2 *) p = (v2_u2) { v.x, v.y };
-        XS[g] = __uint_as_float(v.z);
     }
 }
 
@@ -338,88 +329,30 @@ static __device__ __forceinline__ void q4_run(S * s, int ns, LD && load, ST && s
 }
 
 // Rows computed for the blocks with two shares. P[step][32]: partial sums of the groups of lanes, a wave has 4 of them.
-// HALF: they belong to two rows, otherwise to one. Every wave sends its sums of the first 4 (2) steps
-template <bool HALF> static __device__ __forceinline__ void q4_send_extra(const q4_args & A, int area, VM_L const float * P, uint32_t tok) {
+// Every wave sends its sums of the first 4 steps
+static __device__ __forceinline__ void q4_send_extra(const q4_args & A, VM_L const float * P, uint32_t tok) {
     const int t = v2_tid(), l = t & 15, w = t >> 6;
     if ((t & 63) < 16) {
-        const uint64_t dst = A.x + Q4_X_E + ((area*Q4_N1 + q4_bid())*8 + w)*32;
         float x = P[(l >> 2)*32 + w*4 + (l & 3)];
         x += vm_dppf<0xB1>(x);
-        if (HALF) {
-            const float y = vm_dppf<0x102>(x);
-            if (l == 0 || l == 4) {
-                vm_st16(dst + l*4, q4_f3(x, y, 0.0f, tok));
-            }
-        } else {
-            x += vm_dppf<0x4E>(x);
-            const float y = vm_dppf<0x104>(x), z = vm_dppf<0x108>(x);
-            if (l == 0 || l == 12) {
-                vm_st16(dst + (l ? 16 : 0), q4_f3(x, y, z, tok));
-            }
+        x += vm_dppf<0x4E>(x);
+        const float y = vm_dppf<0x104>(x), z = vm_dppf<0x108>(x);
+        if (l == 0 || l == 12) {
+            vm_st16(A.x + Q4_X_E + (q4_bid()*8 + w)*32 + (l ? 16 : 0), q4_f3(x, y, z, tok));
         }
     }
 }
 // the owner puts F steps into the rows g0.. of P
-template <bool HALF, int F> static __device__ __forceinline__ void q4_take_extra(const q4_args & A, int area, VM_L float * P, int g0, uint32_t tok) {
+template <int F> static __device__ __forceinline__ void q4_take_extra(const q4_args & A, VM_L float * P, int g0, uint32_t tok) {
     const int k = q4_bid() - Q4_N1;
     q4_gather<F*8>(A, tok, [&](int c) Q4_INL {
         const int x = k*F + (c >> 3), j = x/Q4_N1, h = x - j*Q4_N1;
-        return Q4_X_E + (uint32_t) (((area*Q4_N1 + h)*8 + (c & 7))*2 + (HALF ? j : j/3))*16;
+        return Q4_X_E + (uint32_t) ((h*8 + (c & 7))*2 + j/3)*16;
     }, [&](int c, vm_u4 v) Q4_INL {
         const int   x = k*F + (c >> 3), j = x/Q4_N1;
         const v2_f3 f = q4_g3(v);
-        *(VM_L vm_f4 *) (P + (g0 + (c >> 3))*32 + (c & 7)*4) =
-            HALF ? (vm_f4) { f.x, 0.0f, f.y, 0.0f } : (vm_f4) { j == 1 ? f.y : j == 2 ? f.z : f.x, 0.0f, 0.0f, 0.0f };
+        *(VM_L vm_f4 *) (P + (g0 + (c >> 3))*32 + (c & 7)*4) = (vm_f4) { j == 1 ? f.y : j == 2 ? f.z : f.x, 0.0f, 0.0f, 0.0f };
     });
-}
-
-// ---------------------------------------------------------------- residual: set it or add the block output, publish the next input
-
-enum : int { Q4_R_ADD, Q4_R_LOAD, Q4_R_EMBD, Q4_R_KEEP };
-
-static __device__ __forceinline__ void q4_res(const q4_args & A, q4_lds L, int mode, uint64_t x, uint64_t norm, uint64_t dump, uint64_t host, uint32_t tok) {
-    Q4_OP("res");
-    const int t = v2_tid(), b = q4_bid(), v = t >> 6;
-    if (v < q4_nsh(b)) {
-        const q4_lds S = L + v*Q4_L_SH;
-        const bool on = (t & 63) < 32;
-        const int  sh = q4_sh0(b) + v, s = (t >> 3) & 3, j = t & 7, e = (s*2048 + 32*sh)/4 + j;
-        VM_L vm_f4 * R = (VM_L vm_f4 *) (S + Q4_L_R) + (t & 31);
-        vm_f4 w = { 0.0f, 0.0f, 0.0f, 0.0f }, r = w;
-        if (norm) {
-            w = ((const VM_G vm_f4 *) norm)[e];
-        }
-        if (mode == Q4_R_LOAD || mode == Q4_R_EMBD) {
-            r = ((const VM_G vm_f4 *) x)[mode == Q4_R_EMBD ? 8*sh + j : e];
-        } else {
-            r = *R;
-            if (mode == Q4_R_ADD) {
-                r += ((VM_L float *) (L + Q4_L_G))[4 + s]*((VM_L vm_f4 *) (S + Q4_L_O))[j];
-            }
-        }
-        if (on) {
-            *R = r;
-            if (dump) {
-                ((VM_G vm_f4 *) dump)[e] = r;
-            }
-            if (host) {
-                vm_st16(host + (sh*32 + (t & 31))*16, q4_pack4(r, A.tok0));
-            }
-        }
-        if (norm) {
-            const float ss = q4_sum8(q4_dot4(r, r));
-            const vm_f4 y  = r*w;
-            const float s0 = vm_lane(ss, 0), s1 = vm_lane(ss, 8), s2 = vm_lane(ss, 16), s3 = vm_lane(ss, 24);
-            if (on) {
-                ((VM_L vm_f4 *) (S + Q4_L_XN))[t & 31] = y;
-                q4_emit(y, j, tok, A.x + Q4_X_XN + (s*64 + sh)*48);
-            }
-            if ((t & 63) < 2) {
-                vm_st16(A.x + Q4_X_SS + (j*64 + sh)*16, j == 0 ? q4_f3(s0, s1, s2, tok) : q4_f3(s3, 0.0f, 0.0f, tok));
-            }
-        }
-    }
-    q4_mark(A, tok - 1, 0);
 }
 
 // tells the host that everything is written
@@ -431,644 +364,899 @@ static __device__ __forceinline__ void q4_done(const q4_args & A) {
     }
 }
 
-// takes the residual from the previous card
-static __device__ __forceinline__ void q4_recv(const q4_args & A, q4_lds L) {
-    Q4_OP("recv");
-    const int t = v2_tid(), b = q4_bid(), sh0 = q4_sh0(b);
-    const uint32_t tok = A.tok0 & 0xFFFF;
-    if (t < 64) { // the wait takes milliseconds, one wave looks at one chunk
-        const uint64_t p = A.hin + (uint64_t) sh0*512;
-        uint32_t spin = 0;
-        while (__builtin_amdgcn_readfirstlane(((const VM_G volatile uint32_t *) p)[3] >> 16) != tok) {
-            __builtin_amdgcn_s_sleep(12);
-            if (v2_give_up(spin, A.abort, tok | 0x50000)) {
+#define Q5_WAVE() __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 6))
+
+static __device__ __forceinline__ int q5_u0(int b) { return 512*b/Q4_NB; }  // first unit of the residual
+static __device__ __forceinline__ int q5_c0(int b) { return 1024*b/Q4_NB; } // first unit of 4096 rows
+static __device__ __forceinline__ uint32_t q5_tok(uint32_t t) { return t % 255u + 1u; } // never 0: the area starts with zeros
+
+// ---------------------------------------------------------------- helpers for units
+
+#ifndef Q5_P
+#define Q5_P 4                              // steps in flight: 2 or 4
+#endif
+
+static __device__ __forceinline__ vm_u4 q5_ld(const q4_args & A, uint32_t vo, uint32_t so) {
+    return q4_ld16(q4_rsrc(A.x, Q4_X_SIZE), vo, so);
+}
+static __device__ __forceinline__ void q5_st16(const q4_args & A, uint32_t vo, uint32_t so, vm_u4 v) {
+    __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(v2_ub4, v), q4_rsrc(A.x, Q4_X_SIZE), vo, so, 3);
+}
+typedef uint32_t v2_ub2 __attribute__((vector_size(8)));
+static __device__ __forceinline__ void q5_st8(const q4_args & A, uint32_t vo, uint32_t so, uint32_t x, uint32_t y) {
+    const v2_ub2 v = { x, y };
+    __builtin_amdgcn_raw_buffer_store_b64(v, q4_rsrc(A.x, Q4_X_SIZE), vo, so, 3);
+}
+// reads x again in the lanes "on" until the token is there; TWO: the chunk has two units
+template <bool TWO> static __device__ __forceinline__ void q5_poll(const q4_args & A, vm_u4 & x, uint32_t vo, uint32_t so, uint32_t tok, bool on) {
+    uint32_t spin = 0;
+    for (;;) {
+        const bool miss = on && ((x.w & 0xFF) != tok || (TWO && (x.y & 0xFF) != tok));
+        if (__builtin_amdgcn_ballot_w64(miss) == 0) {
+            break;
+        }
+        if (miss) {
+            x = q5_ld(A, vo, so);
+        }
+        if (__builtin_expect((++spin & 1023) == 0, 0)) {
+            VM_G volatile uint32_t * a = (VM_G volatile uint32_t *) A.abort;
+            if (spin >= V2_SPIN) {
+                *a = tok | 0x70000;
+            }
+            if (__builtin_amdgcn_readfirstlane(*a) != 0) {
                 break;
             }
         }
     }
-    __syncthreads();
-    if (t < 32*q4_nsh(b)) {
-        const vm_u4 v = v2_wait(A.hin + (uint64_t) (sh0*32 + t)*16, tok, true, A.abort);
-        ((VM_L vm_f4 *) (L + (t >> 5)*Q4_L_SH + Q4_L_R))[t & 31] = q4_unpack4(v);
+}
+static __device__ __forceinline__ float q5_f(uint32_t x) { return __uint_as_float(x); }
+
+// 16 products with a scale for every 4 of them
+static __device__ __forceinline__ float q5_dot(const q4_slot & s, vm_u4 a, vm_f4 d) {
+    int t0, t1, t2, t3;
+    VM_DOT4Z(t0, s.w.x, a.x); VM_DOT4Z(t1, s.w.y, a.y); VM_DOT4Z(t2, s.w.z, a.z); VM_DOT4Z(t3, s.w.w, a.w);
+    return ((float) t0*d.x + (float) t1*d.y + (float) t2*d.z + (float) t3*d.w)*vm_h2f(s.d);
+}
+// sums of 4 vectors over 16 lanes: the lanes 4p.. get the sum of y[p]
+static __device__ __forceinline__ float q5_fold4(float y0, float y1, float y2, float y3) {
+    float u, w, z;
+    asm("s_nop 1\n\t"
+        "v_add_f32_dpp %0, %3, %3 row_ror:8 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %1, %4, %4 row_ror:8 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %0, %5, %5 row_ror:8 row_mask:0xf bank_mask:0xc\n\t"
+        "v_add_f32_dpp %1, %6, %6 row_ror:8 row_mask:0xf bank_mask:0xc\n\t"
+        "s_nop 0\n\t"
+        "v_add_f32_dpp %2, %0, %0 row_ror:12 row_mask:0xf bank_mask:0xf\n\t"
+        "v_add_f32_dpp %2, %1, %1 row_ror:4 row_mask:0xf bank_mask:0xa\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %2, %2, %2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf"
+        : "=&v"(u), "=&v"(w), "=&v"(z) : "v"(y0), "v"(y1), "v"(y2), "v"(y3));
+    return z;
+}
+// sum over the 4 quads of 16 lanes, every quad gets it
+static __device__ __forceinline__ float q5_quads(float x) {
+    x += vm_dppf<0x124>(x);
+    x += vm_dppf<0x128>(x);
+    return x;
+}
+// 4 lanes with one value each: 4 x int8 and their scale with the token. C1, C2: DPP modes that reach the others, i: place of the lane
+template <int C1, int C2> static __device__ __forceinline__ void q5_quantc(float x, int i, uint32_t tok, uint32_t & q, uint32_t & d) {
+    float m = fabsf(x);
+    m = fmaxf(m, vm_dppf<C1>(m));
+    m = fmaxf(m, vm_dppf<C2>(m));
+    d = (__float_as_uint(m*(1.0f/127.0f)) & 0xFFFFFF00u) | tok;
+    const float v = x*__builtin_amdgcn_rcpf(q5_f(d)) + 128.0f;
+    asm("v_cvt_pk_u8_f32 %0, %1, %2, 0" : "=v"(q) : "v"(v), "v"(i));
+    q |= vm_dpp<C1>(q);
+    q |= vm_dpp<C2>(q);
+    q ^= 0x80808080u;
+}
+static __device__ __forceinline__ void q5_quant(float x, uint32_t tok, uint32_t & q, uint32_t & d) { // a quad of lanes
+    q5_quantc<0xB1, 0x4E>(x, v2_tid() & 3, tok, q, d);
+}
+// the same for 4 values of a lane
+static __device__ __forceinline__ void q5_quant4(vm_f4 v, uint32_t tok, uint32_t & q, uint32_t & d) {
+    const float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    d = (__float_as_uint(m*(1.0f/127.0f)) & 0xFFFFFF00u) | tok;
+    const vm_f4 x = v*__builtin_amdgcn_rcpf(q5_f(d)) + 128.0f;
+    asm("v_cvt_pk_u8_f32 %0, %1, 0, 0\n\tv_cvt_pk_u8_f32 %0, %2, 1, %0\n\tv_cvt_pk_u8_f32 %0, %3, 2, %0\n\tv_cvt_pk_u8_f32 %0, %4, 3, %0"
+        : "=&v"(q) : "v"(x.x), "v"(x.y), "v"(x.z), "v"(x.w));
+    q ^= 0x80808080u;
+}
+// a quad of lanes with one value each: 4 floats, for the first lane
+static __device__ __forceinline__ vm_f4 q5_quad4(float x) { return (vm_f4) { x, vm_dppf<0x55>(x), vm_dppf<0xAA>(x), vm_dppf<0xFF>(x) }; }
+static __device__ __forceinline__ vm_u4 q5_f4(vm_f4 v, uint32_t tok) {
+    vm_u4 x = __builtin_bit_cast(vm_u4, v);
+    x.w = (x.w & 0xFFFFFF00u) | tok;
+    return x;
+}
+static __device__ __forceinline__ float q5_add4(vm_f4 v) { return v.x + v.y + v.z + v.w; }
+static __device__ __forceinline__ float q5_add8(VM_L const float * p) {
+    const vm_f4 a = ((VM_L const vm_f4 *) p)[0], b = ((VM_L const vm_f4 *) p)[1];
+    return q5_add4(a + b);
+}
+static __device__ __forceinline__ float q5_bperm(float x, int lane) { return __uint_as_float(__builtin_amdgcn_ds_bpermute(lane*4, __float_as_int(x))); }
+
+// ns steps with Q5_P loads in flight, 4 steps are folded together: put(first step, sums)
+template <class LD, class US, class PU>
+static __device__ __forceinline__ void q5_run(q4_slot * s, int ns, LD && load, US && use, PU && put) {
+    for (int i = 0; ; i += 4) {
+        float y[4];
+        if (i + 4 >= ns) {
+#pragma unroll
+            for (int p = 0; p < 4; p++) {
+                y[p] = use(s[p % Q5_P], i + p);
+                if (p + Q5_P < 4) {
+                    load(s[p % Q5_P], i + p + Q5_P);
+                }
+            }
+            put(i, q5_fold4(y[0], y[1], y[2], y[3]));
+            break;
+        }
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            y[p] = use(s[p % Q5_P], i + p);
+            load(s[p % Q5_P], i + p + Q5_P);
+        }
+        put(i, q5_fold4(y[0], y[1], y[2], y[3]));
     }
-    __syncthreads();
 }
 
-// ---------------------------------------------------------------- hyper-connection, down projection (8192 x 260, output head: 256)
-// block b: rows 4b.., b < 20: row 240 + b; the last 4 rows are the gates of the block output
+// ---------------------------------------------------------------- residual: waves 0..3 have a stream each, a lane has a row
 
-static __device__ __forceinline__ void q4_down(const q4_args & A, q4_lds L, uint64_t w, int rows, float eps, uint32_t ti, uint32_t to) {
-    Q4_OP("down");
-    const int t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4;
-    q4_slot s[5];
-#pragma unroll
-    for (int k = 0; k < 5; k++) {
-        s[k] = q4_row<257>(w, rows, k < 4 ? 4*b + k : b < rows - 240 ? 240 + b : -1, t*16, (t >> 1)*2);
-    }
-    VM_L uint8_t * const X  = L + Q4_L_W;
-    VM_L float *   const XS = (VM_L float *) (X + 8192), * const G = (VM_L float *) (L + Q4_L_G);
-    VM_L vm_f4 *   const P  = (VM_L vm_f4 *) (XS + 256);
-    VM_L float *   const Pe = (VM_L float *) (P + 8);
-    v2_f3 ss = { 0.0f, 0.0f, 0.0f };
-    q4_gather<896>(A, ti, [&](int c) Q4_INL { return Q4_X_XN + (uint32_t) c*16; }, [&](int c, vm_u4 v) Q4_INL {
-        if (c < 768) {
-            q4_put_q(c, v, X, XS);
-        } else {
-            ss = q4_g3(v);
+static __device__ __forceinline__ void q5_res(const q4_args & A, q4_lds L, int w, float r, float nw, bool pub, uint32_t ti, uint64_t dump, uint64_t host) {
+    const int  l = v2_tid() & 63, b = q4_bid(), u0 = q5_u0(b), ni = 4*(q5_u0(b + 1) - u0);
+    const bool on = l < ni;
+    ((VM_L float *) (L + Q5_L_R))[w*64 + l] = r;
+    if (pub) {
+        const uint32_t tok = q5_tok(ti);
+        const float    x   = r*nw;
+        ((VM_L float *) (L + Q5_L_XN))[w*64 + l] = x;
+        uint32_t q, d;
+        q5_quant(x, tok, q, d);
+        if (on && (l & 3) == 0) {
+            q5_st8(A, l*2, Q5_X_XN + (w*512 + u0)*8, q, d);
         }
-    });
-    if (t >= 256 && t < 384) { // waves 4 and 5 hold the sums of squares
-        const float a0 = rsqrtf(vm_sum64(ss.x)/2048.0f + eps), a1 = rsqrtf(vm_sum64(ss.y)/2048.0f + eps), a2 = rsqrtf(vm_sum64(ss.z)/2048.0f + eps);
-        if ((t & 63) == 0) {
-            if (t < 320) {
-                *(VM_L v2_f3 *) G = (v2_f3) { a0, a1, a2 };
-            } else {
-                G[3] = a0;
+        const float ss = vm_sum16(r*r), s3 = vm_lane(ss, 0) + vm_lane(ss, 16) + vm_lane(ss, 32);
+        if (l == 0) {
+            q5_st16(A, 0, Q5_X_SS + (w*Q4_NB + b)*16, (vm_u4) { __float_as_uint(s3), 0, 0, tok });
+        }
+    }
+    if (dump && on) {
+        ((VM_G float *) dump)[w*2048 + 4*u0 + l] = r;
+    }
+    if (host) { // the format of the first version: share, stream, 8 chunks
+        const vm_f4 v = q5_quad4(r);
+        const int   i = 4*u0 + l;
+        if (on && (l & 3) == 0) {
+            vm_st16(host + ((i >> 5)*32 + w*8 + ((i & 31) >> 2))*16, q4_pack4(v, A.tok0));
+        }
+    }
+}
+// weights of the norm behind this half layer and the residual, waves 0..3
+static __device__ __forceinline__ void q5_res_load(q4_lds L, int w, uint64_t norm, float & r, float & nw) {
+    const int l = v2_tid() & 63, b = q4_bid(), u0 = q5_u0(b), ni = 4*(q5_u0(b + 1) - u0);
+    r  = ((VM_L float *) (L + Q5_L_R))[w*64 + l];
+    nw = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(q4_rsrc(norm, norm ? 32768 : 0), l < ni ? l*4 : Q4_NONE, (w*2048 + 4*u0)*4, 0));
+}
+// first residual: from the card before, from VRAM or the embedding
+static __device__ __forceinline__ void q5_first(const q4_args & A, q4_lds L, uint64_t norm) {
+    const int w = Q5_WAVE(), l = v2_tid() & 63, b = q4_bid(), u0 = q5_u0(b), ni = 4*(q5_u0(b + 1) - u0);
+    if (w < 4) {
+        const int i = 4*u0 + l;
+        float r = 0.0f, r0, nw;
+        if (A.hin) {
+            const uint32_t tok = A.tok0 & 0xFFFF;
+            const uint64_t p   = A.hin + (uint64_t) ((i >> 5)*32 + w*8 + ((i & 31) >> 2))*16;
+            uint32_t spin = 0;
+            while (__builtin_amdgcn_readfirstlane(((const VM_G volatile uint32_t *) p)[3] >> 16) != tok) { // takes milliseconds
+                __builtin_amdgcn_s_sleep(12);
+                if (v2_give_up(spin, A.abort, tok | 0x50000)) {
+                    break;
+                }
             }
+            if (l < ni) {
+                const vm_f4 v = q4_unpack4(v2_wait(p, tok, true, A.abort));
+                const int   j = l & 3;
+                r = j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
+            }
+        } else if (l < ni) {
+            r = ((const VM_G float *) A.in)[(A.embd ? 0 : w*2048) + i];
+        }
+        q5_res_load(L, w, norm, r0, nw);
+        q5_res(A, L, w, r, nw, norm != 0, A.tok0, 0, 0);
+    }
+}
+
+// ---------------------------------------------------------------- loads of the stages
+
+struct q5_ld_down { // rows 4b.., the blocks from 55 on also have the groups 60..
+    uint64_t w; int rows;
+    __device__ __forceinline__ int second(int b) const { return b >= 55 && 4*(b + 5) < rows ? b + 5 : -1; }
+    __device__ __forceinline__ void operator()(q4_slot & s, int k) const {
+        const int t = v2_tid(), b = q4_bid(), g = k < 4 ? b : second(b);
+        s = q4_row<257>(w, rows ? rows : 256, !rows || g < 0 ? -1 : 4*g + (k & 3), t*16, (t >> 1)*2);
+    }
+};
+struct q5_ld_up { // 0..3: a stream each, a wave has 4 rows of the units 0..7; 4: unit 8, waves 0..3 have a stream each
+    uint64_t w;
+    __device__ __forceinline__ void operator()(q4_slot & s, int k) const {
+        const int t = v2_tid(), b = q4_bid(), wv = Q5_WAVE(), c = t & 15, r = 4*q5_u0(b);
+        const int row = k < 4 ? k*2048 + r + 4*wv : wv < 4 ? wv*2048 + r + 32 : -1, g = (t >> 4) & 3;
+        s = q4_row<9>(w, 8192, row, g*288 + c*16, g*18 + (c >> 1)*2);
+    }
+};
+struct q5_split { // units of q and k: with those of v, z and beta, alpha every block has 51 or 52 steps
+    uint32_t v[Q4_NB];
+    __host__ __device__ constexpr q5_split() : v() {
+        uint32_t k = 0;
+        for (uint32_t b = 0; b < Q4_NB; b++) {
+            const uint32_t nc = 1024*(b + 1)/Q4_NB - 1024*b/Q4_NB, n = 52 - 2*nc - (b < 16) - (32*(b + 1)/Q4_NB - 32*b/Q4_NB);
+            v[b] = k | (n << 16);
+            k += n;
         }
     }
-    __syncthreads();
-    q4_mark(A, ti, 0);
-    const vm_u4 a  = ((VM_L vm_u4 *) X)[t];
-    const float as = XS[t >> 1]*G[qw >> 3]*0.25f;
-    float y[5];
+};
+static __constant__ constexpr q5_split q5_qk;
+
+struct q5_ld_qkvz { // beta and alpha, q and k, v, z
+    uint64_t w, ab;
+    uint32_t vw, vs;
+    int      b, e, k0, nk, c0, nc;
+    __device__ __forceinline__ q5_ld_qkvz(uint64_t p, uint64_t q) {
+        const int t = v2_tid(), l = t & 15, qw = t >> 4;
+        w = p; ab = q; b = q4_bid();
+        const uint32_t k = q5_qk.v[b];
+        e = b < 16; k0 = k & 0xFFFF; nk = k >> 16; c0 = q5_c0(b); nc = q5_c0(b + 1) - c0;
+        vw = (qw >> 3)*2080 + (qw & 7)*256 + l*16; vs = (qw >> 3)*130 + (qw & 7)*16 + (l >> 1)*2;
+    }
+    __device__ __forceinline__ int steps() const { return e + nk + 2*nc; }
+    __device__ __forceinline__ void operator()(q4_slot & s, int j) const {
+        const int i = j - e;
+        const int r = i < 0 ? 4*b : i < nk ? 4*(k0 + i) : i < nk + nc ? 4096 + 4*(c0 + i - nk) : i < nk + 2*nc ? 8192 + 4*(c0 + i - nk - nc) : -1;
+        s = q4_row<65>(i < 0 ? ab : w, i < 0 ? 64 : 12288, r, vw, vs);
+    }
+};
+struct q5_ld_out { // 2 rows per step, a wave has a quarter of a row
+    uint64_t w;
+    uint32_t vw, vs;
+    int      u0, nu;
+    __device__ __forceinline__ q5_ld_out(uint64_t p) {
+        const int t = v2_tid(), l = t & 15, qw = t >> 4, b = q4_bid();
+        w = p; u0 = q5_u0(b); nu = q5_u0(b + 1) - u0;
+        vw = (qw >> 4)*4128 + (qw & 15)*256 + l*16; vs = (qw >> 4)*258 + (qw & 15)*16 + (l >> 1)*2;
+    }
+    __device__ __forceinline__ void operator()(q4_slot & s, int j) const { s = q4_row<129>(w, 2048, j < 2*nu ? 4*u0 + 2*j : -1, vw, vs); }
+};
+struct q5_ld_router { // f32: rows 4b.., 50 <= b < 54 also the groups 60.., 54: the gate of the shared expert
+    uint64_t w, g;
+    __device__ __forceinline__ void operator()(q4_slot & s, int k) const {
+        const int  t = v2_tid(), b = q4_bid();
+        const bool x = k >= 4, on = !x || (b >= 50 && (b < 54 || (b == 54 && k == 4)));
+        s.w = q4_ld16(q4_rsrc(x && b == 54 ? g : w, on ? 256*8192 : 0), t*16, x ? (b == 54 ? 0 : (4*(b + 10) + k - 4)*8192) : (4*b + k)*8192);
+        s.d = 0;
+    }
+};
+struct q5_ld_exp1 { // gate and up take turns, a unit has 4 rows of both
+    uint64_t gsh, ush, gex, uex;
+    uint32_t vw, vs, i0, i1;
+    int      s0, sn, x0, xn, ub;
+    __device__ __forceinline__ q5_ld_exp1(const VM_C q4_layer & Y) {
+        const int t = v2_tid(), l = t & 15, qw = t >> 4, b = q4_bid();
+        gsh = Y.gsh; ush = Y.ush; gex = Y.gex; uex = Y.uex;
+        s0 = 128*(b ^ 1)/Q4_NB; sn = 128*((b ^ 1) + 1)/Q4_NB - s0; x0 = q5_c0(b); xn = q5_c0(b + 1) - x0; ub = ((x0 >> 7) + 1)*128 - x0;
+        i0 = i1 = 0;
+        vw = (qw >> 3)*2080 + (qw & 7)*256 + l*16; vs = (qw >> 3)*130 + (qw & 7)*16 + (l >> 1)*2;
+    }
+    __device__ __forceinline__ void shared(q4_slot & s, int j) const { s = q4_row<65>(j & 1 ? ush : gsh, 512, (j >> 1) < sn ? 4*(s0 + (j >> 1)) : -1, vw, vs); }
+    __device__ __forceinline__ void ids(q4_lds L) {
+        VM_L const uint32_t * id = (VM_L const uint32_t *) (L + Q5_L_ID);
+        const int e = x0 >> 7;
+        i0 = __builtin_amdgcn_readfirstlane(id[e]);
+        i1 = __builtin_amdgcn_readfirstlane(id[e < 7 ? e + 1 : 7]);
+    }
+    __device__ __forceinline__ void operator()(q4_slot & s, int j) const {
+        const int n = j >> 1;
+        s = q4_row<65>((j & 1 ? uex : gex) + (uint64_t) (n < ub ? i0 : i1)*(512*65*34), 512, n < xn ? 4*((x0 + n) & 127) : -1, vw, vs);
+    }
+};
+struct q5_ld_exp2 { // two steps of 16 rows per expert, then unit 8 of 4 experts per step
+    uint64_t dex, dsh;
+    VM_L const uint32_t * ID;
+    uint32_t vw, vs;
+    int      u0, nu, wv;
+    __device__ __forceinline__ q5_ld_exp2(q4_lds L, uint64_t e, uint64_t h) {
+        const int t = v2_tid(), l = t & 15, qw = t >> 4, b = q4_bid();
+        dex = e; dsh = h; ID = (VM_L const uint32_t *) (L + Q5_L_ID); u0 = q5_u0(b); nu = q5_u0(b + 1) - u0; wv = Q5_WAVE();
+        vw = ((qw & 3) >> 1)*544 + (qw & 1)*256 + l*16; vs = ((qw & 3) >> 1)*34 + (qw & 1)*16 + (l >> 1)*2;
+    }
+    __device__ __forceinline__ void two(q4_slot & s, int j) const { // half j & 1 of the own rows, expert j >> 1 < 8
+        const uint32_t id = __builtin_amdgcn_readfirstlane(ID[j >> 1]);
+        s = q4_row<17>(dex + (uint64_t) id*(2048*17*34), 2048, 4*u0 + 16*(j & 1) + 2*wv, vw, vs);
+    }
+    __device__ __forceinline__ void shared(q4_slot & s, int k) const { s = q4_row<17>(dsh, 2048, 4*u0 + 16*k + 2*wv, vw, vs); }
+    __device__ __forceinline__ void nine(q4_slot & s, int k) const { // unit 8, experts 4k..; 8 is the shared one
+        const uint32_t id = __builtin_amdgcn_readfirstlane(ID[(4*k + (wv >> 1)) & 7]);
+        s = q4_row<17>(k < 2 ? dex + (uint64_t) id*(2048*17*34) : dsh, 2048, nu == 9 && (k < 2 || wv < 2) ? 4*u0 + 32 + 2*(wv & 1) : -1, vw, vs);
+    }
+};
+
+// ---------------------------------------------------------------- hyper-connection, down projection (8192 x 260, output head: 256)
+
+static __device__ __forceinline__ void q5_down(const q4_args & A, q4_lds L, float eps, uint32_t ti, uint32_t to, const q5_ld_down & ld, q4_slot * s, int n) {
+    Q4_OP("down");
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid(), g2 = ld.second(b);
+    const uint32_t tok = q5_tok(ti);
 #pragma unroll
-    for (int k = 0; k < 5; k++) {
-        y[k] = vm_sum64(q4_dot(s[k], a)*as);
+    for (int p = 0; p < 4; p++) {
+        ld(s[p], p);
     }
-    if ((t & 63) == 0) {
-        P[t >> 6]  = (vm_f4) { y[0], y[1], y[2], y[3] };
-        Pe[t >> 6] = y[4];
-    }
-    __syncthreads();
-    if (t < 64) {
-        const vm_f4 v = P[l & 7];
-        const float v0 = q4_sum8(v.x), v1 = q4_sum8(v.y), v2 = q4_sum8(v.z), v3 = q4_sum8(v.w), v4 = q4_sum8(Pe[l & 7]);
-        if (t < 2) {
-            vm_st16(A.x + Q4_X_C + (2*b + t)*16, t == 0 ? q4_f3(v0, v1, v2, to) : q4_f3(v3, v4, 0.0f, to));
+    if (g2 >= 0) {
+#pragma unroll
+        for (int p = 4; p < 8; p++) {
+            ld(s[p], p);
+        }
+    } else {
+#pragma unroll
+        for (int p = 4; p < 8; p++) {
+            s[p].w = q4_any<vm_u4>();
+            s[p].d = q4_any<uint32_t>();
         }
     }
-    q4_mark(A, ti, 1);
+    vm_u4 x0 = q5_ld(A, t*32, Q5_X_XN), x1 = q5_ld(A, t*32, Q5_X_XN + 16), z = q4_any<vm_u4>();
+    const uint32_t zo = l < Q4_NB ? l*16 : Q4_NONE, zs = Q5_X_SS + (w & 3)*Q4_NB*16;
+    if (w >= 4) {
+        z = q5_ld(A, zo, zs);
+    }
+    q5_poll<true>(A, x0, t*32, Q5_X_XN, tok, true);
+    q5_poll<true>(A, x1, t*32, Q5_X_XN + 16, tok, true);
+    q4_mark(A, n, 0);
+    const vm_u4 a = { x0.x, x0.z, x1.x, x1.z };
+    const vm_f4 d = { q5_f(x0.y), q5_f(x0.w), q5_f(x1.y), q5_f(x1.w) };
+    VM_L float * const PD = (VM_L float *) (L + Q5_L_PD), * const G = (VM_L float *) (L + Q5_L_G);
+    const int at = ((l >> 2) & 3)*32 + (w >> 1)*8 + (w & 1)*4 + (l >> 4);
+    PD[at] = q5_fold4(q5_dot(s[0], a, d), q5_dot(s[1], a, d), q5_dot(s[2], a, d), q5_dot(s[3], a, d));
+    if (g2 >= 0) {
+        PD[128 + at] = q5_fold4(q5_dot(s[4], a, d), q5_dot(s[5], a, d), q5_dot(s[6], a, d), q5_dot(s[7], a, d));
+    }
+    if (w >= 4) {
+        q5_poll<false>(A, z, zo, zs, tok, l < Q4_NB);
+        const float g = rsqrtf(vm_sum64(l < Q4_NB ? q5_f(z.x) : 0.0f)*(1.0f/2048.0f) + eps);
+        if (l == 0) {
+            G[w & 3] = g*0.25f;
+        }
+    }
+    q4_lsync();
+    q4_mark(A, n, 1);
+    if (w == 0 || (w == 1 && g2 >= 0)) { // lane: stream, row
+        const int      st = (l >> 2) & 3, g = w == 0 ? b : g2;
+        const uint32_t tk = q5_tok(to);
+        const float    y  = q5_quads(q5_add8(PD + w*128 + (l & 3)*32 + st*8)*G[st]);
+        if (g < 64) {
+            uint32_t q, e;
+            q5_quant(q4_silu(y), tk, q, e);
+            if (l == 0) {
+                q5_st8(A, 0, Q5_X_C + g*8, q, e);
+            }
+        } else if (l < 4) {
+            q5_st16(A, l*16, Q5_X_GT, (vm_u4) { __float_as_uint(2.0f*q4_sigm(y)), 0, 0, tk });
+        }
+    }
+    q4_mark(A, n, 2);
 }
 
 // ---------------------------------------------------------------- hyper-connection, up projection (256 x 8192) and mean of the gated streams
 
-static __device__ __forceinline__ void q4_up(const q4_args & A, q4_lds L, uint64_t w, uint32_t ti, uint32_t to, uint64_t hx) {
+enum : int { Q5_M_Q = 1, Q5_M_F = 2, Q5_M_OLD = 4 }; // int8, floats, the format of the first version
+
+static __device__ __forceinline__ void q5_mixed(const q4_args & A, int what, float m, int unit, uint32_t to, uint64_t hx) {
+    const int l = v2_tid() & 63;
+    if (what & Q5_M_Q) {
+        uint32_t q, d;
+        q5_quant(m, q5_tok(to), q, d);
+        if (l == 0) {
+            q5_st8(A, 0, Q5_X_M + unit*8, q, d);
+        }
+    }
+    if (what & (Q5_M_F | Q5_M_OLD)) {
+        const vm_f4 v = q5_quad4(m);
+        if (l == 0) {
+            if (what & Q5_M_F) {
+                q5_st16(A, 0, Q5_X_MF + unit*16, q5_f4(v, q5_tok(to)));
+            } else {
+                const vm_u4 x = q4_pack4(v, to);
+                vm_st16(A.x + Q4_X_M + unit*16, x);
+                if (hx) {
+                    vm_st16(hx + unit*16, x);
+                }
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void q5_up(const q4_args & A, q4_lds L, uint32_t ti, uint32_t to, int what, uint64_t hx, const q5_ld_up & ld, q4_slot * s, int n) {
     Q4_OP("up");
-    const int t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4, sh0 = q4_sh0(b), nv = q4_nsh(b);
-    q4_slot s[8];
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid(), g = l >> 4, p = (l >> 2) & 3, c = l & 15, u0 = q5_u0(b), nu = q5_u0(b + 1) - u0;
+    const uint32_t tok = q5_tok(ti);
 #pragma unroll
-    for (int k = 0; k < 8; k++) {
-        s[k] = q4_row<9>(w, 8192, k < 4*nv ? (k & 3)*2048 + 32*(sh0 + (k >> 2)) : -1, qw*288 + l*16, qw*18 + (l >> 1)*2);
+    for (int k = 0; k < 4; k++) {
+        ld(s[k], k);
     }
-    VM_L float * const Y = (VM_L float *) (L + Q4_L_W), * const YS = Y + 320, * const G = (VM_L float *) (L + Q4_L_G);
-    VM_L uint32_t * const YQ = (VM_L uint32_t *) (Y + 256);
-    q4_gather<2*Q4_NB>(A, ti, [&](int c) Q4_INL { return Q4_X_C + (uint32_t) c*16; }, [&](int c, vm_u4 v) Q4_INL {
-        const int   i = c >> 1;
-        const v2_f3 f = q4_g3(v);
-        if ((c & 1) == 0) {
-            *(VM_L v2_f3 *) (Y + 4*i) = f;
-        } else {
-            Y[4*i + 3] = f.x;
-            if (i < 16) {
-                Y[240 + i] = f.y;
-            } else if (i < 20) {
-                G[4 + i - 16] = 2.0f*q4_sigm(f.y);
-            }
-        }
-    });
-    __syncthreads();
-    q4_mark(A, ti, 0);
-    if (t < 64) {
-        const vm_f4 y = ((VM_L vm_f4 *) Y)[t];
-        float d;
-        YQ[t] = q4_quant((vm_f4) { q4_silu(y.x), q4_silu(y.y), q4_silu(y.z), q4_silu(y.w) }, d);
-        if ((t & 7) == 0) {
-            YS[t >> 3] = d;
-        }
+    s[4].w = q4_any<vm_u4>();
+    s[4].d = q4_any<uint32_t>();
+    if (nu == 9 && w < 4) {
+        ld(s[4], 4);
     }
-    __syncthreads();
-    const vm_u4 a  = ((VM_L vm_u4 *) YQ)[l];
-    const float as = YS[l >> 1];
-#pragma unroll
-    for (int v = 0; v < 2; v++) {
-        if (v < nv) {
-            float m = 0.0f;
-#pragma unroll
-            for (int k = 0; k < 4; k++) {
-                m += ((VM_L float *) (L + v*Q4_L_SH + Q4_L_XN))[k*32 + qw]*G[k]*q4_sigm(vm_sum16(q4_dot(s[v*4 + k], a)*as));
-            }
-            if (l == 0) {
-                ((VM_L float *) (L + v*Q4_L_SH + Q4_L_MX))[qw] = m*0.25f;
-            }
+    VM_L const float * const XN = (VM_L const float *) (L + Q5_L_XN), * const G = (VM_L const float *) (L + Q5_L_G);
+    vm_u4 x0 = q5_ld(A, c*32, Q5_X_C), x1 = q5_ld(A, c*32, Q5_X_C + 16);
+    const float xg = XN[p*64 + 4*w + g]*G[p];
+    q5_poll<true>(A, x0, c*32, Q5_X_C, tok, true);
+    q5_poll<true>(A, x1, c*32, Q5_X_C + 16, tok, true);
+    q4_mark(A, n, 3);
+    const vm_u4 a = { x0.x, x0.z, x1.x, x1.z };
+    const vm_f4 d = { q5_f(x0.y), q5_f(x0.w), q5_f(x1.y), q5_f(x1.w) };
+    const float y = q5_fold4(q5_dot(s[0], a, d), q5_dot(s[1], a, d), q5_dot(s[2], a, d), q5_dot(s[3], a, d));
+    q5_mixed(A, what, q5_bperm(q5_quads(q4_sigm(y)*xg), (l & 3)*16), u0 + w, to, hx);
+    if (nu == 9) {
+        VM_L float * const U9 = (VM_L float *) (L + Q5_L_U9);
+        if (w < 4) {
+            U9[g*4 + w] = q4_sigm(vm_sum16(q5_dot(s[4], a, d)))*XN[w*64 + 32 + g]*G[w];
+        }
+        q4_lsync();
+        if (w == 4) {
+            q5_mixed(A, what, q5_add4(((VM_L const vm_f4 *) U9)[l & 3]), u0 + 8, to, hx);
         }
     }
-    __syncthreads();
-    q4_mark(A, ti, 1);
-    if (t < 128 && (t & 63) < 8 && (t >> 6) < nv) {
-        const uint32_t o = ((sh0 + (t >> 6))*8 + l)*16;
-        const vm_u4    v = q4_pack4(((VM_L vm_f4 *) (L + (t >> 6)*Q4_L_SH + Q4_L_MX))[l], to);
-        vm_st16(A.x + Q4_X_M + o, v);
-        if (hx) {
-            vm_st16(hx + o, v);
-        }
-    }
-    q4_mark(A, ti, 2);
+    q4_mark(A, n, 4);
 }
 
 // ---------------------------------------------------------------- linear attention: q, k, v, z, beta, alpha and the convolution
-// share s: rows 64s.. of (q, k), of v and of z, row s of beta_alpha
 
-static __device__ __forceinline__ void q4_qkvz(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to) {
+static __device__ __forceinline__ void q5_qkvz(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to, q4_slot * s, int n) {
     Q4_OP("qkvz");
-    constexpr int N = 48, NX = 176, F = NX/4; // steps of a share, steps for the owners of two shares
-    const int  t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4, sh0 = q4_sh0(b), nv = q4_nsh(b), v = t >> 8, u = t & 255, sh = sh0 + v;
-    const bool one = b < Q4_N1;
-    const int  g0  = one ? 4 : 0; // P row of the first own step
-    const uint32_t vw = (qw >> 3)*2080 + (qw & 7)*256 + l*16, vs = (qw >> 3)*130 + (qw & 7)*16 + (l >> 1)*2;
-    const uint64_t wp = Y.qkvz;
-    auto load = [&](q4_slot & s, int j) Q4_INL {
-        int ss = sh0, i = j - g0;
-        if (one && j < 4) {
-            const int x = b + Q4_N1*j, k = x/F;
-            ss = x < NX ? Q4_N1 + 1 + 2*k : -1;
-            i  = 4 + x - k*F; // the first 4 steps of the second share stay with the owner
-        } else if (i >= N) {
-            ss = one ? -1 : sh0 + 1;
-            i -= N;
-            ss = i < 4 ? ss : -1;
-        }
-        s = q4_row<65>(wp, 12288, ss < 0 ? -1 : 64*ss + (i >> 4)*4096 + (i & 15)*4, vw, vs);
-    };
-    q4_slot s[Q4_P];
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid(), g = l >> 4;
+    const uint32_t tok = q5_tok(ti);
+    const q5_ld_qkvz load(Y.qkvz, Y.ab);
 #pragma unroll
-    for (int p = 0; p < Q4_P; p++) {
+    for (int p = 0; p < Q5_P; p++) {
         load(s[p], p);
     }
-
-    VM_L uint8_t * const X  = L + Q4_L_X;
-    VM_L float *   const XS = (VM_L float *) (X + 2048), * const P = (VM_L float *) (L + Q4_L_W), * const CV = P + (2*N + Q4_P)*32, * const T = CV + 256*8;
-    v2_u3 cs = { 0, 0, 0 };
-    vm_u4 ck = { 0, 0, 0, 0 };
-    v2_u2 wb = { 0, 0 };
-    float nw = 0.0f;
-    uint32_t db = 0;
-    const uint64_t rs = Y.rs + A.ds + (uint64_t) q4_tk(L, s_copy)*(8192*12);
-    if (v < nv) {
-        const int ch = 64*sh + (u & 63) + (u & 64 ? 4096 : 0);
-        if (u < 128) { // convolution: state and taps of the channels of (q, k) and v
-            cs = *(const VM_G v2_u3 *) (rs + (uint64_t) ch*12);
-            ck = ((const VM_G vm_u4 *) Y.conv)[ch];
-            nw = ((const VM_G float *) Y.onorm)[64*(sh & 1) + (u & 63)];
-        }
-        wb = ((const VM_G v2_u2 *) (Y.ab + (uint64_t) sh*2080))[u];
-        db = ((const VM_G uint16_t *) (Y.ab + 64*2080 + (uint64_t) sh*130))[u >> 2];
+    const uint32_t xo = (t & 127)*32;
+    vm_u4 x0 = q5_ld(A, xo, Q5_X_M), x1 = q5_ld(A, xo, Q5_X_M + 16);
+    // the final work: waves 0, 1: q and k, 2, 3: v, 4, 5: z; a lane has a row
+    const int  un = 9*(w & 1) + (l >> 2), nun = w < 2 ? load.nk : load.nc, u0 = w < 2 ? load.k0 : load.c0;
+    const bool on = l < 36 && un < nun;
+    v2_u3 cs = q4_any<v2_u3>();
+    vm_u4 ck = q4_any<vm_u4>();
+    float nw = 0.0f, na = 0.0f;
+    const uint32_t ch = 4*(u0 + un) + (l & 3) + (w < 2 ? 0 : 4096);
+    if (w < 4) {
+        cs = __builtin_bit_cast(v2_u3, __builtin_amdgcn_raw_buffer_load_b96(q4_rsrc(Y.rs + A.ds + (uint64_t) q4_tk(L, s_copy)*(8192*12), 8192*12), on ? ch*12 : Q4_NONE, 0, 0));
+        ck = __builtin_bit_cast(vm_u4, __builtin_amdgcn_raw_buffer_load_b128(q4_rsrc(Y.conv, 8192*16), on ? ch*16 : Q4_NONE, 0, 0));
+    } else if (w < 6) {
+        nw = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(q4_rsrc(Y.onorm, 512), (ch & 127)*4, 0, 0));
+    } else if (w == 6 && b < 16) { // lanes 0..3: rows of beta and alpha
+        nw = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(q4_rsrc(Y.dt, 128), ((4*b + (l & 3)) & 31)*4, 0, 0));
+        na = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(q4_rsrc(Y.a, 128), ((4*b + (l & 3)) & 31)*4, 0, 0));
     }
-    q4_take_mixed(A, L, ti);
-    if (v < nv && u < 128) {
-        *(VM_L v2_u3 *) (CV + (v*128 + u)*8)     = cs;
-        *(VM_L vm_u4 *) (CV + (v*128 + u)*8 + 4) = ck;
-        if (u < 64) {
-            T[v*64 + u] = nw;
-        }
-    }
-    __syncthreads();
-    q4_mark(A, ti, 0);
-    const vm_u4 a  = ((VM_L vm_u4 *) X)[t & 127];
-    const float as = XS[(t & 127) >> 1];
-    if (v < nv) {
-        int z;
-        const v2_u2 x = ((VM_L v2_u2 *) X)[u];
-        VM_DOT4Z(z, wb.x, x.x);
-        VM_DOT4(z, wb.y, x.y);
-        const float y = vm_sum64((float) z*vm_h2f(db)*XS[u >> 2]);
-        if ((t & 63) == 0) {
-            T[128 + (t >> 6)] = y;
-        }
-    }
-    q4_run<4>(s, N + 4, load, [&](const q4_slot & x, int j) Q4_INL {
-        const float y = vm_sum16(q4_dot(x, a)*as);
-        if (l == 0 && j < N + 4) {
-            P[j*32 + qw] = y;
-        }
-    }, [&]() Q4_INL {
-        if (one) {
-            q4_send_extra<false>(A, 0, P, to);
-        }
-    });
-    if (!one) {
-        q4_take_extra<false, F>(A, 0, P, N + 4, to);
-    }
-    __syncthreads();
-    q4_mark(A, ti, 1);
-    if (v < nv) { // 4 lanes per row
-        const q4_lds S = L + v*Q4_L_SH;
-        const int    i = u >> 2, g = u & 3;
-        const VM_L v2_f2 * p = (const VM_L v2_f2 *) (P + (g0 + v*N + (i >> 2))*32 + (i & 3)*8) + g;
-        const v2_f2 p0 = p[0], p1 = p[256], p2 = p[512];
-        const float x0 = q4_sum4(p0.x + p0.y), x1 = q4_sum4(p1.x + p1.y), x2 = q4_sum4(p2.x + p2.y);
-        if (g < 2) {
-            const float x = g == 0 ? x0 : x1;
-            VM_L float * const c = CV + (v*128 + g*64 + i)*8;
-            const v2_f3 s3 = *(VM_L v2_f3 *) c;
-            const vm_f4 k4 = *(VM_L vm_f4 *) (c + 4);
-            const float y  = q4_silu(s3.x*k4.x + s3.y*k4.y + s3.z*k4.z + x*k4.w);
-            *(VM_G v2_f3 *) (Y.rd + A.dd + (uint64_t) (64*sh + i + g*4096)*12) = (v2_f3) { s3.y, s3.z, x };
-            (g == 0 ? T + 144 + v*64 : (VM_L float *) (S + Q4_L_V))[i] = y;
-            if (g == 0) {
-                ((VM_L float *) (S + Q4_L_Z))[i] = q4_sigm(x2)*T[v*64 + i];
+    q5_poll<true>(A, x0, xo, Q5_X_M, tok, true);
+    q5_poll<true>(A, x1, xo, Q5_X_M + 16, tok, true);
+    q4_mark(A, n, 5);
+    const vm_u4 a = { x0.x, x0.z, x1.x, x1.z };
+    const vm_f4 d = { q5_f(x0.y), q5_f(x0.w), q5_f(x1.y), q5_f(x1.w) };
+    VM_L float * const PQ = (VM_L float *) (L + Q5_L_PQ);
+    const int at = ((l >> 2) & 3)*32 + (w >> 1)*8 + (w & 1)*4 + g;
+    q5_run(s, load.steps(), load, [&](const q4_slot & x, int) Q4_INL { return q5_dot(x, a, d); }, [&](int i, float f) Q4_INL { PQ[at + i*32] = f; });
+    q4_mark(A, n, 6);
+    q4_lsync();
+    q4_mark(A, n, 7);
+    if (w < 4) {
+        const float x = q5_add8(PQ + (load.e + (w < 2 ? 0 : load.nk) + un)*32 + (l & 3)*8);
+        const float y = q4_silu(q5_f(cs.x)*q5_f(ck.x) + q5_f(cs.y)*q5_f(ck.y) + q5_f(cs.z)*q5_f(ck.z) + x*q5_f(ck.w));
+        if (w < 2) {
+            const vm_f4 v = q5_quad4(y);
+            if (on && (l & 3) == 0) {
+                q5_st16(A, un*16, Q5_X_QK + u0*16, q5_f4(v, q5_tok(to)));
             }
+        } else {
+            ((VM_L float *) (L + Q5_L_V))[(w & 1)*64 + l] = y;
+        }
+        if (on) {
+            *(VM_G v2_f3 *) (Y.rd + A.dd + (uint64_t) ch*12) = (v2_f3) { q5_f(cs.y), q5_f(cs.z), x };
+        }
+    } else if (w < 6) {
+        const float x = q5_add8(PQ + (load.e + load.nk + load.nc + un)*32 + (l & 3)*8);
+        ((VM_L float *) (L + Q5_L_Z))[(w & 1)*64 + l] = q4_sigm(x)*nw;
+    } else if (w == 6 && b < 16) {
+        const int   r = 4*b + (l & 3);
+        const float x = q5_add8(PQ + (l & 3)*8), e = r < 32 ? q4_sigm(x) : v2_exp(logf(1.0f + v2_exp(x + nw))*na);
+        if (l < 4) {
+            q5_st16(A, l*16, Q5_X_AB + 4*b*16, (vm_u4) { __float_as_uint(e), 0, 0, q5_tok(to) });
         }
     }
-    __syncthreads();
-    if (t < 128 && (t >> 6) < nv) {
-        const int   w = t >> 6, i = t & 63, r = sh0 + w;
-        const float dt = ((const VM_C float *) Y.dt)[r & 31], aa = ((const VM_C float *) Y.a)[r & 31];
-        const float yb = q4_sum4(T[128 + w*4 + (i & 3)]);
-        const vm_f4 y  = ((VM_L vm_f4 *) (T + 144))[w*16 + (i & 15)];
-        if (i < 16) {
-            vm_st16(A.x + Q4_X_QK + (r*16 + i)*16, q4_pack4(y, to));
-        }
-        if (i == 0) {
-            const float e = r < 32 ? q4_sigm(yb) : v2_exp(logf(1.0f + v2_exp(yb + dt))*aa);
-            vm_st16(A.x + Q4_X_AB + r*16, q4_f3(e, 0.0f, 0.0f, to));
-        }
-    }
-    q4_mark(A, ti, 2);
+    q4_mark(A, n, 8);
 }
 
-// ---------------------------------------------------------------- linear attention: state update, a share has half of the columns of a head
+// ---------------------------------------------------------------- linear attention: output and state update
+// 16 lanes have a unit of 4 columns: lane = column, quarter of its 128 values
 
-static __device__ __forceinline__ void q4_gdn(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to) {
+struct q5_gdn_at {
+    int  c0, nc, k, p, u, col;
+    bool on;
+    __device__ __forceinline__ q5_gdn_at() {
+        const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid(), g = l >> 4;
+        c0 = q5_c0(b); nc = q5_c0(b + 1) - c0;
+        k = g < 2 ? 2*w + g : 16 + w; p = (l >> 2) & 3; u = l & 3; col = 4*(c0 + k) + p;
+        on = (g < 2 || (g == 2 && w < 2)) && k < nc;
+    }
+};
+static __device__ __forceinline__ void q5_gdn_load(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, const q5_gdn_at & I, vm_f4 * S, int j) {
+    const auto r = q4_rsrc(Y.ss + A.ds + (uint64_t) q4_tk(L, s_copy)*(524288*4), 524288*4);
+    S[j] = __builtin_bit_cast(vm_f4, __builtin_amdgcn_raw_buffer_load_b128(r, (I.on ? I.col*512 + I.u*16 : Q4_NONE - 512) + j*64, 0, 0));
+}
+
+static __device__ __forceinline__ void q5_gdn(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to, vm_f4 * S, int n) {
     Q4_OP("gdn");
-    const int t = v2_tid(), b = q4_bid(), v = t >> 8, u = t & 255, nv = q4_nsh(b), sh0 = q4_sh0(b), sh = sh0 + v, h = sh >> 1, hq = h & 15, col = u >> 2;
-    const uint64_t so = (uint64_t) h*65536 + (64*(sh & 1) + col)*512 + (u & 3)*16;
-    const uint64_t ss = Y.ss + A.ds + (uint64_t) q4_tk(L, s_copy)*(524288*4), sd = Y.sd + A.dd;
-    vm_f4 S[8];
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE();
+    const q5_gdn_at I;
+    const int h0 = (4*I.c0) >> 7, h1 = (4*(I.c0 + I.nc) - 1) >> 7; // heads of the block
+    const uint32_t tok = q5_tok(ti);
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-        S[j] = q4_any<vm_f4>();
+        q5_gdn_load(A, L, Y, I, S, j);
     }
-    if (v < nv) {
+    VM_L float * const QL = (VM_L float *) (L + Q5_L_QL), * const NL = (VM_L float *) (L + Q5_L_NL), * const EL = (VM_L float *) (L + Q5_L_EL);
+    if (w < 2) { // q and k of a head
+        const uint32_t so = Q5_X_QK + ((w == 0 ? h0 : h1) & 15)*32*16, vo = l < 32 ? l*16 : Q4_NONE;
+        vm_u4 xq = q5_ld(A, vo, so), xk = q5_ld(A, vo, so + 512*16);
+        q5_poll<false>(A, xq, vo, so, tok, l < 32);
+        q5_poll<false>(A, xk, vo, so + 512*16, tok, l < 32);
+        if (l < 32) {
+            ((VM_L vm_u4 *) (QL + w*256))[l]       = xq;
+            ((VM_L vm_u4 *) (QL + w*256 + 128))[l] = xk;
+        }
+        const vm_f4 q = __builtin_bit_cast(vm_f4, xq), k = __builtin_bit_cast(vm_f4, xk);
+        float f = q5_fold4(q4_dot4(q, q), q4_dot4(k, k), q4_dot4(q, k), 0.0f);
+        f += vm_swap16(f);
+        f = ((l >> 2) & 3) == 2 ? f : rsqrtf(f*(1.0f/128.0f) + Y.eps_l2)*Y.l2;
+        if (l < 16) {
+            NL[w*4 + (l >> 2)] = f;
+        }
+    } else if (w == 2) { // beta and gate of both heads
+        const uint32_t vo = l < 4 ? ((l < 2 ? h0 : h1) + 32*(l & 1))*16 : Q4_NONE;
+        vm_u4 x = q5_ld(A, vo, Q5_X_AB);
+        q5_poll<false>(A, x, vo, Q5_X_AB, tok, l < 4);
+        if (l < 4) {
+            EL[l] = q5_f(x.x);
+        }
+    }
+    q4_lsync();
+    q4_mark(A, n, 9);
+    const int hh = (I.col >> 7) - h0;
+    VM_L const vm_f4 * const ql = (VM_L const vm_f4 *) (QL + hh*256) + I.u, * const kl = ql + 32;
+    const VM_L float * const vz = (VM_L const float *) (L + Q5_L_V) + (I.k < 9 ? 4*I.k : 64 + 4*(I.k - 9)) + I.p;
+    const float v = vz[0], z = vz[(Q5_L_Z - Q5_L_V)/4];
+    const v2_f2 e = ((VM_L const v2_f2 *) EL)[hh];
+    const vm_f4 m = ((VM_L const vm_f4 *) NL)[hh];
+    float kv = 0.0f, so = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        kv += q4_dot4(S[j], kl[j*4]);
+        so += q4_dot4(S[j], ql[j*4]);
+    }
+    kv = q4_sum4(kv)*m.y;
+    so = q4_sum4(so)*m.x;
+    const float de = (v - e.y*kv)*e.x, o = (e.y*so + m.z*m.x*m.y*de)*Y.l2;
+    const float ss = q5_quads(o*o);
+    {
+        const uint32_t tk = q5_tok(to);
+        uint32_t q, d;
+        q5_quantc<0x124, 0x128>(o*z, I.p, tk, q, d); // the columns are 4 lanes apart
+        if (I.on && (l & 15) == 0) {
+            q5_st16(A, I.k*16, Q5_X_A + I.c0*16, (vm_u4) { q, d, 0, (__float_as_uint(ss) & 0xFFFFFF00u) | tk });
+        }
+    }
+    q4_mark(A, n, 10);
+    const float f = m.y*de;
+    const auto  r = q4_rsrc(Y.sd + A.dd, 524288*4);
+    if (I.on) {
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-            S[j] = *(const VM_G vm_f4 *) (ss + so + j*64);
+            S[j] = e.y*S[j] + kl[j*4]*f;
+            __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(v2_ub4, S[j]), r, I.col*512 + I.u*16 + j*64, 0, 0);
         }
     }
-    VM_L float * const Q = (VM_L float *) (L + Q4_L_W) + v*512, * const T = Q + 256;
-    VM_L float * const OA = (VM_L float *) (L + Q4_L_W) + 4096; // [2][2][64], q4_out() does not write here before its barrier
-    q4_gather<512>(A, ti, [&](int) Q4_INL {
-        return v >= nv || u >= 66 ? Q4_NONE : u >= 64 ? Q4_X_AB + (u == 64 ? h : 32 + h)*16 : Q4_X_QK + ((u & 32) + 2*hq)*256 + (u & 31)*16;
-    }, [&](int, vm_u4 x) Q4_INL {
-        if (u < 64) {
-            ((VM_L vm_f4 *) Q)[u] = q4_unpack4(x);
-        } else {
-            T[u - 64] = __uint_as_float(x.x);
-        }
-    });
-    __syncthreads();
-    q4_mark(A, ti, 0);
-    if (v < nv) {
-        const q4_lds K = L + v*Q4_L_SH;
-        const float be = T[0], eg = T[1], x = ((VM_L float *) (K + Q4_L_V))[col];
-        VM_L const vm_f4 * const q = (VM_L const vm_f4 *) Q + (u & 3), * const k = q + 32;
-        float sq = 0.0f, sk = 0.0f, kv = 0.0f, o = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            const vm_f4 qj = q[j*4], kj = k[j*4];
-            sq += q4_dot4(qj, qj);
-            sk += q4_dot4(kj, kj);
-            kv += q4_dot4(S[j], kj);
-        }
-        const float nq = rsqrtf(q4_sum4(sq)/128.0f + Y.eps_l2)*Y.l2, nk = rsqrtf(q4_sum4(sk)/128.0f + Y.eps_l2)*Y.l2;
-        const float de = (x - eg*q4_sum4(kv)*nk)*be*nk;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            S[j] = eg*S[j] + k[j*4]*de;
-            o   += q4_dot4(S[j], q[j*4]);
-            *(VM_G vm_f4 *) (sd + so + j*64) = S[j];
-        }
-        o = q4_sum4(o)*nq*Y.l2;
-        if ((u & 3) == 0) {
-            OA[v*128 + col]      = o;
-            OA[v*128 + 64 + col] = o*((VM_L float *) (K + Q4_L_Z))[col];
-        }
-    }
-    __syncthreads();
-    q4_mark(A, ti, 1);
-    if (t < 128 && (t >> 6) < nv) {
-        VM_L float * const O = OA + (t >> 6)*128;
-        const int   i = t & 63, r = sh0 + (t >> 6);
-        const vm_f4 p = ((VM_L vm_f4 *) O)[i & 15], y = ((VM_L vm_f4 *) (O + 64))[i & 15];
-        const float ss = vm_sum16(q4_dot4(p, p));
-        if (i < 16) {
-            q4_emit(y, i & 7, to, A.x + Q4_X_A + (2*r + (i >> 3))*48);
-        }
-        if (i == 0) {
-            vm_st16(A.x + Q4_X_AS + r*16, q4_f3(ss, 0.0f, 0.0f, to));
-        }
-    }
-    q4_mark(A, ti, 2);
+    q4_mark(A, n, 11);
 }
 
-// ---------------------------------------------------------------- output projection of both kinds of attention (4096 x 2048)
+// ---------------------------------------------------------------- output projection of both kinds of attention (4096 x 2048), residual
 
-static __device__ __forceinline__ void q4_out(const q4_args & A, q4_lds L, uint64_t w, float eps, uint32_t ti) {
+static __device__ __forceinline__ void q5_out(const q4_args & A, q4_lds L, uint64_t wp, float eps, bool heads, uint32_t ti, uint32_t tg, uint64_t norm, uint64_t dump, uint32_t tn,
+                                              q4_slot * s, int n) {
     Q4_OP("out");
-    constexpr int N = 16, F = 14;
-    const int  t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4, sh0 = q4_sh0(b), nv = q4_nsh(b), v = t >> 8, u = t & 255;
-    const bool one = b < Q4_N1;
-    const int  g0  = one ? 1 : 0;
-    const uint32_t vw = (qw >> 4)*4128 + (qw & 15)*256 + l*16, vs = (qw >> 4)*258 + (qw & 15)*16 + (l >> 1)*2;
-    auto load = [&](q4_slot & s, int j) Q4_INL {
-        int ss = sh0, i = j - g0;
-        if (i < 0) {
-            ss = Q4_N1 + 1 + 2*(b/F);
-            i  = 2 + b % F;
-        } else if (i >= N) {
-            ss = one || i >= N + 2 ? -1 : sh0 + 1;
-            i -= N;
-        }
-        s = q4_row<129>(w, 2048, ss < 0 ? -1 : 32*ss + 2*i, vw, vs);
-    };
-    q4_slot s[Q4_P];
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE();
+    const uint32_t tok = q5_tok(ti);
+    const q5_ld_out load(wp);
 #pragma unroll
-    for (int p = 0; p < Q4_P; p++) {
+    for (int p = 0; p < Q5_P; p++) {
         load(s[p], p);
     }
-    VM_L uint8_t * const X  = L + Q4_L_W;
-    VM_L float *   const XS = (VM_L float *) (X + 4096), * const SA = XS + 128, * const P = SA + 64;
-    q4_gather<448>(A, ti, [&](int c) Q4_INL { return Q4_X_A + (uint32_t) c*16; }, [&](int c, vm_u4 x) Q4_INL {
-        if (c < 384) {
-            q4_put_q(c, x, X, XS);
-        } else {
-            SA[c - 384] = __uint_as_float(x.x);
-        }
-    });
-    __syncthreads();
-    q4_mark(A, ti, 0);
-    const int   hd = u >> 2; // half head of 64 values
-    const vm_u4 a  = ((VM_L vm_u4 *) X)[u];
-    const float as = XS[u >> 1]*rsqrtf((SA[hd & ~1] + SA[hd | 1])/128.0f + eps);
-    q4_run<1>(s, N + 2 - g0, load, [&](const q4_slot & x, int j) Q4_INL {
-        const float y = vm_sum16(q4_dot(x, a)*as);
-        if (l == 0 && j < N + 2) {
-            P[j*32 + qw] = y;
-        }
-    }, [&]() Q4_INL {
-        if (one) {
-            q4_send_extra<false>(A, 1, P, ti);
-        }
-    });
-    if (!one) {
-        q4_take_extra<false, F>(A, 1, P, N + 2, ti);
+    const uint32_t xo = (t & 255)*64;
+    vm_u4 x[4], gt = q4_any<vm_u4>();
+    float r = 0.0f, nw = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        x[i] = q5_ld(A, xo, Q5_X_A + i*16);
     }
-    __syncthreads();
-    q4_mark(A, ti, 1);
-    if (v < nv) {
-        const int   r = u >> 3;
-        const v2_f2 p = ((VM_L v2_f2 *) (P + (g0 + v*N + (r >> 1))*32 + (r & 1)*16))[u & 7];
-        const float y = q4_sum8(p.x + p.y);
-        if ((u & 7) == 0) {
-            ((VM_L float *) (L + v*Q4_L_SH + Q4_L_O))[r] = y;
-        }
+    if (w < 4) {
+        gt = q5_ld(A, 0, Q5_X_GT + w*16);
+        q5_res_load(L, w, norm, r, nw);
     }
-    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        q5_poll<false>(A, x[i], xo, Q5_X_A + i*16, tok, true);
+    }
+    q4_mark(A, n, 12);
+    const float nr = !heads ? 1.0f : rsqrtf(q4_sum8(q5_f(x[0].w) + q5_f(x[1].w) + q5_f(x[2].w) + q5_f(x[3].w))*(1.0f/128.0f) + eps); // of the head
+    const vm_u4 a  = { x[0].x, x[1].x, x[2].x, x[3].x };
+    const vm_f4 d  = (vm_f4) { q5_f(x[0].y), q5_f(x[1].y), q5_f(x[2].y), q5_f(x[3].y) }*nr;
+    VM_L float * const PO = (VM_L float *) (L + Q5_L_PO);
+    const int at = ((l >> 2) & 3)*32 + (w >> 2)*16 + (w & 3)*4 + (l >> 4);
+    q5_run(s, 2*load.nu, load, [&](const q4_slot & x, int) Q4_INL { return q5_dot(x, a, d); }, [&](int i, float f) Q4_INL { PO[at + i*32] = f; });
+    q4_mark(A, n, 13);
+    q4_lsync();
+    q4_mark(A, n, 14);
+    if (w < 4) {
+        q5_poll<false>(A, gt, 0, Q5_X_GT + w*16, q5_tok(tg), true);
+        VM_L const float * const p = PO + l*16;
+        const float o = l < 4*load.nu ? q5_add8(p) + q5_add8(p + 8) : 0.0f;
+        q5_res(A, L, w, r + q5_f(gt.x)*o, nw, norm != 0, tn, dump, 0);
+    }
+    q4_mark(A, n, 15);
 }
 
 // ---------------------------------------------------------------- router (2048 x 256, f32) and gate of the shared expert
-// block b: rows 4b.., b < 16: row 240 + b, 16: the gate; leaves the quantized input in LDS
 
-static __device__ __forceinline__ void q4_router(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to) {
+static __device__ __forceinline__ void q5_router(const q4_args & A, q4_lds L, uint32_t ti, uint32_t to, const q5_ld_router & ld, q4_slot * s, int n) {
     Q4_OP("router");
-    const int t = v2_tid(), b = q4_bid(), l = t & 15;
-    const auto r = q4_rsrc(Y.router, 256*8192), re = q4_rsrc(b < 16 ? Y.router + (240 + b)*8192 : Y.shgate, b <= 16 ? 8192 : 0);
-    vm_f4 w[5];
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid();
+    const uint32_t tok = q5_tok(ti);
+    const bool two = b >= 50 && b <= 54;
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
-        w[k] = __builtin_bit_cast(vm_f4, q4_ld16(r, t*16, (4*b + k)*8192));
+    for (int p = 0; p < 4; p++) {
+        ld(s[p], p);
     }
-    w[4] = __builtin_bit_cast(vm_f4, q4_ld16(re, t*16, 0));
-    VM_L vm_f4 * const P  = (VM_L vm_f4 *) (L + Q4_L_W);
-    VM_L float * const Pe = (VM_L float *) (P + 8);
-    const vm_f4 x = q4_take_mixed(A, L, ti);
-    q4_mark(A, ti, 0);
-    float y[5];
 #pragma unroll
-    for (int k = 0; k < 5; k++) {
-        y[k] = vm_sum64(q4_dot4(w[k], x));
+    for (int p = 4; p < 8; p++) {
+        s[p].w = q4_any<vm_u4>();
     }
-    if ((t & 63) == 0) {
-        P[t >> 6]  = (vm_f4) { y[0], y[1], y[2], y[3] };
-        Pe[t >> 6] = y[4];
-    }
-    __syncthreads();
-    if (t < 64) {
-        const vm_f4 v = P[l & 7];
-        const float v0 = q4_sum8(v.x), v1 = q4_sum8(v.y), v2 = q4_sum8(v.z), v3 = q4_sum8(v.w), v4 = q4_sum8(Pe[l & 7]);
-        if (t < 2) {
-            vm_st16(A.x + Q4_X_RL + (2*b + t)*16, t == 0 ? q4_f3(v0, v1, v2, to) : q4_f3(v3, v4, 0.0f, to));
+    if (two) {
+#pragma unroll
+        for (int p = 4; p < 8; p++) {
+            ld(s[p], p);
         }
     }
-    q4_mark(A, ti, 1);
+    vm_u4 xm = q5_ld(A, t*16, Q5_X_MF);
+    q5_poll<false>(A, xm, t*16, Q5_X_MF, tok, true);
+    q4_mark(A, n, 16);
+    const vm_f4 x = __builtin_bit_cast(vm_f4, xm);
+    auto dot = [&](int k) Q4_INL { return q4_dot4(__builtin_bit_cast(vm_f4, s[k].w), x); };
+    VM_L float * const PR = (VM_L float *) (L + Q5_L_PR);
+    const int at = ((l >> 2) & 3)*32 + w*4 + (l >> 4);
+    PR[at] = q5_fold4(dot(0), dot(1), dot(2), dot(3));
+    if (two) {
+        PR[128 + at] = q5_fold4(dot(4), dot(5), dot(6), dot(7));
+    }
+    q4_lsync();
+    if (w == 0 || (w == 1 && two)) {
+        float y = q5_quads(q5_add8(PR + w*128 + (l & 3)*32 + ((l >> 2) & 3)*8));
+        const int g = w == 0 ? b : b + 10;
+        if (g == 64) {
+            y = q4_sigm(y);
+        }
+        const vm_f4 v = q5_quad4(y);
+        if (l == 0) {
+            q5_st16(A, 0, Q5_X_RL + g*16, q5_f4(v, q5_tok(to)));
+        }
+    }
+    q4_mark(A, n, 17);
 }
 
-// the 8 largest of 256 values, softmax over them; runs in one wave
-static __device__ __forceinline__ void q4_top8(q4_lds L, VM_L const float * lg) {
-    const int t = v2_tid() & 63;
-    vm_f4 v = ((VM_L const vm_f4 *) lg)[t];
-    VM_L uint32_t * const id = (VM_L uint32_t *) (L + Q4_L_ID);
+// the 8 largest of 256 values, softmax over them; runs in one wave. The keys are the values with their number in the low byte
+static __device__ __forceinline__ void q5_top8(q4_lds L, vm_f4 v) {
+    const int l = v2_tid() & 63;
+    VM_L uint32_t * const id = (VM_L uint32_t *) (L + Q5_L_ID);
     VM_L float *    const wt = (VM_L float *) (id + 8);
-    float m0 = 0.0f, sum = 0.0f;
-#pragma clang loop unroll(disable)
+    auto key = [&](float x, int c) Q4_INL { return q5_f((__float_as_uint(x) & 0xFFFFFF00u) | (uint32_t) (4*l + c)); };
+    float k0 = key(v.x, 0), k1 = key(v.y, 1), k2 = key(v.z, 2), k3 = key(v.w, 3), top = 0.0f;
+#pragma unroll
     for (int n = 0; n < 8; n++) {
-        const float m = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)), r = vm_max16(m);
-        const float M = fmaxf(fmaxf(vm_lane(r, 0), vm_lane(r, 16)), fmaxf(vm_lane(r, 32), vm_lane(r, 48)));
-        const int   c = v.x == M ? 0 : v.y == M ? 1 : v.z == M ? 2 : 3;
-        const int   f = __builtin_ctzll(__builtin_amdgcn_ballot_w64(m == M));
-        const int   i = f*4 + (int) __builtin_amdgcn_readlane((uint32_t) c, f);
-        if (t == f) {
-            v.x = c == 0 ? -INFINITY : v.x;
-            v.y = c == 1 ? -INFINITY : v.y;
-            v.z = c == 2 ? -INFINITY : v.z;
-            v.w = c == 3 ? -INFINITY : v.w;
-        }
-        m0 = n == 0 ? M : m0;
-        const float e = v2_exp(M - m0);
-        sum += e;
-        if (t == 0) {
-            id[n] = i;
-            wt[n] = e;
+        float r;
+        asm("v_max3_f32 %0, %1, %2, %3\n\tv_max_f32_e32 %0, %0, %4\n\ts_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 row_ror:8 row_mask:0xf bank_mask:0xf\n\ts_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 row_ror:4 row_mask:0xf bank_mask:0xf\n\ts_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\ts_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+            : "=&v"(r) : "v"(k0), "v"(k1), "v"(k2), "v"(k3));
+        const float a = vm_lane(r, 0), b = vm_lane(r, 16), c = vm_lane(r, 32), d = vm_lane(r, 48);
+        const float M = q5_f(__builtin_amdgcn_readfirstlane(__float_as_uint(fmaxf(fmaxf(a, b), fmaxf(c, d)))));
+        top = l == n ? M : top;
+        if (n < 7) {
+            k0 = k0 == M ? -INFINITY : k0;
+            k1 = k1 == M ? -INFINITY : k1;
+            k2 = k2 == M ? -INFINITY : k2;
+            k3 = k3 == M ? -INFINITY : k3;
         }
     }
-    asm volatile("" ::: "memory");
-    const float k = 1.0f/sum;
-    if (t < 8) {
-        wt[t] *= k;
+    // the lanes 0..7 have the keys; the weights come from the exact values
+    const uint32_t e = __float_as_uint(top) & 0xFF;
+    const float y = __uint_as_float(__builtin_amdgcn_ds_bpermute((int) ((e >> 2)*4), __float_as_int(v.x))), y1 = __uint_as_float(__builtin_amdgcn_ds_bpermute((int) ((e >> 2)*4), __float_as_int(v.y))),
+                y2 = __uint_as_float(__builtin_amdgcn_ds_bpermute((int) ((e >> 2)*4), __float_as_int(v.z))), y3 = __uint_as_float(__builtin_amdgcn_ds_bpermute((int) ((e >> 2)*4), __float_as_int(v.w)));
+    const float x = (e & 3) == 0 ? y : (e & 3) == 1 ? y1 : (e & 3) == 2 ? y2 : y3;
+    const float f = v2_exp(x - vm_lane(x, 0)), z = 1.0f/vm_lane(q4_sum8(f), 0);
+    if (l < 8) {
+        id[l] = e;
+        wt[l] = f*z;
     }
 }
 
 // ---------------------------------------------------------------- experts: gate and up (2048 x 512)
 // A unit is 4 hidden values, 4 rows of both matrices. Shared expert: 128 units, the chosen ones: 1024
 
-static __device__ __forceinline__ void q4_exp1(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t tr, uint32_t to) {
+static __device__ __forceinline__ void q5_exp1(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t tm, uint32_t tr, uint32_t to, q4_slot * h, int n) {
     Q4_OP("exp1");
-    constexpr uint32_t SL = 512*65*34;
-    const int t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4;
-    const int s0 = b < 8 ? 3*b : 2*b + 8, sn = b < 8 ? 3 : 2, x0 = b < 57 ? 17*b : 18*b - 56, xn = b < 56 ? 17 : 18;
-    const uint32_t vw = (qw >> 3)*2080 + (qw & 7)*256 + l*16, vs = (qw >> 3)*130 + (qw & 7)*16 + (l >> 1)*2;
-    q4_slot h[6];
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid();
+    q5_ld_exp1 load(Y);
 #pragma unroll
-    for (int k = 0; k < 6; k++) {
-        h[k] = q4_row<65>(k < 3 ? Y.gsh : Y.ush, 512, k % 3 < sn ? 4*(s0 + k % 3) : -1, vw, vs);
+    for (int p = 0; p < 6; p++) {
+        load.shared(h[p], p);
     }
-    VM_L uint8_t * const X  = L + Q4_L_X;
-    VM_L float *   const XS = (VM_L float *) (X + 2048), * const P = (VM_L float *) (L + Q4_L_W), * const LG = P + (6 + 36 + Q4_P)*32, * const H = LG;
-    __syncthreads();
-    const vm_u4 a  = ((VM_L vm_u4 *) X)[t & 127];
-    const float as = XS[(t & 127) >> 1];
-#pragma unroll
-    for (int k = 0; k < 6; k++) {
-        const float y = vm_sum16(q4_dot(h[k], a)*as);
-        if (l == 0) {
-            P[k*32 + qw] = y;
+    const uint32_t xo = (t & 127)*32, tok = q5_tok(tr);
+    vm_u4 x0 = q5_ld(A, xo, Q5_X_M), x1 = q5_ld(A, xo, Q5_X_M + 16), lg = q4_any<vm_u4>();
+    const uint32_t lo = w == 0 ? l*16 : 64*16;
+    if (w < 2) {
+        lg = q5_ld(A, lo, Q5_X_RL);
+    }
+    q5_poll<true>(A, x0, xo, Q5_X_M, q5_tok(tm), true);
+    q5_poll<true>(A, x1, xo, Q5_X_M + 16, q5_tok(tm), true);
+    const vm_u4 a = { x0.x, x0.z, x1.x, x1.z };
+    const vm_f4 d = { q5_f(x0.y), q5_f(x0.w), q5_f(x1.y), q5_f(x1.w) };
+    VM_L float * const PH = (VM_L float *) (L + Q5_L_PH);
+    const int at = ((l >> 2) & 3)*32 + (w >> 1)*8 + (w & 1)*4 + (l >> 4);
+    PH[at]       = q5_fold4(q5_dot(h[0], a, d), q5_dot(h[1], a, d), q5_dot(h[2], a, d), q5_dot(h[3], a, d));
+    PH[at + 128] = q5_fold4(q5_dot(h[4], a, d), q5_dot(h[5], a, d), 0.0f, 0.0f);
+    if (w < 2) {
+        q5_poll<false>(A, lg, lo, Q5_X_RL, tok, true);
+        q4_mark(A, n, 18);
+        if (w == 0) {
+            q5_top8(L, __builtin_bit_cast(vm_f4, lg));
+        } else if (l == 0) {
+            ((VM_L float *) (L + Q5_L_ID))[16] = q5_f(lg.x);
         }
     }
-    q4_gather<2*Q4_NB>(A, tr, [&](int c) Q4_INL { return Q4_X_RL + (uint32_t) c*16; }, [&](int c, vm_u4 v) Q4_INL {
-        const int   i = c >> 1;
-        const v2_f3 f = q4_g3(v);
-        if ((c & 1) == 0) {
-            *(VM_L v2_f3 *) (LG + 4*i) = f;
-        } else {
-            LG[4*i + 3] = f.x;
-            if (i < 16) {
-                LG[240 + i] = f.y;
-            } else if (i == 16) {
-                ((VM_L float *) (L + Q4_L_ID))[16] = q4_sigm(f.y);
-            }
-        }
-    });
-    __syncthreads();
-    q4_mark(A, tr, 0);
-    if (t < 64) {
-        q4_top8(L, LG);
-    }
-    __syncthreads();
-    const int      e0 = x0 >> 7, ub = (e0 + 1)*128 - x0; // units before the next expert
-    const uint32_t i0 = __builtin_amdgcn_readfirstlane(((VM_L uint32_t *) (L + Q4_L_ID))[e0]);
-    const uint32_t i1 = __builtin_amdgcn_readfirstlane(((VM_L uint32_t *) (L + Q4_L_ID))[e0 < 7 ? e0 + 1 : 7]);
-    auto load = [&](q4_slot & s, int j) Q4_INL {
-        const int n = j < xn ? j : j - xn;
-        s = q4_row<65>((j < xn ? Y.gex : Y.uex) + (uint64_t) (n < ub ? i0 : i1)*SL, 512, n < xn ? 4*((x0 + n) & 127) : -1, vw, vs);
-    };
-    q4_slot s[Q4_P];
+    q4_lsync();
+    q4_mark(A, n, 19);
+    load.ids(L);
+    q4_slot s[Q5_P];
 #pragma unroll
-    for (int p = 0; p < Q4_P; p++) {
+    for (int p = 0; p < Q5_P; p++) {
         load(s[p], p);
     }
-    q4_run<0>(s, 2*xn, load, [&](const q4_slot & x, int j) Q4_INL {
-        const float y = vm_sum16(q4_dot(x, a)*as);
-        if (l == 0) {
-            P[(6 + j)*32 + qw] = y;
-        }
-    }, [&]() Q4_INL {});
-    __syncthreads();
-    q4_mark(A, tr, 1);
-    if (t < 4*4*21) { // 4 lanes per row; P: 3 steps of the shared gate, 3 of the shared up, xn of the gates, xn of the ups
-        const int   r = t >> 2, n = r >> 2;
-        const VM_L v2_f2 * p = (const VM_L v2_f2 *) (P + (n < 3 ? n : n + 3)*32 + (r & 3)*8) + (t & 3);
-        const v2_f2 g = p[0], u = p[(n < 3 ? 3 : xn)*16];
-        const float y = q4_silu(q4_sum4(g.x + g.y))*q4_sum4(u.x + u.y);
-        if ((t & 3) == 0) {
-            H[r] = y;
+    q5_run(s, 2*load.xn, load, [&](const q4_slot & x, int) Q4_INL { return q5_dot(x, a, d); }, [&](int i, float f) Q4_INL { PH[at + 256 + i*32] = f; });
+    q4_mark(A, n, 20);
+    q4_lsync();
+    q4_mark(A, n, 21);
+    if (w < 4) { // lane: unit, row; the shared units come first
+        const int  k = 6*w + (l >> 2), sn = 3;
+        const int  j = k < sn ? 2*k : 8 + 2*(k - sn), un = k < sn ? 1024 + load.s0 + k : load.x0 + k - sn;
+        const bool on = l < 24 && (k < sn ? k < load.sn : k - sn < load.xn);
+        const float g = q5_add8(PH + j*32 + (l & 3)*8), u = q5_add8(PH + (j + 1)*32 + (l & 3)*8);
+        uint32_t q, e;
+        q5_quant(q4_silu(g)*u, q5_tok(to), q, e);
+        if (on && (l & 3) == 0) {
+            q5_st8(A, un*8, Q5_X_H, q, e);
         }
     }
-    __syncthreads();
-    if (t < 64) {
-        const vm_f4 y = ((VM_L vm_f4 *) H)[t < 21 ? t : 0];
-        const int   n = t < 3 ? (t < sn ? 1024 + s0 + t : -1) : t - 3 < xn ? x0 + t - 3 : -1;
-        if (n >= 0) {
-            vm_st16(A.x + Q4_X_H + n*16, q4_pack4(y, to));
-        }
-    }
-    q4_mark(A, tr, 2);
+    q4_mark(A, n, 22);
 }
 
-// ---------------------------------------------------------------- experts: down (512 x 2048), weighted sum of the own rows
+// ---------------------------------------------------------------- experts: down (512 x 2048), weighted sum of the own rows, residual
 
-static __device__ __forceinline__ void q4_exp2(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti) {
+static __device__ __forceinline__ void q5_exp2(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t tg, uint64_t norm, uint64_t dump, uint64_t host, uint32_t tn,
+                                               q4_slot * s, int n) {
     Q4_OP("exp2");
-    constexpr int N = 18, F = 17, NX = 4*F; // two steps per expert
-    constexpr uint32_t SL = 2048*17*34;
-    const int  t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4, sh0 = q4_sh0(b), nv = q4_nsh(b), v = t >> 8, u = t & 255;
-    const bool one = b < Q4_N1;
-    const int  g0  = one ? 2 : 0;
-    const uint32_t vw = (qw >> 1)*544 + (qw & 1)*256 + l*16, vs = (qw >> 1)*34 + (qw & 1)*16 + (l >> 1)*2;
-    VM_L uint32_t * const ID = (VM_L uint32_t *) (L + Q4_L_ID);
-    auto where = [&](int j, int & ss) Q4_INL { // step of the share ss
-        int i = j - g0;
-        ss = sh0;
-        if (i < 0) {
-            const int x = b + Q4_N1*j, k = x/F;
-            ss = x < NX ? Q4_N1 + 1 + 2*k : -1;
-            i  = 1 + x - k*F;
-        } else if (i >= N) {
-            ss = one || i > N ? -1 : sh0 + 1;
-            i  = 0;
-        }
-        return i;
-    };
-    auto load = [&](q4_slot & s, int j) Q4_INL {
-        int ss;
-        const int      i  = where(j, ss), e = i >> 1;
-        const uint32_t id = __builtin_amdgcn_readfirstlane(ID[e & 7]);
-        s = q4_row<17>(e < 8 ? Y.dex + (uint64_t) id*SL : Y.dsh, 2048, ss < 0 ? -1 : 32*ss + 16*(i & 1), vw, vs);
-    };
-    q4_slot s[Q4_P];
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), c = l & 31;
+    const uint32_t tok = q5_tok(ti);
+    const q5_ld_exp2 load(L, Y.dex, Y.dsh);
 #pragma unroll
-    for (int p = 0; p < Q4_P; p++) {
-        load(s[p], p);
+    for (int p = 0; p < Q5_P; p++) {
+        load.two(s[p], p);
     }
-    VM_L uint8_t * const X  = L + Q4_L_W;
-    VM_L float *   const XS = (VM_L float *) (X + 9*512), * const P = XS + 144;
-    q4_gather<1152>(A, ti, [&](int c) Q4_INL { return Q4_X_H + (uint32_t) c*16; }, [&](int c, vm_u4 x) Q4_INL {
-        float d;
-        ((VM_L uint32_t *) X)[c] = q4_quant(q4_unpack4(x), d);
-        if ((c & 7) == 0) {
-            XS[c >> 3] = d;
-        }
-    });
-    __syncthreads();
-    q4_mark(A, ti, 0);
-    q4_run<2>(s, one ? N + 2 : N + 1, load, [&](const q4_slot & x, int j) Q4_INL {
-        int ss;
-        const int   e  = where(j, ss) >> 1;
-        const vm_u4 a  = ((VM_L vm_u4 *) X)[e*32 + (t & 31)];
-        const float as = XS[e*16 + ((t & 31) >> 1)]*((VM_L float *) (ID + 8))[e];
-        const float y  = vm_sum16(q4_dot(x, a)*as);
-        if (l == 0 && j < (one ? N + 2 : N + 1)) {
-            P[j*32 + qw] = y;
-        }
-    }, [&]() Q4_INL {
-        if (one) {
-            q4_send_extra<true>(A, 2, P, ti);
-        }
-    });
-    if (!one) {
-        q4_take_extra<true, F>(A, 2, P, N + 1, ti);
+    vm_u4 x0 = q5_ld(A, t*16, Q5_X_H), x1 = q4_any<vm_u4>(), gt = q4_any<vm_u4>();
+    float r = 0.0f, nw = 0.0f;
+    if (w == 0) {
+        x1 = q5_ld(A, l*16, Q5_X_H + 8192);
     }
-    __syncthreads();
-    q4_mark(A, ti, 1);
-    if (v < nv) { // 8 lanes per row, lane 0 also takes the shared expert
-        const int r = u >> 3, e = u & 7;
-        const VM_L v2_f2 * p = (const VM_L v2_f2 *) (P + (g0 + v*N + (r >> 4))*32) + (r & 15);
-        const v2_f2 y = p[e*32], z = p[8*32];
-        const float o = q4_sum8(y.x + y.y + (e == 0 ? z.x + z.y : 0.0f));
-        if (e == 0) {
-            ((VM_L float *) (L + v*Q4_L_SH + Q4_L_O))[r] = o;
+    if (w < 4) {
+        gt = q5_ld(A, 0, Q5_X_GT + w*16);
+        q5_res_load(L, w, norm, r, nw);
+    }
+    VM_L vm_u4 * const HL = (VM_L vm_u4 *) (L + Q5_L_HL);
+    q5_poll<true>(A, x0, t*16, Q5_X_H, tok, true);
+    HL[t] = x0;
+    if (w == 0) {
+        q5_poll<true>(A, x1, l*16, Q5_X_H + 8192, tok, true);
+        HL[512 + l] = x1;
+    }
+    q4_lsync();
+    q4_mark(A, n, 23);
+    VM_L const float * const WT = (VM_L const float *) (L + Q5_L_ID) + 8;
+    float acc[3] = { 0.0f, 0.0f, 0.0f };
+    vm_u4 a = q4_any<vm_u4>();
+    vm_f4 d = q4_any<vm_f4>();
+    auto act = [&](int e) Q4_INL { // input of expert e
+        const vm_u4 v0 = HL[e*64 + 2*c], v1 = HL[e*64 + 2*c + 1];
+        a = (vm_u4) { v0.x, v0.z, v1.x, v1.z };
+        d = (vm_f4) { q5_f(v0.y), q5_f(v0.w), q5_f(v1.y), q5_f(v1.w) }*WT[e];
+    };
+    auto use = [&](int p, int k) Q4_INL { acc[k] += q5_dot(s[p % Q5_P], a, d); };
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 16 - Q5_P; i += 4) {
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+            if ((p & 1) == 0) {
+                act((i + p) >> 1);
+            }
+            use(p, p & 1);
+            load.two(s[p % Q5_P], i + p + Q5_P);
         }
     }
-    __syncthreads();
+    static_assert(Q5_P == 4, "");
+    act(6);
+    use(0, 0);
+    load.shared(s[0], 0);
+    use(1, 1);
+    load.shared(s[1], 1);
+    act(7);
+    use(2, 0);
+    load.nine(s[2], 0);
+    use(3, 1);
+    load.nine(s[3], 1);
+    act(8);
+    use(0, 0);
+    use(1, 1);
+    if (load.nu == 9) {
+        load.nine(s[0], 2);
+        act(w >> 1);
+        use(2, 2);
+        act(4 + (w >> 1));
+        use(3, 2);
+        act(8);
+        use(0, 2);
+    }
+    q4_mark(A, n, 24);
+    VM_L float * const PE = (VM_L float *) (L + Q5_L_PE); // rows of a wave: 2w, 2w + 1, 16 + .., unit 8: 32 + 2*(w & 1)
+    {
+        const float f = q5_fold4(acc[0], acc[1], acc[2], 0.0f);
+        const int   k = (l >> 2) & 3, rw = (k == 2 ? 32 + 2*(w & 1) : 16*k + 2*w) + (l >> 5), pt = (k == 2 ? 2*(w >> 1) : 0) + ((l >> 4) & 1);
+        if (k < 3) {
+            PE[rw*8 + pt] = f;
+        }
+    }
+    q4_lsync();
+    q4_mark(A, n, 25);
+    if (w < 4) {
+        q5_poll<false>(A, gt, 0, Q5_X_GT + w*16, q5_tok(tg), true);
+        const v2_f2 p = ((VM_L const v2_f2 *) PE)[l*4];
+        float o = l < 32 ? p.x + p.y : 0.0f;
+        if (load.nu == 9 && l >= 32 && l < 36) {
+            o = q5_add8(PE + l*8);
+        }
+        q5_res(A, L, w, r + q5_f(gt.x)*o, nw, norm != 0, tn, dump, host);
+    }
+    q4_mark(A, n, 26);
 }
 
 // ---------------------------------------------------------------- full attention: queries, gates, key, value, indexer vectors
@@ -1090,7 +1278,7 @@ static __device__ __forceinline__ vm_u4 q4_quad(float y, uint32_t tok) {
     return q4_pack4((vm_f4) { y, vm_dppf<0x101>(y), vm_dppf<0x102>(y), vm_dppf<0x103>(y) }, tok);
 }
 
-static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to) {
+static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to, int il) {
     Q4_OP("att1");
     constexpr int N = 36, E = 3;
     const int  t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4, sh0 = q4_sh0(b), nv = q4_nsh(b), v = t >> 8, u = t & 255;
@@ -1136,7 +1324,7 @@ static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, cons
     VM_L float *   const XS = (VM_L float *) (X + 2048), * const P = (VM_L float *) (L + Q4_L_W), * const F = P + (2*N + Q4_P)*32, * const B = F + 2048, * const T = B + 2*5*8;
     ((VM_L vm_f4 *) F)[t] = q4_take_mixed(A, L, ti);
     __syncthreads();
-    q4_mark(A, ti, 0);
+    q4_mark(A, il, 27);
     {
         const vm_f4 a = ((VM_L vm_f4 *) F)[2*u], c = ((VM_L vm_f4 *) F)[2*u + 1];
 #pragma unroll
@@ -1159,14 +1347,14 @@ static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, cons
         }
     }, [&]() Q4_INL {
         if (one) {
-            q4_send_extra<false>(A, 0, P, to);
+            q4_send_extra(A, P, to);
         }
     });
     if (!one) {
-        q4_take_extra<false, N>(A, 0, P, N, to);
+        q4_take_extra<N>(A, P, N, to);
     }
     __syncthreads();
-    q4_mark(A, ti, 1);
+    q4_mark(A, il, 28);
     if (v < nv) { // 4 lanes per row
         const int i = u >> 2;
         const VM_L v2_f2 * p = (const VM_L v2_f2 *) (P + (g0 + v*N + (i >> 2))*32 + (i & 3)*8) + (u & 3);
@@ -1174,7 +1362,7 @@ static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, cons
         const float x0 = q4_sum4(p0.x + p0.y), x1 = q4_sum4(p1.x + p1.y), x2 = q4_sum4(p2.x + p2.y);
         if ((u & 3) == 0) {
             T[v*96 + i] = x0;
-            ((VM_L float *) (L + v*Q4_L_SH + Q4_L_Z))[i] = q4_sigm(x1);
+            ((VM_L float *) (L + Q4_L_Z + v*256))[i] = q4_sigm(x1);
             if (i < 16) {
                 T[v*96 + 64 + i] = x2;
             }
@@ -1227,7 +1415,7 @@ static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, cons
             vm_st16(dst + (1408 + 64*i + r)*16, i == 0 ? q4_f3(kr, k1, ssq, to) : q4_f3(ssk, ssi, 0.0f, to));
         }
     }
-    q4_mark(A, ti, 2);
+    q4_mark(A, il, 29);
 }
 
 // ---------------------------------------------------------------- full attention: own part of the selected cells
@@ -1439,7 +1627,7 @@ static __device__ __forceinline__ uint32_t q4_select(const q4_args & A, VM_L con
     return sel;
 }
 
-static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t ts, uint32_t to) {
+static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t ts, uint32_t to, int il) {
     Q4_OP("att2");
     const int t = v2_tid(), b = q4_bid();
     const VM_C q4_inputs & I = q4_in(A);
@@ -1485,7 +1673,7 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
     }
     const float ikn0 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t] : 0.0f, ikn1 = t < 64 && real ? ((const VM_G float *) Y.ikn)[2*t + 1] : 0.0f;
     __syncthreads();
-    q4_mark(A, ti, 0);
+    q4_mark(A, il, 30);
     const int   l = t & 63;
     const float eps = Y.eps;
     {
@@ -1560,7 +1748,7 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
                     g2 = sc*rsqrtf(vm_lane(si, 32)/128.0f + eps), g3 = sc*rsqrtf(vm_lane(si, 48)/128.0f + eps);
         q4_scores(A, Y, SC, IQ, (VM_L const vm_u4 *) NP, n, real ? rep : -2, g0, g1, g2, g3);
         __syncthreads();
-        q4_mark(A, ti, 1);
+        q4_mark(A, il, 31);
         sel = q4_select(A, SC, W, n, ts);
     } else if (t < n) {
         sel = SC[t] != 0xFFFFFFFFu ? 1 : 0;
@@ -1605,7 +1793,7 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
         N[1] = 0;
     }
     __syncthreads();
-    q4_mark(A, ti, 2);
+    q4_mark(A, il, 32);
 
     // a wave: 2 heads, two cells at a time with 32 lanes each, 8 values per lane
     constexpr int P = 3;
@@ -1697,12 +1885,12 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
             vm_st16(A.x + Q4_X_PM + (b*16 + hd + seg)*16, seg == 0 ? q4_f3(r.x, S.x, 0.0f, to) : q4_f3(r.y, S.y, 0.0f, to));
         }
     }
-    q4_mark(A, ti, 3);
+    q4_mark(A, il, 33);
 }
 
 // ---------------------------------------------------------------- full attention: sum of the partial results, gate
 
-static __device__ __forceinline__ void q4_att3(const q4_args & A, q4_lds L, const VM_C q4_layer & Y, uint32_t ti, uint32_t to) {
+static __device__ __forceinline__ void q5_att3(const q4_args & A, q4_lds L, uint32_t ti, uint32_t to, int n) {
     Q4_OP("att3");
     const int t = v2_tid(), b = q4_bid(), sh0 = q4_sh0(b), nv = q4_nsh(b), wave = t >> 6, bb = t & 63;
     VM_L vm_f4 * const AC = (VM_L vm_f4 *) (L + Q4_L_W);                       // [2][60][16]
@@ -1720,8 +1908,8 @@ static __device__ __forceinline__ void q4_att3(const q4_args & A, q4_lds L, cons
             PM[w*64 + k - 960] = (v2_f2) { __uint_as_float(x.x), __uint_as_float(x.y) };
         }
     });
-    __syncthreads();
-    q4_mark(A, ti, 0);
+    q4_lsync();
+    q4_mark(A, n, 34);
 #pragma unroll
     for (int w = 0; w < 2; w++) {
         if (w < nv) {
@@ -1734,140 +1922,104 @@ static __device__ __forceinline__ void q4_att3(const q4_args & A, q4_lds L, cons
                 const vm_f4 a = (bb < Q4_NB ? AC[(w*60 + bb)*16 + g] : (vm_f4) { 0.0f, 0.0f, 0.0f, 0.0f })*f;
                 const vm_f4 y = { vm_sum64(a.x), vm_sum64(a.y), vm_sum64(a.z), vm_sum64(a.w) };
                 if (bb == 0) {
-                    *(VM_L vm_f4 *) (O + w*64 + 4*g) = y*k*((VM_L vm_f4 *) (L + w*Q4_L_SH + Q4_L_Z))[g];
+                    *(VM_L vm_f4 *) (O + w*64 + 4*g) = y*k*((VM_L vm_f4 *) (L + Q4_L_Z + w*256))[g];
                 }
             }
         }
     }
-    __syncthreads();
+    q4_lsync();
     if (t < 128 && wave < nv) {
-        const int i = t & 63, r = sh0 + wave;
-        const vm_f4 y = ((VM_L vm_f4 *) (O + wave*64))[i & 15];
+        const int i = t & 63;
+        const uint32_t tk = q5_tok(to);
+        uint32_t q, d;
+        q5_quant4(((VM_L vm_f4 *) (O + wave*64))[i & 15], tk, q, d);
         if (i < 16) {
-            q4_emit(y, i & 7, to, A.x + Q4_X_A + (2*r + (i >> 3))*48);
-        }
-        if (i == 0) { // q4_out() normalizes the heads: these sums make the factor 1
-            vm_st16(A.x + Q4_X_AS + r*16, q4_f3(64.0f*(1.0f - Y.eps), 0.0f, 0.0f, to));
+            q5_st16(A, i*16, Q5_X_A + (sh0 + wave)*256, (vm_u4) { q, d, 0, tk });
         }
     }
-    q4_mark(A, ti, 1);
+    q4_mark(A, n, 35);
 }
 
 // ---------------------------------------------------------------- n-gram embedding: gated value and a dilated convolution of it
-// share s: rows 32s.. of the value and of the 4 streams of the key
 
-static __device__ __forceinline__ void q4_ngram(const q4_args & A, q4_lds L, const VM_C q4_ple & Y, float eps, uint32_t ta, uint32_t tb) {
+static __device__ __forceinline__ void q5_ngram(const q4_args & A, q4_lds L, const VM_C q4_ple & Y, float eps, uint32_t tb, uint64_t norm, uint32_t tn) {
     Q4_OP("ngram");
-    constexpr int N = 40, E = 3;
-    const int  t = v2_tid(), b = q4_bid(), l = t & 15, qw = t >> 4, sh0 = q4_sh0(b), nv = q4_nsh(b);
-    const bool one = b < Q4_N1;
-    const int  g0  = one ? E : 0;
-    const uint32_t vw = (qw >> 3)*2080 + (qw & 7)*256 + l*16, vs = (qw >> 3)*130 + (qw & 7)*16 + (l >> 1)*2;
-    auto load = [&](q4_slot & s, int j) Q4_INL {
-        int ss = sh0, i = j - g0;
-        if (one && j < E) {
-            const int x = b + Q4_N1*j, k = x/N;
-            ss = x < 4*N ? Q4_N1 + 1 + 2*k : -1;
-            i  = x - k*N;
-        } else if (i >= N) {
-            ss = -1;
-        }
-        const int r = 32*ss + 4*(i & 7) + (i < 8 ? 0 : 2048*((i >> 3) - 1));
-        s = q4_row<65>(i < 8 ? Y.value : Y.key, i < 8 ? 2048 : 8192, ss < 0 ? -1 : r, vw, vs);
+    const int t = v2_tid(), l = t & 63, w = Q5_WAVE(), b = q4_bid(), u0 = q5_u0(b), nu = q5_u0(b + 1) - u0, c = t & 15, qw = t >> 4;
+    const uint32_t vw = (qw >> 3)*2080 + (qw & 7)*256 + c*16, vs = (qw >> 3)*130 + (qw & 7)*16 + (c >> 1)*2;
+    auto load = [&](q4_slot & s, int j) Q4_INL { // a unit of the value and its keys of the 4 streams
+        const int i = j/5, k = j - 5*i, r = 4*(u0 + i) + (k > 0 ? 2048*(k - 1) : 0);
+        s = q4_row<65>(k == 0 ? Y.value : Y.key, k == 0 ? 2048 : 8192, i < nu ? r : -1, vw, vs);
     };
-    VM_L uint8_t * const X  = L + Q4_L_X;
-    VM_L float *   const XS = (VM_L float *) (X + 2048), * const P = (VM_L float *) (L + Q4_L_W), * const KY = P + (2*N + Q4_P)*32, * const VL = KY + 256, * const G = VL + 64;
-    {
-        const vm_f4 x = ((const VM_G vm_f4 *) Y.emb)[t];
-        float d;
-        const uint32_t q = q4_quant(x, d);
-        ((VM_L uint32_t *) X)[t] = q;
-        if ((t & 7) == 0) {
-            XS[t >> 3] = d;
-        }
-    }
-    q4_slot s[Q4_P];
+    q4_slot s[Q5_P];
 #pragma unroll
-    for (int p = 0; p < Q4_P; p++) {
+    for (int p = 0; p < Q5_P; p++) {
         load(s[p], p);
     }
-    __syncthreads();
-    const vm_u4 a  = ((VM_L vm_u4 *) X)[t & 127];
-    const float as = XS[(t & 127) >> 1];
-    q4_run<E>(s, N + g0, load, [&](const q4_slot & x, int j) Q4_INL {
-        const float y = vm_sum16(q4_dot(x, a)*as);
-        if (l == 0 && j < N + g0) {
-            P[j*32 + qw] = y;
-        }
-    }, [&]() Q4_INL {
-        if (one) {
-            q4_send_extra<false>(A, 0, P, ta);
-        }
-    });
-    if (!one) {
-        q4_take_extra<false, N>(A, 0, P, N, ta);
+    uint32_t aq[4], ad[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        q5_quant4(((const VM_G vm_f4 *) Y.emb)[(t & 127)*4 + i], 1, aq[i], ad[i]);
     }
-    __syncthreads();
-    {
-        const int v = t >> 8, u = t & 255, i = u >> 1;
-        if (v < nv) { // 2 lanes per row
-            const VM_L float * p = P + (g0 + v*N)*32;
-            const vm_f4 k = *(const VM_L vm_f4 *) (p + (8 + (i >> 2))*32 + (i & 3)*8 + (u & 1)*4), w = *(const VM_L vm_f4 *) (p + ((i & 31) >> 2)*32 + (i & 3)*8 + (u & 1)*4);
-            float x0 = k.x + k.y + k.z + k.w, x1 = w.x + w.y + w.z + w.w;
-            x0 += vm_dppf<0xB1>(x0);
-            x1 += vm_dppf<0xB1>(x1);
-            if ((u & 1) == 0) {
-                KY[v*128 + i] = x0;
-                if (i < 32) {
-                    VL[v*32 + i] = x1;
-                }
-            }
-        }
-    }
-    __syncthreads();
-    const int  v = t >> 7, i = t & 127, st = i >> 5, j = i & 31, sh = sh0 + v, e = st*2048 + 32*sh + j;
-    const bool on = v < nv;
-    const uint64_t ps = Y.ps + A.ds + (uint64_t) q4_tk(L, s_copy)*(8192*36) + e*36;
-    float wc = 0.0f, h8 = 0.0f;
+    const vm_u4 a = { aq[0], aq[1], aq[2], aq[3] };
+    const vm_f4 d = { q5_f(ad[0]), q5_f(ad[1]), q5_f(ad[2]), q5_f(ad[3]) };
+    VM_L float * const P = (VM_L float *) (L + Q5_L_PQ), * const VL = (VM_L float *) (L + Q5_L_V), * const G = (VM_L float *) (L + Q5_L_Z);
+    const int at = ((l >> 2) & 3)*32 + (w >> 1)*8 + (w & 1)*4 + (l >> 4);
+    q5_run(s, 5*nu, load, [&](const q4_slot & x, int) Q4_INL { return q5_dot(x, a, d); }, [&](int i, float f) Q4_INL { P[at + i*32] = f; });
+    q4_lsync();
+    // waves 0..3: keys of a stream, 4: values; a lane has a row
+    const bool on = l < 4*nu;
+    const int  e  = w*2048 + 4*u0 + l;
+    const uint64_t ps = Y.ps + A.ds + (uint64_t) q4_tk(L, s_copy)*(8192*36) + (uint64_t) e*36;
+    float r = 0.0f, nw = 0.0f, wc = 0.0f, h8 = 0.0f;
     vm_f4 h0 = { 0.0f, 0.0f, 0.0f, 0.0f }, h4 = h0;
     v2_u2 cw = { 0, 0 };
-    if (on) {
-        const float wk = ((const VM_G float *) Y.nk)[e], wq = ((const VM_G float *) Y.nq)[e];
-        wc = ((const VM_G float *) Y.nc)[e];
-        cw = ((const VM_G v2_u2 *) Y.conv)[e];
-        h0 = *(const VM_G vm_f4u *) ps;
-        h4 = *(const VM_G vm_f4u *) (ps + 16);
-        h8 = *(const VM_G float *) (ps + 32);
-        const float k = KY[v*128 + i], x = ((VM_L float *) (L + v*Q4_L_SH + Q4_L_R))[i], y = VL[v*32 + j];
-        const float kk = v2_sum32(k*k), kx = v2_sum32(k*wk*x*wq), xx = v2_sum32(x*x), vv = v2_sum32(y*y);
-        if (j == 0) {
-            vm_st16(A.x + Q4_X_PL + (st*64 + sh)*16, q4_f3(kk, kx, xx, tb));
+    if (w < 5) {
+        const float y = on ? q5_add8(P + (5*(l >> 2) + (w < 4 ? 1 + w : 0))*32 + (l & 3)*8) : 0.0f;
+        float f0 = y, f1 = 0.0f, f2 = 0.0f;
+        if (w == 4) {
+            VL[l] = y;
+        } else {
+            q5_res_load(L, w, norm, r, nw);
+            if (on) {
+                f1 = y*((const VM_G float *) Y.nk)[e]*r*((const VM_G float *) Y.nq)[e];
+                f2 = r*r;
+                wc = ((const VM_G float *) Y.nc)[e];
+                cw = ((const VM_G v2_u2 *) Y.conv)[e];
+                h0 = *(const VM_G vm_f4u *) ps;
+                h4 = *(const VM_G vm_f4u *) (ps + 16);
+                h8 = *(const VM_G float *) (ps + 32);
+            }
         }
-        if (i == 1) {
-            vm_st16(A.x + Q4_X_PL + (256 + sh)*16, q4_f3(vv, 0.0f, 0.0f, tb));
+        f0 = vm_sum64(f0*f0);
+        f1 = vm_sum64(f1);
+        f2 = vm_sum64(f2);
+        const uint32_t tk = q5_tok(tb), zo = l < Q4_NB ? l*16 : Q4_NONE, zs = Q5_X_PL + w*1024;
+        if (l == 0) {
+            q5_st16(A, b*16, zs, (vm_u4) { __float_as_uint(f0), __float_as_uint(f1), __float_as_uint(f2), tk });
         }
-    }
-    v2_f3 f = { 0.0f, 0.0f, 0.0f };
-    q4_gather<320>(A, tb, [&](int c) Q4_INL { return Q4_X_PL + (uint32_t) c*16; }, [&](int, vm_u4 x) Q4_INL { f = q4_g3(x); });
-    if (t < 320) { // a wave per stream
-        const float kk = vm_sum64(f.x), kx = vm_sum64(f.y), xx = vm_sum64(f.z);
+        vm_u4 z = q5_ld(A, zo, zs);
+        q5_poll<false>(A, z, zo, zs, tk, l < Q4_NB);
+        const bool ok = l < Q4_NB;
+        const float kk = vm_sum64(ok ? q5_f(z.x) : 0.0f), kx = vm_sum64(ok ? q5_f(z.y) : 0.0f), xx = vm_sum64(ok ? q5_f(z.z) : 0.0f);
         const float sc = kx*rsqrtf(kk/2048.0f + eps)*rsqrtf(xx/2048.0f + eps)/45.254833995939f;
         const float g  = q4_sigm(copysignf(sqrtf(fmaxf(fabsf(sc), 1e-6f)), sc)*(sc != 0.0f ? 1.0f : 0.0f));
-        if ((t & 63) == 0) {
-            G[t >> 6] = t < 256 ? g : kk;
+        if (l == 0) {
+            G[w] = w < 4 ? g : kk;
         }
     }
-    __syncthreads();
-    if (on) {
-        const float g = G[st], gv = VL[v*32 + j]*g, x = gv*rsqrtf(g*g*G[4]/2048.0f + eps)*wc;
+    q4_lsync();
+    if (w < 4) {
+        const float g = G[w], gv = VL[l]*g, x = gv*rsqrtf(g*g*G[4]/2048.0f + eps)*wc;
         const float y = q4_silu(vm_h2f(cw.x & 0xFFFF)*h0.x + vm_h2f(cw.x >> 16)*h0.w + vm_h2f(cw.y & 0xFFFF)*h4.z + vm_h2f(cw.y >> 16)*x);
-        ((VM_L float *) (L + v*Q4_L_SH + Q4_L_R))[i] += gv + y;
-        const uint64_t pd = Y.pd + A.dd + e*36;
-        *(VM_G vm_f4u *) pd        = (vm_f4) { h0.y, h0.z, h0.w, h4.x };
-        *(VM_G vm_f4u *) (pd + 16) = (vm_f4) { h4.y, h4.z, h4.w, h8 };
-        *(VM_G float *) (pd + 32)  = x;
+        if (on) {
+            r += gv + y;
+            const uint64_t pd = Y.pd + A.dd + (uint64_t) e*36;
+            *(VM_G vm_f4u *) pd        = (vm_f4) { h0.y, h0.z, h0.w, h4.x };
+            *(VM_G vm_f4u *) (pd + 16) = (vm_f4) { h4.y, h4.z, h4.w, h8 };
+            *(VM_G float *) (pd + 32)  = x;
+        }
+        q5_res(A, L, w, r, nw, true, tn, 0, 0);
     }
-    __syncthreads();
 }
 
 // ---------------------------------------------------------------- logits: rows r0..r1, every wave has its own
@@ -1936,11 +2088,29 @@ static __device__ __forceinline__ void q4_logits(const q4_args & A, q4_lds L, ui
 
 // ---------------------------------------------------------------- program
 
-#ifdef Q4_TEST
-#define Q4_CUT(k) if (A.cut == half*8 + (k)) { asm volatile("s_waitcnt vmcnt(0)" ::: "memory"); return; }
-#else
-#define Q4_CUT(k)
-#endif
+static __device__ __forceinline__ void q5_start(const q4_args & A, q4_lds L) { // inputs of the token
+    const int t = v2_tid();
+    const VM_G int32_t * const tk = (const VM_G int32_t *) ((uint64_t) __builtin_amdgcn_kernarg_segment_ptr() + offsetof(q4_args, tk));
+    if (t < (int) (sizeof(q4_tok)/4)) {
+        ((VM_L int32_t *) (L + Q4_L_TK))[t] = tk[t];
+    }
+    const float theta = q4_in(A).theta;
+    if (t < 64 && theta != 0.0f) { // angles of the token and of the first member of the pool it completes; the components take turns
+        const int   j  = t & 31, k = j % 3;
+        const float th = (float) tk[t < 32 ? k : 4 + k]*powf(theta, (float) j);
+        ((VM_L v2_f2 *) (L + Q4_L_RT))[t] = (v2_f2) { cosf(th), sinf(th) };
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const q4_upd u = A.up[k];
+#pragma clang loop unroll(disable)
+        for (int64_t i = t + 512*q4_bid(); i < u.n; i += 512*Q4_NB) {
+            ((VM_G vm_u4 *) u.dst)[i] = ((const VM_G vm_u4 *) u.src)[i];
+        }
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __syncthreads();
+}
 
 #ifndef GCN_VM_HELPERS
 static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgpr(128))) vm4_main(const q4_args A) {
@@ -1952,35 +2122,8 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
     __builtin_amdgcn_buffer_wbinvl1();
     const q4_lds L = (q4_lds) lds;
     const VM_C q4_layer * const prog = (const VM_C q4_layer *) (uint64_t) A.L;
-    {
-        const int t = v2_tid();
-        const VM_G int32_t * const tk = (const VM_G int32_t *) ((uint64_t) __builtin_amdgcn_kernarg_segment_ptr() + offsetof(q4_args, tk));
-        if (t < (int) (sizeof(q4_tok)/4)) {
-            ((VM_L int32_t *) (L + Q4_L_TK))[t] = tk[t];
-        }
-        const float theta = q4_in(A).theta;
-        if (t < 64 && theta != 0.0f) { // angles of the token and of the first member of the pool it completes; the components take turns
-            const int   j  = t & 31, k = j % 3;
-            const float th = (float) tk[t < 32 ? k : 4 + k]*powf(theta, (float) j);
-            ((VM_L v2_f2 *) (L + Q4_L_RT))[t] = (v2_f2) { cosf(th), sinf(th) };
-        }
-#pragma unroll
-        for (int k = 0; k < 4; k++) {
-            const q4_upd u = A.up[k];
-#pragma clang loop unroll(disable)
-            for (int64_t i = t + 512*q4_bid(); i < u.n; i += 512*Q4_NB) {
-                ((VM_G vm_u4 *) u.dst)[i] = ((const VM_G vm_u4 *) u.src)[i];
-            }
-        }
-        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
-    }
-    const uint64_t n0 = prog[0].kind & Q4_K_PLE ? 0 : prog[0].hc[0].norm;
-    if (A.hin) {
-        q4_recv(A, L);
-        q4_res(A, L, Q4_R_KEEP, 0, n0, 0, 0, A.tok0);
-    } else {
-        q4_res(A, L, A.embd ? Q4_R_EMBD : Q4_R_LOAD, A.in, n0, 0, 0, A.tok0);
-    }
+    q5_start(A, L);
+    q5_first(A, L, prog[0].kind & Q4_K_PLE ? 0 : prog[0].hc[0].norm);
     for (int n = 0; n < A.nl; n++) {
         const VM_C q4_layer & Y = prog[n];
         uint32_t tk[4];
@@ -1988,49 +2131,38 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
         for (int k = 0; k < 4; k++) { // the next descriptor
             tk[k] = v2_touch((const uint8_t *) (A.L + n + 1) + 64*k);
         }
+        const bool attn = (Y.kind & Q4_K_ATTN) != 0;
+        q4_slot s[8];
+        const uint32_t T = A.tok0 + 2*n*Q4_OPS, U = T + Q4_OPS;
         if (Y.kind & Q4_K_PLE) {
-            const uint32_t T = A.tok0 + 2*n*Q4_OPS;
-            __syncthreads();
-            q4_ngram(A, L, *(const VM_C q4_ple *) Y.ple, Y.eps, T - 3, T - 2);
-            q4_res(A, L, Q4_R_KEEP, 0, Y.hc[0].norm, 0, 0, T);
+            q5_ngram(A, L, *(const VM_C q4_ple *) Y.ple, Y.eps, T - 2, Y.hc[0].norm, T);
         }
-#pragma clang loop unroll(disable)
-        for (int half = 0; half < 2; half++) {
-            const uint32_t T = A.tok0 + (2*n + half)*Q4_OPS;
-            Q4_CUT(1)
-            q4_down(A, L, q4_lay(Y).hc[half].down, 260, Y.eps, T, T + 1);
-            Q4_CUT(2)
-            q4_up(A, L, q4_lay(Y).hc[half].up, T + 1, T + 2, 0);
-            Q4_CUT(3)
-            if (half == 0) {
-                if (Y.kind & Q4_K_ATTN) {
-                    q4_att1(A, L, q4_lay(Y), T + 2, T + 3);
-                    q4_att2(A, L, q4_lay(Y), T + 3, T + 5, T + 8);
-                    q4_att3(A, L, q4_lay(Y), T + 8, T + 4);
-                } else {
-                    q4_qkvz(A, L, q4_lay(Y), T + 2, T + 3);
-                    Q4_CUT(4)
-                    q4_gdn(A, L, q4_lay(Y), T + 3, T + 4);
-                }
-                Q4_CUT(5)
-                q4_out(A, L, q4_lay(Y).out, Y.eps, T + 4);
-            } else {
-                q4_router(A, L, q4_lay(Y), T + 2, T + 3);
-                Q4_CUT(4)
-                q4_exp1(A, L, q4_lay(Y), T + 3, T + 4);
-                Q4_CUT(5)
-                q4_exp2(A, L, q4_lay(Y), T + 4);
-            }
-            const bool last = half == 1 && n + 1 == A.nl, ple = half == 1 && !last && (prog[n + 1].kind & Q4_K_PLE) != 0;
-            q4_res(A, L, Q4_R_ADD, 0, half == 0 ? Y.hc[1].norm : last ? A.hd.norm : ple ? 0 : prog[n + 1].hc[0].norm,
-                   last ? A.out : Y.hc[half].dump, last ? A.hout : 0, T + Q4_OPS);
+        q5_down(A, L, Y.eps, T, T + 1, q5_ld_down { q4_lay(Y).hc[0].down, 260 }, s, n);
+        if (attn) {
+            q5_up(A, L, T + 1, T + 2, Q5_M_OLD, 0, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
+            q4_att1(A, L, q4_lay(Y), T + 2, T + 3, n);
+            q4_att2(A, L, q4_lay(Y), T + 3, T + 5, T + 8, n);
+            q5_att3(A, L, T + 8, T + 4, n);
+        } else {
+            q5_up(A, L, T + 1, T + 2, Q5_M_Q, 0, q5_ld_up { q4_lay(Y).hc[0].up }, s, n);
+            q5_qkvz(A, L, q4_lay(Y), T + 2, T + 3, s, n);
+            vm_f4 S[8];
+            q5_gdn(A, L, q4_lay(Y), T + 3, T + 4, S, n);
         }
+        q5_out(A, L, q4_lay(Y).out, Y.eps, !attn, T + 4, T + 1, Y.hc[1].norm, Y.hc[0].dump, U, s, n);
+        q5_down(A, L, Y.eps, U, U + 1, q5_ld_down { q4_lay(Y).hc[1].down, 260 }, s, n);
+        q5_up(A, L, U + 1, U + 2, Q5_M_Q | Q5_M_F, 0, q5_ld_up { q4_lay(Y).hc[1].up }, s, n);
+        q5_router(A, L, U + 2, U + 3, q5_ld_router { q4_lay(Y).router, q4_lay(Y).shgate }, s, n);
+        q5_exp1(A, L, q4_lay(Y), U + 2, U + 3, U + 4, s, n);
+        const bool last = n + 1 == A.nl, ple = !last && (prog[n + 1].kind & Q4_K_PLE) != 0;
+        q5_exp2(A, L, q4_lay(Y), U + 4, U + 1, last ? A.hd.norm : ple ? 0 : prog[n + 1].hc[0].norm, last ? A.out : Y.hc[1].dump, last ? A.hout : 0, U + Q4_OPS, s, n);
         asm volatile("" :: "s"(tk[0]), "s"(tk[1]), "s"(tk[2]), "s"(tk[3]));
     }
     if (A.hd.norm) {
         const uint32_t T = A.tok0 + 2*A.nl*Q4_OPS;
-        q4_down(A, L, A.hd.down, 256, prog[0].eps, T, T + 1);
-        q4_up(A, L, A.hd.up, T + 1, A.xt, A.hx);
+        q4_slot s[8];
+        q5_down(A, L, prog[0].eps, T, T + 1, q5_ld_down { A.hd.down, 256 }, s, A.nl);
+        q5_up(A, L, T + 1, A.xt, Q5_M_OLD, A.hx, q5_ld_up { A.hd.up }, s, A.nl);
     } else if (A.hx) {
         q4_relay(A, A.xt);
     }

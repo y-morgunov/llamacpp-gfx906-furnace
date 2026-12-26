@@ -371,7 +371,9 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
         CUDA_CHECK(hipMalloc((void **) &g_q4.x[card], Q4_X_SIZE));
         CUDA_CHECK(hipMemset(g_q4.x[card], 0, Q4_X_SIZE));
         CUDA_CHECK(hipMalloc((void **) &g_q4.d[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS));
-        CUDA_CHECK(hipMalloc((void **) &g_q4.prof[card], 8*4096));
+#ifdef Q4_PROF
+        CUDA_CHECK(hipMalloc((void **) &g_q4.prof[card], 8*8*Q4_NB*Q4_MARKS*(Q4_MAXL + 1)));
+#endif
         CUDA_CHECK(hipHostMalloc((void **) &g_q4.h[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS, 0));
         CUDA_CHECK(hipDeviceSynchronize());
     }
