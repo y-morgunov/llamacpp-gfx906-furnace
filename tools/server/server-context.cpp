@@ -4735,14 +4735,20 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
+        auto work = [&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             ckpt_move_ready(); // the devices are busy with the batch
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
                 ckpt_set_ready();
             }
-        });
+        };
+        // the hand-over to the worker thread and back is not worth it for a few tokens
+        if (batch.view.size() < 64) {
+            work();
+        } else {
+            queue_tasks.yield_to_queue(work);
+        }
 
         if (ret != 0) {
             {
