@@ -157,6 +157,25 @@ struct q4_args {
 #define Q4_OP(name)
 #endif
 
+// The weights keep pushing the code out of the L2 cache, and code that comes from memory runs at half the speed (1 us per KB).
+// So a few waves read what follows as data: KB kilobytes from here or from a label, 4 per wave, starting with wave FIRST of the card
+#ifdef Q4_NO_CODE
+#define Q4_LABEL(name)
+#define Q4_CODE(FIRST, KB)
+#define Q4_CODE_AT(name, FIRST, KB)
+#else
+#define Q4_LABEL(name) asm volatile("q4_at_" #name ":")
+#define Q4_CODE(FIRST, KB) do { uint64_t p_; asm volatile("s_getpc_b64 %0" : "=s"(p_)); q4_code<FIRST, KB>(p_); } while (0)
+#define Q4_CODE_AT(name, FIRST, KB) do { uint64_t p_; asm volatile("s_getpc_b64 vcc\n\ts_add_u32 vcc_lo, vcc_lo, q4_at_" #name "@rel32@lo+4\n\t" \
+    "s_addc_u32 vcc_hi, vcc_hi, q4_at_" #name "@rel32@hi+12\n\ts_mov_b64 %0, vcc" : "=s"(p_) :: "vcc", "scc"); q4_code<FIRST, KB>(p_); } while (0)
+#endif
+template <int FIRST, int KB> static __device__ __forceinline__ void q4_code(uint64_t p) {
+    const uint32_t i = __builtin_amdgcn_readfirstlane(blockIdx.x*(Q4_NT/64) + (threadIdx.x >> 6)) - FIRST;
+    if (i < KB/4) { // the register is free again when the data is there
+        asm volatile("global_load_ubyte v127, %0, %1\n\ts_waitcnt vmcnt(0)" :: "v"((uint32_t) ((threadIdx.x & 63)*64)), "s"((p & ~63ull) + i*4096) : "v127", "memory");
+    }
+}
+
 static __device__ __forceinline__ const VM_C q4_inputs & q4_in(const q4_args & A) { // behind the layers
     return *(const VM_C q4_inputs *) (uint64_t) (A.L + A.nl);
 }
@@ -925,6 +944,7 @@ static __device__ __forceinline__ void q5_qkvz(const q4_args & A, q4_lds L, cons
     const int at = ((l >> 2) & 3)*32 + (w >> 1)*8 + (w & 1)*4 + g;
     q5_run(s, load.steps(), load, [&](const q4_slot & x, int) Q4_INL { return q5_dot(x, a, d); }, [&](int i, float f) Q4_INL { PQ[at + i*32] = f; });
     q4_mark(A, n, 6);
+    Q4_CODE(0, 8);
     q4_lsync();
     q4_mark(A, n, 7);
     if (w < 4) {
@@ -1081,6 +1101,8 @@ static __device__ __forceinline__ void q5_out(const q4_args & A, q4_lds L, uint6
     const int at = ((l >> 2) & 3)*32 + (w >> 2)*16 + (w & 3)*4 + (l >> 4);
     q5_run(s, 2*load.nu, load, [&](const q4_slot & x, int) Q4_INL { return q5_dot(x, a, d); }, [&](int i, float f) Q4_INL { PO[at + i*32] = f; });
     q4_mark(A, n, 13);
+    Q4_CODE(8, 4);
+    Q4_CODE_AT(half, 16, 12);
     q4_lsync();
     q4_mark(A, n, 14);
     if (w < 4) {
@@ -1221,6 +1243,7 @@ static __device__ __forceinline__ void q5_exp1(const q4_args & A, q4_lds L, cons
     }
     q5_run(s, 2*load.xn, load, [&](const q4_slot & x, int) Q4_INL { return q5_dot(x, a, d); }, [&](int i, float f) Q4_INL { PH[at + 256 + i*32] = f; });
     q4_mark(A, n, 20);
+    Q4_CODE(24, 8);
     q4_lsync();
     q4_mark(A, n, 21);
     if (w < 4) { // lane: unit, row; the shared units come first
@@ -1312,6 +1335,10 @@ static __device__ __forceinline__ void q5_exp2(const q4_args & A, q4_lds L, cons
         use(0, 2);
     }
     q4_mark(A, n, 24);
+    Q4_CODE(32, 4);
+    Q4_CODE_AT(half, 40, 8);
+    Q4_CODE_AT(qkvz, 48, 4);
+    Q4_CODE_AT(att, 52, 8);
     VM_L float * const PE = (VM_L float *) (L + Q5_L_PE); // rows of a wave: 2w, 2w + 1, 16 + .., unit 8: 32 + 2*(w & 1)
     {
         const float f = q5_fold4(acc[0], acc[1], acc[2], 0.0f);
@@ -1425,6 +1452,7 @@ static __device__ __forceinline__ void q4_att1(const q4_args & A, q4_lds L, cons
             q4_send_extra(A, P, to);
         }
     });
+    Q4_CODE(56, 12);
     if (!one) {
         q4_take_extra<N>(A, P, N, to);
     }
@@ -1824,6 +1852,7 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
         const float g0 = sc*rsqrtf(vm_lane(si, 0)/128.0f + eps), g1 = sc*rsqrtf(vm_lane(si, 16)/128.0f + eps),
                     g2 = sc*rsqrtf(vm_lane(si, 32)/128.0f + eps), g3 = sc*rsqrtf(vm_lane(si, 48)/128.0f + eps);
         q4_scores(A, Y, SC, IQ, (VM_L const vm_u4 *) NP, n, real ? rep : -2, g0, g1, g2, g3);
+        Q4_CODE(64, 12);
         __syncthreads();
         q4_mark(A, il, 31);
         sel = q4_select(A, SC, W, n, ts);
@@ -1936,6 +1965,8 @@ static __device__ __forceinline__ void q4_att2(const q4_args & A, q4_lds L, cons
             load(p, i + p + P);
         }
     }
+    Q4_CODE(72, 8);
+    Q4_CODE_AT(out, 80, 4);
     // the halves of the wave meet in LDS, accesses of one wave are ordered
     VM_L vm_f4 * const ac = (VM_L vm_f4 *) W + wave*(32*5 + 32);
     ((VM_L v2_f2 *) (ac + 160))[t & 63] = ref;
@@ -2225,18 +2256,22 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
         for (int h = 0; h < 2; h++) {
             asm volatile("" : "+s"(h));
             const uint32_t H = T + h*Q4_OPS;
+            Q4_LABEL(half);
             q5_down(A, L, Y.eps, H, H + 1, q5_ld_down { q4_lay(Y).hc[h].down, 260 }, s, n);
             q5_up(A, L, H + 1, H + 2, h ? Q5_M_Q | Q5_M_F : attn ? Q5_M_OLD : Q5_M_Q | Q5_M_TAP, h ? 0 : tap, q5_ld_up { q4_lay(Y).hc[h].up }, s, n);
             if (h == 0) {
                 if (attn) {
+                    Q4_LABEL(att);
                     q4_att1(A, L, q4_lay(Y), T + 2, T + 3, n);
                     q4_att2(A, L, q4_lay(Y), T + 3, T + 5, T + 8, n);
                     q5_att3(A, L, T + 8, T + 4, n);
                 } else {
+                    Q4_LABEL(qkvz);
                     q5_qkvz(A, L, q4_lay(Y), T + 2, T + 3, s, n);
                     vm_f4 S[8];
                     q5_gdn(A, L, q4_lay(Y), T + 3, T + 4, S, n);
                 }
+                Q4_LABEL(out);
                 q5_out(A, L, q4_lay(Y).out, Y.eps, !attn, T + 4, T + 1, Y.hc[1].norm, Y.hc[0].dump, U, s, n);
             } else {
                 q5_router(A, L, U + 2, U + 3, q5_ld_router { q4_lay(Y).router, q4_lay(Y).shgate }, s, n);
