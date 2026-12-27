@@ -1134,8 +1134,9 @@ struct llama_moe_cache::impl {
     }
 
     // the frequency of the experts in a batch that has been computed, the best of the missing ones get slots.
-    // Their uploads are in the order of the kernels, which may still read the slots of other layers
-    void count_seen(ggml_backend_t backend, int32_t il, bool wait) {
+    // Their uploads are in the order of the kernels, which may still read the slots of other layers. If late, they are left in fills
+    void count_seen(ggml_backend_t backend, int32_t il, bool wait, bool late = false) {
+        fills.clear();
         if (seen.empty() || seen[il].n == 0) {
             return;
         }
@@ -1184,7 +1185,9 @@ struct llama_moe_cache::impl {
             }
             take_slot(g, il, e, s);
         }
-        rp_upload(backend, g, l);
+        if (!late) {
+            rp_upload(backend, g, l);
+        }
     }
 
     void take_slot(group & g, int32_t il, int32_t e, int32_t s) {
@@ -1217,7 +1220,9 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        count_seen(backend, il, false);
+        // behind the upload on the side stream: it would have to wait for the same kernels in the queue of the device
+        count_seen(backend, il, false, true);
+        const std::vector<moe_cache_lru::fill> late = fills;
         int32_t * slots = c.slot_map[il];
         if (c.n_filled < c.n_slots) { // nothing is known yet: the same share for every layer
             fills.clear();
@@ -1258,6 +1263,8 @@ struct llama_moe_cache::impl {
             rp_upload(backend, g, l);
         }
         if (n > half) {
+            fills = late;
+            rp_upload(backend, g, l);
             n_waited++;
             return false;
         }
@@ -1278,6 +1285,8 @@ struct llama_moe_cache::impl {
         rp_event(backend, 3, &w.filled[h]);
         rp_event(backend, 4, &w.filled[h]);
         w.last = h;
+        fills  = late;
+        rp_upload(backend, g, l);
         size_t st = 0;
         for (size_t x : g.stride) {
             st += x;
@@ -1290,9 +1299,9 @@ struct llama_moe_cache::impl {
         seen_ids & q = seen[il];
         if (q.n == 0) {
             const size_t size = ggml_nbytes(sel);
-            if (q.size < size) {
-                q.buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)), size));
-                q.size = size;
+            if (q.size < size) { // freeing pinned memory waits for all devices: once, with room for larger batches
+                q.size = GGML_PAD(size, (size_t) 1 << 20);
+                q.buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)), q.size));
             }
             if (q.done == nullptr) {
                 rp_event(backend, 0, &q.done);
