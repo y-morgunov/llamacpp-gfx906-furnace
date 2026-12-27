@@ -889,10 +889,43 @@ struct moe_cache_pins {
             budget /= n_dev;
         }
 #endif
+        // LLAMA_MOE_CACHE_PIN_GIB: budget in GiB, for models that own the machine
+        if (const char * env = getenv("LLAMA_MOE_CACHE_PIN_GIB"); env != nullptr && *env != '\0') {
+            budget = (size_t) (atof(env)*1024.0*1024.0*1024.0);
+        }
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
         const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
 
-        // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
+        std::vector<std::pair<void *, size_t>> weights_new(ranges.begin(), ranges.end());
+#if defined(__linux__)
+        // HIP unmaps the pages of a range that it pins for the time of a copy, also those shared with a neighbour in flight:
+        // weights that touch the same page are pinned as one range of whole pages
+        {
+            const uintptr_t page = sysconf(_SC_PAGESIZE);
+            std::map<void *, size_t> merged;
+            uintptr_t first = 0, last = 0;
+            for (const auto & [ptr, size] : ranges) {
+                const uintptr_t a = (uintptr_t) ptr & ~(page - 1), b = ((uintptr_t) ptr + size + page - 1) & ~(page - 1);
+                if (last != 0 && a <= last) {
+                    last = std::max(last, b);
+                    continue;
+                }
+                if (last != 0) {
+                    merged[(void *) first] = last - first;
+                }
+                first = a;
+                last  = b;
+            }
+            merged[(void *) first] = last - first;
+            ranges = std::move(merged);
+            n_bytes = 0;
+            for (const auto & r : ranges) {
+                n_bytes += r.second;
+            }
+        }
+#endif
+
+        // each range is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
         size_t n_pinned = 0;
         for (const auto & [ptr, size] : ranges) {
@@ -905,7 +938,11 @@ struct moe_cache_pins {
             const auto key = std::make_pair(reg, ptr);
             tab.entries.emplace(key, entry{ size, 1, unpin_fn });
             handles.push_back(key);
-            ptrs.insert(ptr);
+            for (const auto & w : weights_new) {
+                if ((uintptr_t) w.first >= (uintptr_t) ptr && (uintptr_t) w.first + w.second <= (uintptr_t) ptr + size) {
+                    ptrs.insert(w.first);
+                }
+            }
             n_pinned += size;
         }
         tab.total_bytes += n_pinned;
