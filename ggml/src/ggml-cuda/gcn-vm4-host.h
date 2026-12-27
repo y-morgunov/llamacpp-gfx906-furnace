@@ -551,9 +551,6 @@ static bool q4_make_copies(const std::vector<q4_prog *> & P) {
 
 static bool q4_can_go_ahead(const std::vector<vm_wait> & W) {
     const auto & A = g_q4.ahead;
-    if (W[0].prog->q4 && !W[0].prog->q4->F.empty()) { // the cache of the experts does not take a token back
-        return false;
-    }
     if (W[0].prog->q4 && std::count_if(A.begin(), A.end(), [&](const std::pair<uint64_t, int> & a) { return a.second == W[0].prog->q4->cell; }) >= Q4_COPIES - 1) {
         return false;
     }
@@ -777,7 +774,7 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & A, 
     S.launch++;
 }
 
-static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, uint64_t launch, uint32_t tok, bool idle);
+static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, uint64_t launch, uint32_t tok);
 
 // the splits of a token; the residual goes from card to card through host memory
 static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {}) {
@@ -815,7 +812,7 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
     uint8_t * const host = g_vm.host + (S.launch % VM_FLIGHTS)*Q4_FLIGHT;
     uint8_t * const row = how.tap ? ggml_cuda_draft_row(S.launch) : nullptr;
     if (vm5) {
-        f5_feed(P, T, S.launch, S.tok, g_vm.run.empty());
+        f5_feed(P, T, S.launch, S.tok);
     }
     q4_feed(P, T, host);
     const int n = (int) P.size();
@@ -885,7 +882,7 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         A.hin   = i > 0 ? (uint64_t) (host + hop*(i - 1)) : 0;
         A.hout  = i + 1 < n ? (uint64_t) (host + hop*i) : 0;
         A.abort = g_vm.abort;
-        A.stop  = g_vm.card[p.card].stop + (how.flag ? A.run % VM_STOPS : VM_STOPS);
+        A.stop  = g_vm.card[p.card].stop + (how.flag && !vm5 ? A.run % VM_STOPS : VM_STOPS); // the host takes part in vm5 launches to their end
         A.prof  = prof ? S.prof[p.card] : nullptr;
         A.gate  = {};
         A.tok0  = S.tok;

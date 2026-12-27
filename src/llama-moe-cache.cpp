@@ -1094,6 +1094,8 @@ struct llama_moe_cache::impl {
             std::deque<batch> batches;     // uploads next to the kernels
             std::vector<void *> events;    // free ones
             std::vector<int32_t> queue;    // keys of the experts for the slots that a prompt left empty, the best one is the last
+            struct old { int32_t slot; int64_t launch; };
+            std::deque<old> retired;       // slots that launches from this one on do not read, they get the next missing experts
         } one;
     };
 
@@ -1347,7 +1349,7 @@ struct llama_moe_cache::impl {
         const ggml_cuda_moe_iface iface = {
             this,
             [](void * ctx, ggml_tensor * node) { ((impl *) ctx)->one_lookup(node); },
-            [](void * ctx, const void * table, const void ** base, int32_t * pairs, int max, bool idle) { return ((impl *) ctx)->one_changes(table, base, pairs, max, idle); },
+            [](void * ctx, const void * table, const void ** base, int32_t * pairs, int max, int64_t launch, int running) { return ((impl *) ctx)->one_changes(table, base, pairs, max, launch, running); },
             [](void * ctx, const ggml_cuda_moe_layer * l, int n) { ((impl *) ctx)->one_launch(l, n); },
         };
         set_iface(&iface);
@@ -1375,6 +1377,7 @@ struct llama_moe_cache::impl {
             }
             g.one.batches.clear();
             g.one.queue.clear();
+            g.one.retired.clear();
             std::fill(g.one.loading.begin(), g.one.loading.end(), 0);
             g.lru.resize(g.n_slots + g.n_extra);
         }
@@ -1436,10 +1439,23 @@ struct llama_moe_cache::impl {
         g.one.batches.push_back({ ev, std::move(slots) });
     }
 
-    // slots for the missing experts of the last token: those with the least use leave
-    void one_plan(ggml_backend_t backend, int32_t ig) {
+    static constexpr size_t n_retired = 48;
+    static void one_revive(group & g) {
+        for (const auto & o : g.one.retired) {
+            g.one.loading[o.slot]--;
+        }
+        g.one.retired.clear();
+    }
+
+    // Slots for the missing experts of the last tokens: those with the least use leave.
+    // While launches still read the slots they come from those retired before, in time for the next launch in most cases
+    void one_plan(ggml_backend_t backend, int32_t ig, int64_t launch, int running) {
         group & g = groups[ig];
         moe_cache_lru & c = g.lru;
+        auto & old = g.one.retired;
+        if (running == 0) {
+            one_revive(g);
+        }
         std::vector<int32_t> miss;
         size_t k = 0;
         for (const llama_moe_host_use & u : uses) {
@@ -1454,6 +1470,11 @@ struct llama_moe_cache::impl {
                 c.use(u.il, key);
                 if (s < c.n_slots) {
                     c.move(s, c.class_of(key));
+                    const auto o = std::find_if(old.begin(), old.end(), [&](const auto & x) { return x.slot == s; });
+                    if (o != old.end()) {
+                        g.one.loading[s]--;
+                        old.erase(o);
+                    }
                 } else if (std::find(miss.begin(), miss.end(), key) == miss.end()) {
                     miss.push_back(key);
                 }
@@ -1476,24 +1497,34 @@ struct llama_moe_cache::impl {
         for (; i < miss.size() && c.n_filled < c.n_slots; ++i) {
             take(miss[i], c.victim(c.key_layer(miss[i])));
         }
-        if (i < miss.size()) {
+        for (; running > 0 && i < miss.size() && !old.empty() && old.front().launch + running <= launch; ++i) {
+            g.one.loading[old.front().slot]--;
+            take(miss[i], old.front().slot);
+            old.pop_front();
+        }
+        if (c.n_filled == c.n_slots && (running > 0 || i < miss.size())) {
             std::vector<std::pair<float, int32_t>> w;
             w.reserve(c.n_slots);
             for (int32_t s = 0; s < c.n_slots; ++s) {
                 const int32_t key = c.key_of[s];
-                if (c.clock[c.key_layer(key)] - c.last_use[key] > 1) {
+                if (c.clock[c.key_layer(key)] - c.last_use[key] > 1 && (running == 0 || g.one.loading[s] == 0)) {
                     w.push_back({ c.rate(key), s });
                 }
             }
-            const size_t n = std::min(miss.size() - i, w.size());
+            const size_t n = std::min(running > 0 ? n_retired - std::min(n_retired, old.size()) : miss.size() - i, w.size());
             std::partial_sort(w.begin(), w.begin() + n, w.end());
             for (size_t j = 0; j < n; ++j) {
-                take(miss[i + j], w[j].second);
+                if (running > 0) {
+                    old.push_back({ w[j].second, launch });
+                    g.one.loading[w[j].second]++;
+                } else {
+                    take(miss[i + j], w[j].second);
+                }
             }
         }
         if (!v.empty()) {
             one_upload(backend, g, v);
-            if (alone && ig != 0) { // the card waits for those before it in any case: the upload is done by then
+            if (alone && (ig != 0 || running > 0)) { // the card waits for those before it in any case: the upload is done by then
                 rp_event(backend, 7, &g.one.batches.back().done);
                 for (int32_t s : g.one.batches.back().slots) {
                     g.one.loading[s]--;
@@ -1503,7 +1534,7 @@ struct llama_moe_cache::impl {
         }
         // the rest of the slots, as much as the link moves in about the time of a token
         v.clear();
-        while (!g.one.queue.empty() && v.size() < 40) {
+        while (!g.one.queue.empty() && v.size() < (running > 0 ? 12u : 40u)) {
             const int32_t key = g.one.queue.back();
             if (c.n_filled == c.n_slots) {
                 g.one.queue.clear();
@@ -1522,6 +1553,7 @@ struct llama_moe_cache::impl {
     // the kernels of other graphs wait for the uploads
     void one_settle() {
         for (group & g : groups) {
+            one_revive(g);
             if (g.one.batches.empty()) {
                 continue;
             }
@@ -1561,7 +1593,7 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_set_async(backend, l.slot_tab, m, 0, n*sizeof(int32_t));
     }
 
-    int one_changes(const void * table, const void ** base, int32_t * pairs, int max, bool idle) {
+    int one_changes(const void * table, const void ** base, int32_t * pairs, int max, int64_t launch, int running) {
         const int32_t ig = layers[tab_of.at(table)].ig;
         group & g = groups[ig];
         ggml_backend_t backend = devices[g.id].backend;
@@ -1573,10 +1605,10 @@ struct llama_moe_cache::impl {
             g.one.batches.pop_front();
         }
         host->used(uses);
-        if (idle) { // nobody reads the slots that are given to others: the next launch has the new table from its start
+        if (running == 0) {
             one_zone(backend, g);
-            one_plan(backend, ig);
         }
+        one_plan(backend, ig, launch, running);
         *base = g.one.tab->data;
         const int32_t n_expert = g.lru.n_expert;
         int n = 0;

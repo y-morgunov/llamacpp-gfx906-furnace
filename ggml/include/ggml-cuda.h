@@ -57,8 +57,9 @@ struct ggml_cuda_moe_iface {
     void * ctx;
     // the regular kernels have come to the lookup, they need all experts of src[1] on the card
     void (*lookup)(void * ctx, struct ggml_tensor * node);
-    // changes of the tables of the card since the last launch: pairs of a place behind *base and its slot; idle: no launch runs
-    int  (*changes)(void * ctx, const void * table, const void ** base, int32_t * pairs, int max, bool idle);
+    // changes of the tables of the card since the last launch: pairs of a place behind *base and its slot
+    // launch: number of this one, running: launches before it that the card is not done with
+    int  (*changes)(void * ctx, const void * table, const void ** base, int32_t * pairs, int max, int64_t launch, int running);
     // the layers of the next launch in their order
     void (*launch)(void * ctx, const struct ggml_cuda_moe_layer * layers, int n);
 };

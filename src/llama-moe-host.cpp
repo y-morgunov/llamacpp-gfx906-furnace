@@ -185,6 +185,7 @@ struct mh_team {
     std::mutex              mu;
     std::condition_variable cv, cv_idle;
     std::deque<std::vector<llama_moe_host_layer>> jobs;
+    std::atomic<int> n_jobs{0};
     std::vector<llama_moe_host_use> log;
     bool busy = false;
 
@@ -315,14 +316,14 @@ struct mh_team {
         _mm_sfence();
         ((std::atomic<uint32_t> *) (l.res - 16))->store(l.seq, std::memory_order_release);
     }
-    void lead() {
+    void lead() { // tokens in flight are at different layers: whichever has a request is served, the oldest one first
         pin(0);
-        std::vector<llama_moe_host_use> use;
+        struct work { std::vector<llama_moe_host_layer> l; size_t at; };
+        std::deque<work> run;
         for (;;) {
-            std::vector<llama_moe_host_layer> job;
-            {
+            if (run.empty() || n_jobs.load(std::memory_order_acquire) > 0) {
                 std::unique_lock<std::mutex> lock(mu);
-                if (jobs.empty()) {
+                if (run.empty() && jobs.empty()) {
                     busy = false;
                     cv_idle.notify_all();
                     // tokens follow each other: the threads stay awake for a while
@@ -334,15 +335,33 @@ struct mh_team {
                 if (state.load() < 0) {
                     return;
                 }
-                job = std::move(jobs.front());
-                jobs.pop_front();
+                while (!jobs.empty()) {
+                    run.push_back({ std::move(jobs.front()), 0 });
+                    jobs.pop_front();
+                }
+                n_jobs.store(0, std::memory_order_relaxed);
             }
-            use.resize(job.size());
-            for (size_t i = 0; i < job.size(); i++) {
-                layer(job[i], use[i]);
+            bool any = false;
+            for (auto w = run.begin(); w != run.end() && !any; ++w) {
+                const llama_moe_host_layer & l = w->l[w->at];
+                if ((((volatile uint32_t *) l.req)[3] & 0xFF) != l.tok) {
+                    continue;
+                }
+                any = true;
+                llama_moe_host_use u;
+                layer(l, u);
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    log.push_back(u);
+                }
+                if (++w->at == w->l.size()) {
+                    run.erase(w);
+                    break;
+                }
             }
-            std::lock_guard<std::mutex> lock(mu);
-            log.insert(log.end(), use.begin(), use.end());
+            if (!any) {
+                mh_relax();
+            }
         }
     }
 };
@@ -422,6 +441,7 @@ void llama_moe_host::launch(std::vector<llama_moe_host_layer> layers) {
         {
             std::lock_guard<std::mutex> lock(t.mu);
             t.jobs.push_back(std::move(part[k]));
+            t.n_jobs.fetch_add(1, std::memory_order_release);
             t.busy = true;
             t.state.store(1);
         }

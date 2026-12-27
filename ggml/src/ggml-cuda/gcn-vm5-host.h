@@ -410,8 +410,8 @@ static constexpr int    F5_LAYERS = 64;                 // of a launch
 static constexpr size_t F5_LIST   = 512*8*Q4_MAXL;      // changes of the slots of a card
 static constexpr size_t F5_FLIGHT = GGML_PAD(F5_LAYERS*F5_MH + VM_MAXC*F5_LIST, 4096);
 
-// tok: that of the launch, idle: no other launch runs
-static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, uint64_t launch, uint32_t tok, bool idle) {
+// tok: that of the launch
+static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, uint64_t launch, uint32_t tok) {
     static uint8_t * mem = nullptr;
     static uint32_t  seq = 0;
     if (mem == nullptr) {
@@ -439,7 +439,9 @@ static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, 
             GGML_ASSERT(g_moe.changes != nullptr);
             const void * base = nullptr;
             A.slot_new = (uint64_t) (list + i*F5_LIST);
-            A.n_slot   = g_moe.changes(g_moe.ctx, tab, &base, (int32_t *) (list + i*F5_LIST), (int) (F5_LIST/8), idle);
+            const uint32_t end = __atomic_load_n(g_vm.done + 16*P[i]->card, __ATOMIC_ACQUIRE);
+            const int  running = (int) std::count_if(g_vm.run.begin(), g_vm.run.end(), [&](const vm_flight & F) { return (int32_t) (end - F.seq) < 0; });
+            A.n_slot   = g_moe.changes(g_moe.ctx, tab, &base, (int32_t *) (list + i*F5_LIST), (int) (F5_LIST/8), (int64_t) launch, running);
             A.slot_tab = (uint64_t) base;
         }
     }
