@@ -183,7 +183,7 @@ public:
 private:
     static constexpr int n_window = 256, n_cells = 8192;
     static float env(const char * name, float x) { const char * v = getenv(name); return v ? (float) atof(v) : x; }
-    const float p_min    = env("LLAMA_MTP_P", 0.4f);         // a wrong guess delays the right token
+    const float p_min    = env("LLAMA_MTP_P", 0.25f);         // a wrong guess delays the right token
     const float p_change = env("LLAMA_MTP_P_CHANGE", 0.7f);  // from here on it replaces another guess in flight
 
     // the tokens in flight go on while the head runs

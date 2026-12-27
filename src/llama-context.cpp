@@ -2481,9 +2481,9 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 // LLAMA_SINGLE_TOKEN_PASSES=n: batches of up to n tokens (several slots decoding) run one token per pass,
 // which pays off when a backend has a fast path for single tokens
-static uint32_t single_token_passes() {
+static uint32_t single_token_passes(const llama_cparams & cparams) {
     static const uint32_t n = getenv("LLAMA_SINGLE_TOKEN_PASSES") ? (uint32_t) atoi(getenv("LLAMA_SINGLE_TOKEN_PASSES")) : 0;
-    return n;
+    return cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : n;
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -2697,7 +2697,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
-    const uint32_t n_single = single_token_passes();
+    const uint32_t n_single = single_token_passes(cparams);
     if (draft_rows_new && n_tokens_all <= n_single) {
         draft_import();
     }
@@ -2905,7 +2905,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs > 1 ? n_outputs*n_vocab*sizeof(float) : ggml_nbytes(t_logits)); // the MTP head may know a part of the vocabulary
+                if (t_logits->ne[0] < n_vocab) { // the MTP head may know a part of the vocabulary
+                    const size_t nr = t_logits->ne[0]*sizeof(float);
+                    for (int64_t i = 0; i < n_outputs; ++i) {
+                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + i*n_vocab, i*nr, nr);
+                    }
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -3208,7 +3215,7 @@ bool llama_context::get_state_row(llama_pos pos, llama_token * token, float * ou
 }
 
 uint32_t llama_context::max_lookahead() const {
-    const bool ok = token_ahead_fn && token_adopt_fn && token_cancel_fn && token_submit_fn && single_token_passes() > 0 && cparams.n_rs_seq == 0 &&
+    const bool ok = token_ahead_fn && token_adopt_fn && token_cancel_fn && token_submit_fn && single_token_passes(cparams) > 0 && cparams.n_rs_seq == 0 &&
         !cparams.embeddings && !cparams.embeddings_nextn && dynamic_cast<const llama_memory_hybrid_idx *>(memory.get()) != nullptr;
     return ok ? n_ahead_max : 0;
 }
