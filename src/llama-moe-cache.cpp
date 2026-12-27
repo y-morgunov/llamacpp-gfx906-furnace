@@ -111,6 +111,43 @@ struct moe_cache_lru {
         seen.assign(n_expert, 0);
     }
 
+    // room for the slots of the upload zone, see resize()
+    void reserve(int32_t n) {
+        key_of.resize(n, -1);
+        prev.resize(n, -1);
+        next.resize(n, -1);
+        list_of.resize(n, 0);
+        empty = n;
+    }
+
+    // small batches use the upload zone of the large ones as cache: its slots come as unused ones, and leave with what they hold
+    void resize(int32_t n) {
+        for (int32_t s = n_slots; s < n; ++s) {
+            prev[s]    = -1;
+            next[s]    = head[0];
+            list_of[s] = 0;
+            if (head[0] >= 0) {
+                prev[head[0]] = s;
+            } else {
+                tail[0] = s;
+            }
+            head[0] = s;
+        }
+        for (int32_t s = n; s < n_slots; ++s) {
+            const int32_t key = key_of[s];
+            if (key >= 0) {
+                slot_map[key_layer(key)][key_expert(key)] = empty;
+                n_cached[key_layer(key)]--;
+                key_of[s] = -1;
+                n_filled--;
+            }
+            const int c = list_of[s];
+            (prev[s] >= 0 ? next[prev[s]] : head[c]) = next[s];
+            (next[s] >= 0 ? prev[next[s]] : tail[c]) = prev[s];
+        }
+        n_slots = n;
+    }
+
     // move slot s to the most recently used end of list c
     void move(int32_t s, int c) {
         const int from = list_of[s];
@@ -1206,6 +1243,19 @@ struct llama_moe_cache::impl {
         fills.push_back({ e, s });
     }
 
+    void use_zone(group & g, bool cache) {
+        if (g.buft_rp == nullptr || min_blind == 0) {
+            return;
+        }
+        const int32_t n = g.n_slots + (cache ? g.n_extra : 0);
+        if (cache) {
+            flows[&g - groups.data()].last = 2; // the next upload waits for the kernels that read the zone
+        }
+        if (g.lru.n_slots != n) {
+            g.lru.resize(n);
+        }
+    }
+
     // false: too many experts are missing for one half
     bool copy_blind(ggml_backend_t backend, int32_t il, const ggml_tensor * sel, ggml_tensor * dst) {
         layer & l = layers[il];
@@ -1550,6 +1600,7 @@ struct llama_moe_cache::impl {
             GGML_ASSERT(node != sel && node != sel->view_src);
         }
         if (min_blind > 0) {
+            use_zone(g, false);
             if (ggml_nelements(sel) >= min_blind*l.n_used && copy_blind(backend, il, sel, dst)) {
                 return true;
             }
@@ -1780,6 +1831,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            if (g.buft_rp) {
+                g.lru.reserve(g.n_slots + g.n_extra);
+            }
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
             n_tensors_host  += g.layers.size()*((n_zero > 0 ? 3 : 1) + (g.buft_rp ? 1 : 0)); // slot maps and CPU map
         }
@@ -2416,6 +2470,7 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
+        use_zone(g, true);
         count_seen(backend, il, true);
 
         if (trace != nullptr) {
