@@ -4311,6 +4311,17 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
+size_t ggml_backend_cuda_repack_expert_size(ggml_type type, int64_t ne0, int64_t ne1);
+void   ggml_backend_cuda_repack_expert(ggml_type type, const void * src, void * dst, int64_t ne0, int64_t ne1);
+
+// bytes that have the layout of the buffer already
+static void ggml_backend_cuda_set_raw_async(ggml_backend_t backend, void * dst, const void * data, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_vm_flush(cuda_ctx);
+    ggml_cuda_vm_settle();
+    CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     if (ggml_cuda_vm_get(*cuda_ctx, tensor, data, offset, size)) {
@@ -11485,6 +11496,15 @@ static ggml_backend_buffer_type_t * ggml_backend_cuda_device_get_extra_bufts(ggm
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_repack_expert_size") == 0) {
+        return (void *) ggml_backend_cuda_repack_expert_size;
+    }
+    if (strcmp(name, "ggml_backend_repack_expert") == 0) {
+        return (void *) ggml_backend_cuda_repack_expert;
+    }
+    if (strcmp(name, "ggml_backend_set_raw_async") == 0) {
+        return (void *) ggml_backend_cuda_set_raw_async;
+    }
     if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
         ggml_backend_dev_get_extra_bufts_t fct = ggml_backend_cuda_device_get_extra_bufts;
         return (void *)fct;

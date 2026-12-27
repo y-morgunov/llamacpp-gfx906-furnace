@@ -628,7 +628,7 @@ static void repack_q4_0_host(const block_q4_0 * blocks, uint8_t * dst, const int
 template <int BN>
 static __global__ void __launch_bounds__(1024, 1) repack_tile_map(
         const int32_t * __restrict__ expert_bounds, int32_t * __restrict__ tile_off,
-        int32_t * __restrict__ tile_expert, const int n_expert) {
+        int32_t * __restrict__ tile_expert, const int n_expert, const int32_t * __restrict__ slot_of) {
     __shared__ int s[1024];
     const int t = threadIdx.x;
     int carry = 0;
@@ -647,7 +647,7 @@ static __global__ void __launch_bounds__(1024, 1) repack_tile_map(
         if (e < n_expert) {
             tile_off[e] = excl;
             for (int k = 0; k < cnt; k++) {
-                tile_expert[excl + k] = e;
+                tile_expert[excl + k] = e | ((slot_of ? slot_of[e] : e) << 12);
             }
         }
         carry += s[1023];
@@ -2972,11 +2972,11 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
             return;
         }
-        const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+        const uint32_t te = (uint32_t) tile_expert[blockIdx.y], e = te & 4095u; // expert, its place in the stack << 12
         const uint32_t local_tile = blockIdx.y - (uint32_t) tile_off[e];
         a_base = (uint32_t) expert_bounds[e] + local_tile * (16 * TN_);
         a_end  = (uint32_t) expert_bounds[e + 1];
-        wbase += e * expert_stride;
+        wbase += (te >> 12) * expert_stride;
         tok0   = 0;
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_expert, n_expert, expert_stride);
@@ -3139,10 +3139,10 @@ mmq_gemm_q4k_repacked_id_w1(
     if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
         return;
     }
-    const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+    const uint32_t te = (uint32_t) tile_expert[blockIdx.y], e = te & 4095u; // expert, its place in the stack << 12
     const uint32_t a_base = (uint32_t) expert_bounds[e] + (blockIdx.y - (uint32_t) tile_off[e]) * 16;
     const uint32_t a_end  = (uint32_t) expert_bounds[e + 1];
-    wbase += e * expert_stride;
+    wbase += (te >> 12) * expert_stride;
 
     const uint32_t n_sub = ne0 >> 5;
     const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
@@ -3291,11 +3291,11 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
             return;
         }
-        const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+        const uint32_t te = (uint32_t) tile_expert[blockIdx.y], e = te & 4095u; // expert, its place in the stack << 12
         const uint32_t local_tile = blockIdx.y - (uint32_t) tile_off[e];
         a_base = (uint32_t) expert_bounds[e] + local_tile * (16 * TN_);
         a_end  = (uint32_t) expert_bounds[e + 1];
-        wbase += e * expert_stride;
+        wbase += (te >> 12) * expert_stride;
         tok0   = 0;
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_expert, n_expert, expert_stride);
@@ -3449,11 +3449,11 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
             return;
         }
-        const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+        const uint32_t te = (uint32_t) tile_expert[blockIdx.y], e = te & 4095u; // expert, its place in the stack << 12
         const uint32_t local_tile = blockIdx.y - (uint32_t) tile_off[e];
         a_base = (uint32_t) expert_bounds[e] + local_tile * (16 * TN_);
         a_end  = (uint32_t) expert_bounds[e + 1];
-        wbase += e * expert_stride;
+        wbase += (te >> 12) * expert_stride;
         tok0   = 0;
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_expert, n_expert, expert_stride);
@@ -3844,11 +3844,11 @@ static __global__ void __launch_bounds__(256, 2) mmq_gemm_q6k_repacked(
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
             return;
         }
-        const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+        const uint32_t te = (uint32_t) tile_expert[blockIdx.y], e = te & 4095u; // expert, its place in the stack << 12
         const uint32_t local_tile = blockIdx.y - (uint32_t) tile_off[e];
         a_base = (uint32_t) expert_bounds[e] + local_tile * (16 * TN_);
         a_end  = (uint32_t) expert_bounds[e + 1];
-        wbase += e * expert_stride;
+        wbase += (te >> 12) * expert_stride;
         tok0   = 0;
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_expert, n_expert, expert_stride);
@@ -4017,11 +4017,11 @@ static __global__ void __launch_bounds__(256, 2) mmq_gemm_q3k_repacked(
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
             return;
         }
-        const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+        const uint32_t te = (uint32_t) tile_expert[blockIdx.y], e = te & 4095u; // expert, its place in the stack << 12
         const uint32_t local_tile = blockIdx.y - (uint32_t) tile_off[e];
         a_base = (uint32_t) expert_bounds[e] + local_tile * (16 * TN_);
         a_end  = (uint32_t) expert_bounds[e + 1];
-        wbase += e * expert_stride;
+        wbase += (te >> 12) * expert_stride;
         tok0   = 0;
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_expert, n_expert, expert_stride);
@@ -4189,11 +4189,11 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? 2 : 3) mmq_gemm_q8_0_rep
         if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
             return;
         }
-        const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+        const uint32_t te = (uint32_t) tile_expert[blockIdx.y], e = te & 4095u; // expert, its place in the stack << 12
         const uint32_t local_tile = blockIdx.y - (uint32_t) tile_off[e];
         a_base = (uint32_t) expert_bounds[e] + local_tile * (16 * TN_);
         a_end  = (uint32_t) expert_bounds[e + 1];
-        wbase += e * expert_stride;
+        wbase += (te >> 12) * expert_stride;
         tok0   = 0;
     } else {
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, tile_off, tile_expert, n_expert, expert_stride);
@@ -6111,7 +6111,9 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
 
     const int64_t ne00 = src0->ne[0]; // K
     const int64_t ne01 = src0->ne[1]; // rows per expert
-    const int64_t ne02 = src0->ne[2]; // experts
+    // src[3]: places of the experts in the stack, which holds those of other layers too (MoE cache)
+    const int32_t * slot_of = dst->src[3] ? (const int32_t *) dst->src[3]->data : nullptr;
+    const int64_t ne02 = slot_of ? ggml_nelements(dst->src[3]) : src0->ne[2]; // experts
     const int64_t ne10 = src1->ne[0];
     GGML_ASSERT(ne10 == ne00);
     const int64_t n_expert_used = ids->ne[0];
@@ -6153,6 +6155,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     // on 256-expert MoEs (<= 0.75 tok/expert avg) and 16 tokens otherwise.
     static const bool no_small = getenv("GGML_CUDA_NO_MOE_SMALL") != nullptr;
     const int64_t small_max = (n_expert_used > 0 && ne02 >= 256 && ne02 / n_expert_used >= 24) ? 24 : 16;
+    GGML_ASSERT(slot_of == nullptr || n_tokens > small_max);
     const bool small = !no_small && n_tokens > 1 && n_tokens <= small_max &&
         (src1->ne[1] == 1 || (src1->ne[1] == n_expert_used && sis1 == n_expert_used));
 
@@ -6187,7 +6190,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         ggml_cuda_launch_mm_ids_helper_bounds((const int32_t *) ids->data, s1, d, b,
             ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1, /*write_inverse =*/ false, stream);
         CUDA_CHECK(cudaGetLastError());
-        repack_tile_map<16 * TN_ID><<<1, 1024, 0, stream>>>(b, to, te, ne02);
+        repack_tile_map<16 * TN_ID><<<1, 1024, 0, stream>>>(b, to, te, ne02, slot_of);
         CUDA_CHECK(cudaGetLastError());
     };
 
@@ -6450,6 +6453,9 @@ bool ggml_cuda_repack_should_fuse_glu(const ggml_tensor * up, const ggml_tensor 
     }
     const ggml_glu_op op = ggml_get_glu_op(glu);
     if (op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_GEGLU) {
+        return false;
+    }
+    if (up->src[3] != nullptr) {
         return false;
     }
     if (up->src[2] != nullptr) { // MUL_MAT_ID: one token, or a few with one shared column per token
@@ -6730,6 +6736,22 @@ static void ggml_backend_cuda_repack_buffer_set_tensor(
     CUDA_CHECK(cudaMemcpyAsync(tensor->data, staged.data(), staged.size(),
         cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
+// for the MoE cache: bytes of a repacked expert, 0 if the type is not repacked; one expert repacked in host memory; a copy without a layout change
+size_t ggml_backend_cuda_repack_expert_size(ggml_type type, int64_t ne0, int64_t ne1) {
+    ggml_tensor t = {};
+    t.type  = type;
+    t.ne[0] = ne0; t.ne[1] = ne1; t.ne[2] = 2; t.ne[3] = 1;
+    t.nb[0] = ggml_type_size(type);
+    t.nb[1] = ggml_row_size(type, ne0);
+    t.nb[2] = t.nb[1]*ne1;
+    t.nb[3] = t.nb[2]*2;
+    return ggml_cuda_repack_tensor_supported(&t) ? repack_gcn_nbytes(type, ne0, ne1) : 0;
+}
+void ggml_cuda_repack_host_for_test(ggml_type type, const void * src, void * dst, int64_t ne0, int64_t ne1);
+void ggml_backend_cuda_repack_expert(ggml_type type, const void * src, void * dst, int64_t ne0, int64_t ne1) {
+    ggml_cuda_repack_host_for_test(type, src, dst, ne0, ne1);
 }
 
 // host-side entry points for tests/test-repack-host.cpp (layout checks without a device)

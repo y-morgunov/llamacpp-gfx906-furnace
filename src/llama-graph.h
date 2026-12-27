@@ -1156,6 +1156,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    mutable ggml_tensor * moe_slot_of = nullptr; // places of the experts in the MoE cache, for the matmuls that are built now
 
     const llama_hadamard * hdmd;
 
