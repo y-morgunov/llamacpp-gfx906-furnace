@@ -307,7 +307,46 @@ struct conv_step_args {
     const float *   conv_w;    // fused SSM_CONV -> SILU: weights [SC + 1, C] (row stride conv_w_nb1); else nullptr
     int64_t         conv_w_nb1;
     float *         y;         // silu(conv) output, contiguous [C, T, n_seqs]
+    bool            x_done;    // conv_step_long has copied x
 };
+
+// x of a prompt batch to the concat: units of 64 channels and 32 tokens, dealt to all CUs
+#define CONV_LONG_T 32
+static __global__ void __launch_bounds__(256) conv_step_long(const conv_step_args a, const int SC) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    typedef float f4 __attribute__((ext_vector_type(4), aligned(4)));
+    const uint32_t lane = threadIdx.x & 63, nc = (a.C + 63)/64, nt = (a.T + CONV_LONG_T - 1)/CONV_LONG_T;
+    for (uint32_t u = blockIdx.x*4 + __builtin_amdgcn_readfirstlane(threadIdx.x >> 6); u < nc*nt; u += gridDim.x*4) {
+        const uint32_t cg = u/nt, t0 = (u - cg*nt)*CONV_LONG_T, c = cg*64 + lane, n = min((uint32_t) CONV_LONG_T, a.T - t0);
+        if (c >= (uint32_t) a.C) {
+            continue;
+        }
+        const char * x = a.x + (size_t) t0*a.x_nb0 + (size_t) c*a.x_nb1;
+        float v[CONV_LONG_T];
+#pragma unroll
+        for (uint32_t t = 0; t < CONV_LONG_T; t++) {
+            v[t] = t < n ? *(const float *) (x + t*a.x_nb0) : 0.0f;
+        }
+        float * o = a.out + (size_t) c*(SC + a.T) + SC + t0;
+        if (n == CONV_LONG_T) {
+#pragma unroll
+            for (int i = 0; i < CONV_LONG_T; i += 4) {
+                *(f4 *) (o + i) = (f4) { v[i], v[i + 1], v[i + 2], v[i + 3] };
+            }
+        } else {
+#pragma unroll
+            for (uint32_t t = 0; t < CONV_LONG_T; t++) {
+                if (t < n) {
+                    o[t] = v[t];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(a); GGML_UNUSED(SC);
+    NO_DEVICE_CODE;
+#endif
+}
 
 template <int SC>
 static __global__ void __launch_bounds__(256) conv_step_concat_f32(const conv_step_args a) {
@@ -341,7 +380,7 @@ static __global__ void __launch_bounds__(256) conv_step_concat_f32(const conv_st
         for (int k = 0; k < SC; k++) {
             o[k] = st[b][k];
         }
-        for (int t = 0; t < a.T; t++) {
+        for (int t = 0; t < (a.x_done ? 0 : a.T); t++) {
             o[SC + t] = *(const float *) (a.x + b * a.x_nb2 + (int64_t) c * a.x_nb1 + t * a.x_nb0);
         }
         for (int j = 0; j < a.n_cpy; j++) {
@@ -566,7 +605,9 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
     while (k < cgraph->n_nodes && (ggml_cuda_is_view_or_noop_public(cgraph->nodes[k]) || ggml_is_empty(cgraph->nodes[k]))) {
         k++;
     }
-    if (!no_conv && k + 1 < cgraph->n_nodes) {
+    // the kernel goes through the tokens one after another, a prompt batch needs another one for x and leaves the convolution alone
+    const bool long_x = T >= 64 && ns == 1 && a.x_nb1 == sizeof(float) && ggml_cuda_info().devices[ctx.device].warp_size == 64;
+    if (!no_conv && !long_x && k + 1 < cgraph->n_nodes) {
         const ggml_tensor * conv = cgraph->nodes[k];
         const ggml_tensor * silu = cgraph->nodes[k + 1];
         const ggml_tensor * w    = conv->src[1];
@@ -605,6 +646,10 @@ int ggml_cuda_try_conv_step_fusion(ggml_backend_cuda_context & ctx, const ggml_c
                 last         = k + 1;
             }
         }
+    }
+    if (long_x) {
+        conv_step_long<<<240, 256, 0, ctx.stream()>>>(a, SC);
+        a.x_done = true;
     }
     const int nt = 256;
     conv_step_concat_f32<3><<<(C + nt - 1) / nt, nt, 0, ctx.stream()>>>(a);

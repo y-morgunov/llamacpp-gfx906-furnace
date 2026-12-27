@@ -5921,6 +5921,7 @@ static bool repack_rc_reserve(ggml_backend_cuda_context & ctx, ggml_cuda_repack_
         *buf = nullptr;
         *cap = 0;
     }
+    need = need > ((size_t) 4 << 20) ? GGML_PAD(need + need/16, (size_t) 1 << 20) : need;
     CUDA_CHECK(cudaMalloc(buf, need));
     *cap = need;
     return true;

@@ -4485,7 +4485,7 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
             CUDA_CHECK(cudaFreeHost(st.host));
             st.size = 0;
         }
-        const size_t size = GGML_PAD(nbytes, (size_t) 1 << 20);
+        const size_t size = GGML_PAD(nbytes, (size_t) (direct ? 128 : 1) << 20); // batches differ in size, and pinning takes a while
         if (!direct && cudaMalloc(&st.snap, size) != cudaSuccess) {
             (void) cudaGetLastError();
             st.snap = nullptr;
