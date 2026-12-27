@@ -884,10 +884,18 @@ static __device__ __forceinline__ void q5_up(const q4_args & A, q4_lds L, uint32
         ld(s[4], 4);
     }
     VM_L const float * const XN = (VM_L const float *) (L + Q5_L_XN), * const G = (VM_L const float *) (L + Q5_L_G);
-    vm_u4 x0 = q5_ld(A, c*32, Q5_X_C), x1 = q5_ld(A, c*32, Q5_X_C + 16);
     const float xg = XN[p*64 + 4*w + g]*G[p];
-    q5_poll<true>(A, x0, c*32, Q5_X_C, tok, true);
-    q5_poll<true>(A, x1, c*32, Q5_X_C + 16, tok, true);
+    VM_L vm_u4 * const CL = (VM_L vm_u4 *) (L + Q5_L_PD); // wave 0 is done with this part
+    if (w == 0) { // 480 waves that ask for the same 512 bytes would stand in line at two channels of the L2 cache
+        const uint32_t co = l < 32 ? l*16 : Q4_NONE;
+        vm_u4 x = q5_ld(A, co, Q5_X_C);
+        q5_poll<true>(A, x, co, Q5_X_C, tok, l < 32);
+        if (l < 32) {
+            CL[l] = x;
+        }
+    }
+    q4_lsync();
+    const vm_u4 x0 = CL[2*c], x1 = CL[2*c + 1];
     q4_mark(A, n, 3);
     const vm_u4 a = { x0.x, x0.z, x1.x, x1.z };
     const vm_f4 d = { q5_f(x0.y), q5_f(x0.w), q5_f(x1.y), q5_f(x1.w) };
@@ -1060,7 +1068,7 @@ static __device__ __forceinline__ void q5_gdn(const q4_args & A, q4_lds L, const
 #pragma unroll
         for (int j = 0; j < 8; j++) {
             S[j] = e.y*S[j] + kl[j*4]*f;
-            __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(v2_ub4, S[j]), r, I.col*512 + I.u*16 + j*64, 0, 0);
+            __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(v2_ub4, S[j]), r, I.col*512 + I.u*16 + j*64, 0, 3);
         }
     }
     q4_mark(A, n, 11);

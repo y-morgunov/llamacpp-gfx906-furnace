@@ -67,7 +67,9 @@ struct q4_how { // kind of a launch
     bool     tap   = false;                       // features for the drafter
 };
 
-// States of the sequences. A token ahead writes them to the next one of Q4_COPIES buffers with the same layout, the first one is that of the graph
+// States of the sequences. A token writes them to the next one of Q4_COPIES buffers with the same layout, the first one is that of the graph.
+// The old ones stay for the case that a token ahead is taken back, and stores that miss the L2 cache go to the memory at once instead of
+// getting in the way of the weights later
 static constexpr int Q4_COPIES = VM_FLIGHTS;
 struct q4_states {
     uint64_t  base = 0, size = 0;
@@ -505,16 +507,11 @@ static const q4_head & q4_get_head(const std::vector<q4_prog *> & P) {
     return H;
 }
 
-// memory for the states of tokens ahead
-static bool q4_can_go_ahead(const std::vector<vm_wait> & W) {
+// memory for the copies of the states
+static bool q4_make_copies(const std::vector<q4_prog *> & P) {
     static bool failed = false;
-    const auto & A = g_q4.ahead;
-    if (W[0].prog->q4 && std::count_if(A.begin(), A.end(), [&](const std::pair<uint64_t, int> & a) { return a.second == W[0].prog->q4->cell; }) >= Q4_COPIES - 1) {
-        return false;
-    }
-    for (const vm_wait & w : W) {
-        const q4_prog * p = w.prog->q4.get();
-        if (failed || p == nullptr || p->cell < 0 || p->cell != W[0].prog->q4->cell) {
+    for (const q4_prog * p : P) {
+        if (failed || p == nullptr || p->cell < 0 || p->cell != P[0]->cell) {
             return false;
         }
         q4_states & D = g_q4.st[p->card];
@@ -538,6 +535,18 @@ static bool q4_can_go_ahead(const std::vector<vm_wait> & W) {
         }
     }
     return true;
+}
+
+static bool q4_can_go_ahead(const std::vector<vm_wait> & W) {
+    const auto & A = g_q4.ahead;
+    if (W[0].prog->q4 && std::count_if(A.begin(), A.end(), [&](const std::pair<uint64_t, int> & a) { return a.second == W[0].prog->q4->cell; }) >= Q4_COPIES - 1) {
+        return false;
+    }
+    std::vector<q4_prog *> P;
+    for (const vm_wait & w : W) {
+        P.push_back(w.prog->q4.get());
+    }
+    return q4_make_copies(P);
 }
 
 static bool q4_adopt(uint64_t id) {
@@ -820,7 +829,7 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         const int  cs = T[0].tk.s_copy, cd = P[0]->cell;
         const auto ls = S.loc.find(cs);
         const int  from = ls == S.loc.end() ? 0 : ls->second;
-        const int  to   = how.ahead ? (from + 1) % Q4_COPIES : cs == cd ? from : 0;
+        const int  to   = cs != cd ? 0 : how.ahead || q4_make_copies(P) ? (from + 1) % Q4_COPIES : from;
         GGML_ASSERT(how.ahead == 0 || cs == cd);
         for (int i = 0; i < n; i++) {
             const q4_states & D = S.st[P[i]->card];
