@@ -78,6 +78,7 @@
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/gcn-prefill.cuh"
 #include "ggml-cuda/gcn-moe.cuh"
+#include "ggml-cuda/gcn-moe4.cuh"
 #include "ggml-cuda/gcn-qsa.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
@@ -7810,7 +7811,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // gate, up, SiLU and down of an expert FFN in a prompt batch
     if (no_concurrent && node->op == GGML_OP_MUL_MAT_ID) {
-        const int n = ggml_cuda_try_moe_ffn(*cuda_ctx, cgraph, i);
+        int n = ggml_cuda_try_moe_ffn(*cuda_ctx, cgraph, i);
+        n = n > 0 ? n : ggml_cuda_try_moe4_ffn(*cuda_ctx, cgraph, i);
         if (n > 0) {
             return n - 1;
         }
@@ -9548,9 +9550,11 @@ namespace gfxprof {
         }
         return std::string(buf);
     }
-    static void add(const ggml_tensor * node, float ms) {
+    static double g_dev[GGML_CUDA_MAX_DEVICES] = {};
+    static void add(const ggml_tensor * node, float ms, int fused, int device) {
         std::lock_guard<std::mutex> lk(g_mtx);
-        Acc & a = g_acc[key(node)];
+        g_dev[device] += ms;
+        Acc & a = g_acc[fused < 0 ? key(node) : key(node) + " +" + std::to_string(fused)];
         a.ms += ms; a.calls++; a.mac += node_mac(node);
     }
     struct Reporter { ~Reporter() {
@@ -9567,6 +9571,7 @@ namespace gfxprof {
                 p.first.c_str(), a.calls, a.ms, a.ms / (double) a.calls, tmac, 100.0 * a.ms / tot);
         }
         fprintf(stderr, "%-26s %8s %10.1f   (gfx906 int8 peak ~28 TMAC/s @1825MHz, 1 GPU)\n", "TOTAL", "", tot);
+        fprintf(stderr, "devices: %.0f %.0f %.0f %.0f ms\n", g_dev[0], g_dev[1], g_dev[2], g_dev[3]);
     }};
     static Reporter g_reporter;
 }
@@ -9779,7 +9784,26 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 cuda_ctx->cur_cgraph = cgraph;
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                // GFXPROF: fused kernels under the name of their first node, and the totals of the devices
+                cudaEvent_t pf0 = nullptr, pf1 = nullptr;
+                if (gfxprof::enabled()) {
+                    ggml_cuda_set_device(cuda_ctx->device);
+                    (void) hipEventCreate(&pf0);
+                    (void) hipEventCreate(&pf1);
+                    (void) cudaEventRecord(pf0, cuda_ctx->stream());
+                }
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, is_concurrent_event_active);
+                if (pf0 != nullptr) {
+                    if (nodes_to_skip != 0) {
+                        (void) cudaEventRecord(pf1, cuda_ctx->stream());
+                        (void) cudaEventSynchronize(pf1);
+                        float ms = 0;
+                        (void) hipEventElapsedTime(&ms, pf0, pf1);
+                        gfxprof::add(node, ms, nodes_to_skip > 0 ? nodes_to_skip : 0, cuda_ctx->device);
+                    }
+                    (void) cudaEventDestroy(pf0);
+                    (void) cudaEventDestroy(pf1);
+                }
                 if (nodes_to_skip < 0) {
                     continue; // node computed, no neighbours taken
                 }
@@ -9855,7 +9879,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     (void) cudaEventElapsedTime(&ms, e0, e1);
 #endif
                     (void) cudaEventDestroy(e0); (void) cudaEventDestroy(e1);
-                    gfxprof::add(node, ms);
+                    gfxprof::add(node, ms, -1, cuda_ctx->device);
                 } else {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }

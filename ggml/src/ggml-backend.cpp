@@ -1866,6 +1866,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                            // the places of the experts in the MoE cache: the first matmul of a layer has copied them for all
+                            if (node->op == GGML_OP_MUL_MAT_ID && j == 3 && tensor_id_copy(hash_id(src), cur_backend_id, 0) != NULL) {
+                                continue;
+                            }
                             need_new_split = true;
                             break;
                         }

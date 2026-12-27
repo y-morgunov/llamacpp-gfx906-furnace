@@ -1,3 +1,4 @@
+#include "gcn-moe4.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "gcn-moe.cuh"
 
@@ -48,7 +49,8 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
                                           cudaStream_t  stream) {
-    if (expert_scale == nullptr && ggml_cuda_moe_reduce(experts, weights, dst, n_embd, n_tokens, n_expert_used, stream)) {
+    if (expert_scale == nullptr && (ggml_cuda_moe_reduce(experts, weights, dst, n_embd, n_tokens, n_expert_used, stream) ||
+            ggml_cuda_moe4_reduce(experts, weights, dst, n_embd, n_tokens, n_expert_used, stream))) {
         return;
     }
     constexpr int threads = 256;
