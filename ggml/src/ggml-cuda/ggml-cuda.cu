@@ -4322,6 +4322,33 @@ static void ggml_backend_cuda_set_raw_async(ggml_backend_t backend, void * dst, 
     CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
+// a second stream for uploads that overlap with the kernels. op 0: new event, 1: record it behind the kernels, 2: the uploads wait for it,
+// 3: record it behind the uploads, 4: the kernels wait for it, 5: free it, 6: 1 if it is done
+static int ggml_backend_cuda_side_event(ggml_backend_t backend, int op, void ** event) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    if (op == 1 || op == 4) {
+        ggml_cuda_vm_flush(ctx);
+        ggml_cuda_vm_settle();
+    }
+    cudaEvent_t e = (cudaEvent_t) *event;
+    switch (op) {
+        case 0: CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); *event = (void *) e; break;
+        case 1: CUDA_CHECK(cudaEventRecord(e, ctx->stream())); break;
+        case 2: CUDA_CHECK(cudaStreamWaitEvent(ctx->stream(ctx->device, GGML_CUDA_MAX_STREAMS - 1), e, 0)); break;
+        case 3: CUDA_CHECK(cudaEventRecord(e, ctx->stream(ctx->device, GGML_CUDA_MAX_STREAMS - 1))); break;
+        case 4: CUDA_CHECK(cudaStreamWaitEvent(ctx->stream(), e, 0)); break;
+        case 5: CUDA_CHECK(cudaEventDestroy(e)); break;
+        case 6: { const cudaError_t r = hipEventQuery(e); if (r != cudaSuccess) { (void) cudaGetLastError(); } return r == cudaSuccess; }
+    }
+    return 0;
+}
+static void ggml_backend_cuda_set_raw_side(ggml_backend_t backend, void * dst, const void * data, size_t size) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, ctx->stream(ctx->device, GGML_CUDA_MAX_STREAMS - 1)));
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     if (ggml_cuda_vm_get(*cuda_ctx, tensor, data, offset, size)) {
@@ -9629,7 +9656,38 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            // GGML_CUDA_HASH=1: checksum of the result of every kernel, to find the first one that differs between two runs
+            static const bool hash_on = getenv("GGML_CUDA_HASH") != nullptr;
+            int hashed = -1;
+            auto hash_node = [&](int j) {
+                const ggml_tensor * t = j >= 0 ? cgraph->nodes[j] : nullptr;
+                if (!hash_on || j == hashed || t == nullptr || t->data == nullptr || ggml_nbytes(t) == 0 || ggml_nbytes(t) > (256u << 20)) {
+                    return;
+                }
+                hashed = j;
+                if (t->op == GGML_OP_MUL_MAT && t->src[1]->op == GGML_OP_NONE && t->src[1]->data) { // an input of the graph
+                    const ggml_tensor * q = t->src[1];
+                    std::vector<uint8_t> b(ggml_nbytes(q));
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    CUDA_CHECK(cudaMemcpy(b.data(), q->data, b.size(), cudaMemcpyDeviceToHost));
+                    uint64_t h = 1469598103934665603ull;
+                    for (size_t k = 0; k + 8 <= b.size(); k += 8) { uint64_t x; memcpy(&x, b.data() + k, 8); h = (h ^ x)*1099511628211ull; }
+                    fprintf(stderr, "SRC %s <- %s %016llx w %s %s\\n", t->name, q->name, (unsigned long long) h, t->src[0]->name, ggml_backend_buffer_name(t->src[0]->buffer));
+                }
+                std::vector<uint8_t> b(ggml_nbytes(t));
+                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                CUDA_CHECK(cudaMemcpy(b.data(), t->data, b.size(), cudaMemcpyDeviceToHost));
+                uint64_t h = 1469598103934665603ull;
+                for (size_t k = 0; k + 8 <= b.size(); k += 8) {
+                    uint64_t x;
+                    memcpy(&x, b.data() + k, 8);
+                    h = (h ^ x)*1099511628211ull;
+                }
+                fprintf(stderr, "HASH %d %s %s %lldx%lldx%lld %016llx\n", cuda_ctx->device, ggml_op_name(t->op), t->name,
+                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (unsigned long long) h);
+            };
             for (int i = 0; i < cgraph->n_nodes; i++) {
+                hash_node(i - 1);
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
@@ -9791,6 +9849,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
+            hash_node(cgraph->n_nodes - 1);
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
         // every conv_store deferred to a later conv (ggml_cuda_defer_conv_store) ran with it
@@ -11501,6 +11560,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_repack_expert") == 0) {
         return (void *) ggml_backend_cuda_repack_expert;
+    }
+    if (strcmp(name, "ggml_backend_set_raw_side") == 0) {
+        return (void *) ggml_backend_cuda_set_raw_side;
+    }
+    if (strcmp(name, "ggml_backend_side_event") == 0) {
+        return (void *) ggml_backend_cuda_side_event;
     }
     if (strcmp(name, "ggml_backend_set_raw_async") == 0) {
         return (void *) ggml_backend_cuda_set_raw_async;

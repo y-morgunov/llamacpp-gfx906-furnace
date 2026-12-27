@@ -26,6 +26,9 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
 #include <fcntl.h>
@@ -60,6 +63,8 @@ struct moe_cache_lru {
     // the experts computed on the CPU read zero slots after the cached ones on the device
     std::vector<int32_t *> slot_map;
     std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
+    std::vector<int32_t>   n_cached; // [n_layer] slots of a layer
+    int32_t min_cached = 0;          // a layer with this many keeps them from the others
 
     // one LRU list per class, the head is the least recently used end
     std::vector<int32_t> prev;    // [n_slots] -1 at the ends
@@ -86,6 +91,7 @@ struct moe_cache_lru {
         this->empty    = n_slots;
         slot_map.assign(n_layer, nullptr);
         key_of.assign(n_slots, -1);
+        n_cached.assign(n_layer, 0);
         prev.resize(n_slots);
         next.resize(n_slots);
         for (int32_t s = 0; s < n_slots; ++s) {
@@ -196,7 +202,8 @@ struct moe_cache_lru {
     // the least recently used slot of list c that this plan() does not select, -1 if none
     int32_t candidate(int c, int32_t il) const {
         for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
+            const int32_t key = key_of[s];
+            if (!is_selected(il, key) && (key < 0 || key_layer(key) == il || n_cached[key_layer(key)] > min_cached)) {
                 return s;
             }
         }
@@ -326,11 +333,13 @@ struct moe_cache_lru {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                n_cached[key_layer(key_of[s])]--;
             } else {
                 n_filled++;
             }
             const int32_t key = make_key(il, e);
             key_of[s] = key;
+            n_cached[il]++;
             slots[e]  = s;
             move(s, class_of(key));
             fills.push_back({ e, s });
@@ -1072,6 +1081,204 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> count;
     static constexpr int64_t max_small = 24; // the kernels for a few tokens take slots up to here
 
+    // Batches of this many tokens use nearly all the experts: the missing ones are uploaded before the ids are known.
+    // Two halves of the extra slots take turns, one is filled while the layer before computes with the other
+    int64_t min_blind = 0; // 0: off
+    size_t n_blind = 0, n_waited = 0;
+    void (*rp_side)(ggml_backend_t, void *, const void *, size_t) = nullptr;
+    int  (*rp_event)(ggml_backend_t, int, void **) = nullptr;
+    struct flow {
+        void * used[2]   = {};  // the kernels are done with the half
+        void * filled[2] = {};
+        int    last      = -1;  // half of the layer before, 2: both, -1: none
+    };
+    std::vector<flow> flows; // by group
+    struct seen_ids { ggml_backend_buffer_ptr buf; size_t size = 0; size_t n = 0; int32_t n_used = 0; void * done = nullptr; };
+    std::vector<seen_ids> seen; // by layer, ids of a blind batch that are not counted yet
+
+    bool blind_init() {
+        const char * env = getenv("LLAMA_MOE_CACHE_BLIND");
+        min_blind = env ? atoll(env) : 0;
+        if (min_blind <= 0 || rp_set == nullptr) {
+            return false;
+        }
+        flows.resize(groups.size());
+        seen.resize(layers.size());
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            if (groups[ig].buft_rp == nullptr) {
+                continue;
+            }
+            ggml_backend_t b = devices[groups[ig].id].backend;
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(b));
+            rp_side  = (decltype(rp_side))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_raw_side");
+            rp_event = (decltype(rp_event)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_side_event");
+            group & g = groups[ig];
+            g.lru.min_cached = g.lru.n_expert - g.n_extra/2;
+            if (g.lru.min_cached > 0 && (int64_t) g.lru.min_cached*g.layers.size() > g.n_slots) {
+                LLAMA_LOG_WARN("%s: %d slots are not enough for %zu layers with %d each, large batches wait for the ids\n", __func__, g.n_slots, g.layers.size(), g.lru.min_cached);
+                g.lru.min_cached = 0;
+            }
+            for (int h = 0; h < 2; ++h) {
+                rp_event(b, 0, &flows[ig].used[h]);
+                rp_event(b, 0, &flows[ig].filled[h]);
+            }
+        }
+        return true;
+    }
+
+    // the frequency of the experts in a batch that has been computed, the best of the missing ones get slots.
+    // Their uploads are in the order of the kernels, which may still read the slots of other layers
+    void count_seen(ggml_backend_t backend, int32_t il, bool wait) {
+        if (seen.empty() || seen[il].n == 0) {
+            return;
+        }
+        seen_ids & q = seen[il];
+        if (!wait && !rp_event(backend, 6, &q.done)) {
+            return;
+        }
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        moe_cache_lru & c = g.lru;
+        const int32_t * p = (const int32_t *) ggml_backend_buffer_get_base(q.buf.get());
+        count.assign(c.n_expert, 0);
+        for (size_t i = 0; i < q.n; ++i) {
+            count[p[i]]++;
+        }
+        const float per = 1.0f/(1.0f - moe_cache_lru::decay(1))/(q.n/q.n_used);
+        q.n = 0;
+        std::vector<int32_t> & miss = c.misses;
+        miss.clear();
+        if (++c.seen_gen == 0) {
+            std::fill(c.seen.begin(), c.seen.end(), 0);
+            c.seen_gen = 1;
+        }
+        int32_t * slots = c.slot_map[il];
+        for (int32_t e = 0; e < c.n_expert; ++e) {
+            if (count[e] == 0) {
+                continue;
+            }
+            c.seen[e] = c.seen_gen;
+            const int32_t key = c.make_key(il, e);
+            const float   old = c.last_use[key] < 0 ? 0.0f : c.crf[key]*moe_cache_lru::decay(c.clock[il] - c.last_use[key]);
+            c.crf[key]      = std::max(1.0f, 0.5f*old + 0.5f*count[e]*per);
+            c.last_use[key] = c.clock[il];
+            if (slots[e] < c.n_slots) {
+                c.move(slots[e], c.class_of(key));
+            } else {
+                miss.push_back(e);
+            }
+        }
+        std::sort(miss.begin(), miss.end(), [&](int32_t a, int32_t b) { return count[a] != count[b] ? count[a] > count[b] : a < b; });
+        fills.clear();
+        for (int32_t e : miss) {
+            const int32_t key = c.make_key(il, e), s = c.victim(il), was = c.key_of[s];
+            if (was >= 0 && (c.crf[key] <= 2.0f*c.crf[was] || fills.size() >= 32)) {
+                break;
+            }
+            take_slot(g, il, e, s);
+        }
+        rp_upload(backend, g, l);
+    }
+
+    void take_slot(group & g, int32_t il, int32_t e, int32_t s) {
+        moe_cache_lru & c = g.lru;
+        const int32_t key = c.make_key(il, e), was = c.key_of[s];
+        if (was >= 0) {
+            c.slot_map[c.key_layer(was)][c.key_expert(was)] = c.empty;
+            c.n_cached[c.key_layer(was)]--;
+        } else {
+            c.n_filled++;
+        }
+        c.key_of[s] = key;
+        c.n_cached[il]++;
+        c.slot_map[il][e] = s;
+        c.move(s, c.class_of(key));
+        fills.push_back({ e, s });
+    }
+
+    // false: too many experts are missing for one half
+    bool copy_blind(ggml_backend_t backend, int32_t il, const ggml_tensor * sel, ggml_tensor * dst) {
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        flow  & w = flows[l.ig];
+        moe_cache_lru & c = g.lru;
+        const int32_t half = g.n_extra/2;
+        if (w.last >= 0) {
+            for (int h = 0; h < 2; ++h) {
+                if (w.last == h || w.last == 2) {
+                    rp_event(backend, 1, &w.used[h]);
+                }
+            }
+        }
+        count_seen(backend, il, false);
+        int32_t * slots = c.slot_map[il];
+        if (c.n_filled < c.n_slots) { // nothing is known yet: the same share for every layer
+            fills.clear();
+            const int32_t share = c.n_slots/g.layers.size();
+            for (int32_t e = 0; e < std::min(share, c.n_expert) && c.n_filled < c.n_slots; ++e) {
+                if (slots[e] >= c.n_slots) {
+                    const int32_t key = c.make_key(il, e);
+                    c.crf[key]      = std::max(1.0f, c.crf[key]);
+                    c.last_use[key] = c.clock[il];
+                    take_slot(g, il, e, c.victim(il));
+                }
+            }
+            rp_upload(backend, g, l);
+        }
+        int32_t n = 0;
+        for (int32_t e = 0; e < c.n_expert; ++e) {
+            n += slots[e] >= c.n_slots;
+        }
+        if (n > half) {
+            n_waited++;
+            return false;
+        }
+        const int h = w.last == 0 ? 1 : 0;
+        // the places are read by an upload that is still in flight: a copy for each batch in flight
+        std::vector<int32_t> & big = maps[(il*4 + (maps_next[il]++ & 3))];
+        big.resize(c.n_expert);
+        fills.clear();
+        for (int32_t e = 0, i = 0; e < c.n_expert; ++e) {
+            big[e] = slots[e] < c.n_slots ? slots[e] : c.n_slots + h*half + i++;
+            if (slots[e] >= c.n_slots) {
+                fills.push_back({ e, big[e] });
+            }
+        }
+        n_blind++;
+        rp_event(backend, 2, &w.used[h]);
+        rp_upload(backend, g, l, true);
+        rp_event(backend, 3, &w.filled[h]);
+        rp_event(backend, 4, &w.filled[h]);
+        w.last = h;
+        size_t st = 0;
+        for (size_t x : g.stride) {
+            st += x;
+        }
+        stats_large.hits   += c.n_expert - n;
+        stats_large.misses += n;
+        stats_large.bytes  += n*st;
+        ggml_backend_tensor_set_async(backend, dst, big.data(), 0, ggml_nbytes(l.slot_big));
+
+        seen_ids & q = seen[il];
+        if (q.n == 0) {
+            const size_t size = ggml_nbytes(sel);
+            if (q.size < size) {
+                q.buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)), size));
+                q.size = size;
+            }
+            if (q.done == nullptr) {
+                rp_event(backend, 0, &q.done);
+            }
+            ggml_backend_tensor_get_async(backend, sel, ggml_backend_buffer_get_base(q.buf.get()), 0, size);
+            rp_event(backend, 1, &q.done);
+            q.n      = ggml_nelements(sel);
+            q.n_used = l.n_used;
+        }
+        return true;
+    }
+    std::unordered_map<int32_t, std::vector<int32_t>> maps;
+    std::unordered_map<int32_t, uint32_t> maps_next;
+
     void repack_init() {
         const char * env = getenv("LLAMA_MOE_CACHE_REPACK");
         if (env == nullptr || atoi(env) == 0) {
@@ -1099,8 +1306,58 @@ struct llama_moe_cache::impl {
             g.buft_rp = bufts[0];
             g.stride  = stride;
             const char * ex = getenv("LLAMA_MOE_CACHE_EXTRA");
-            g.n_extra = std::min<int32_t>(ex ? atoi(ex) : 160, g.ref[0]->ne[2]);
+            g.n_extra = std::min<int32_t>(ex ? atoi(ex) : 160, 2*g.ref[0]->ne[2]);
         }
+    }
+
+    // LLAMA_MOE_CACHE_STORE: a file in shared memory that keeps the repacked experts between runs
+    struct store {
+        uint8_t * base = nullptr;
+        size_t    size = 0;
+        void (*unpin)(void *) = nullptr;
+        bool (*pin)(void *, size_t) = nullptr;
+        std::vector<void *> pinned; // the experts of each tensor
+        ~store() {
+#if defined(__linux__)
+            if (base != nullptr) {
+                for (void * p : pinned) {
+                    unpin(p);
+                }
+                munmap(base, size);
+            }
+#endif
+        }
+    } rp_store;
+
+    // true if the experts are there already
+    bool open_store(const char * path, size_t size, uint64_t key, ggml_backend_reg_t reg) {
+#if defined(__linux__)
+        const size_t page = 4096, all = size + page; // the last page: the key, a mark for each finished tensor
+        const int fd = open(path, O_RDWR | O_CREAT, 0600);
+        struct stat st = {};
+        if (fd < 0 || fstat(fd, &st) != 0 || ((size_t) st.st_size != all && (ftruncate(fd, 0) != 0 || ftruncate(fd, all) != 0))) {
+            throw std::runtime_error(std::string("MoE cache: cannot open ") + path);
+        }
+        void * p = mmap(nullptr, all, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) {
+            throw std::runtime_error(std::string("MoE cache: cannot map ") + path);
+        }
+        rp_store.base = (uint8_t *) p;
+        rp_store.size = all;
+        uint64_t * mark = (uint64_t *) (rp_store.base + size);
+        const bool ready = *mark == key;
+        if (!ready) {
+            memset(mark, 0, page);
+            *mark = key;
+        }
+        rp_store.pin   = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+        rp_store.unpin = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+        return ready;
+#else
+        GGML_UNUSED(path); GGML_UNUSED(size); GGML_UNUSED(key); GGML_UNUSED(reg);
+        throw std::runtime_error("LLAMA_MOE_CACHE_STORE is not supported here");
+#endif
     }
 
     // the experts in the layout of the banks, in pinned memory
@@ -1109,6 +1366,40 @@ struct llama_moe_cache::impl {
         size_t total = 0;
         struct job { ggml_type type; const uint8_t * src; uint8_t * dst; int64_t ne0, ne1; };
         std::vector<job> jobs;
+        const char * path = getenv("LLAMA_MOE_CACHE_STORE");
+        bool     ready = false; // the marks are valid
+        uint8_t * marks = nullptr;
+        struct tensor_job { const uint8_t * src; size_t size; size_t first, last; int mark; };
+        std::vector<tensor_job> tjobs;
+        size_t   used  = 0;
+        uint64_t key   = 1469598103934665603ull;
+        if (path != nullptr && *path != '\0') {
+            size_t size = 0;
+            ggml_backend_reg_t reg = nullptr;
+            auto mix = [&](uint64_t x) { key = (key ^ x)*1099511628211ull; };
+            for (const group & g : groups) {
+                if (g.buft_rp == nullptr || g.n_slots == 0) {
+                    continue;
+                }
+                reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
+                for (int32_t il : g.layers) {
+                    const auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+                    for (size_t ip = 0; ip < experts.size(); ++ip) {
+                        size += GGML_PAD(g.stride[ip]*experts[ip]->ne[2], 4096);
+                        mix(il); mix(ip); mix(experts[ip]->type); mix(g.stride[ip]); mix(experts[ip]->ne[2]);
+                        for (int64_t e = 0; e < experts[ip]->ne[2]; e += 128) { // tells one model from another
+                            uint64_t x[8];
+                            memcpy(x, (const uint8_t *) experts[ip]->data + e*experts[ip]->nb[2], sizeof(x));
+                            for (uint64_t v : x) {
+                                mix(v);
+                            }
+                        }
+                    }
+                }
+            }
+            ready = reg != nullptr && open_store(path, size, key, reg);
+            marks = (uint8_t *) rp_store.base + size;
+        }
         for (group & g : groups) {
             if (g.buft_rp == nullptr || g.n_slots == 0) {
                 continue;
@@ -1119,36 +1410,71 @@ struct llama_moe_cache::impl {
                 for (size_t ip = 0; ip < experts.size(); ++ip) {
                     const ggml_tensor * t = experts[ip];
                     const size_t size = g.stride[ip]*t->ne[2];
-                    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
-                    if (buf == nullptr) {
-                        throw std::runtime_error("no pinned memory for the repacked experts");
+                    uint8_t * dst = rp_store.base + used;
+                    if (rp_store.base != nullptr) {
+                        used += GGML_PAD(size, 4096);
+                        if (!rp_store.pin(dst, GGML_PAD(size, 4096))) {
+                            throw std::runtime_error(format("MoE cache: cannot pin the repacked experts after %.1f GiB", total/1024.0/1024.0/1024.0));
+                        }
+                        rp_store.pinned.push_back(dst);
+                    } else {
+                        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, size);
+                        if (buf == nullptr) {
+                            throw std::runtime_error("no pinned memory for the repacked experts");
+                        }
+                        rp_bufs.emplace_back(buf);
+                        dst = (uint8_t *) ggml_backend_buffer_get_base(buf);
                     }
-                    rp_bufs.emplace_back(buf);
-                    uint8_t * dst = (uint8_t *) ggml_backend_buffer_get_base(buf);
                     layers[il].host.push_back(dst);
-                    for (int64_t e = 0; e < t->ne[2]; ++e) {
+                    const int im = 8 + (int) tjobs.size();
+                    GGML_ASSERT(marks == nullptr || im < 4096);
+                    tjobs.push_back({ (const uint8_t *) t->data, ggml_nbytes(t), jobs.size(), jobs.size(), im });
+                    for (int64_t e = 0; e < t->ne[2] && !(ready && marks && marks[im] == 1); ++e) {
                         jobs.push_back({ t->type, (const uint8_t *) t->data + e*t->nb[2], dst + e*g.stride[ip], t->ne[0], t->ne[1] });
                     }
+                    tjobs.back().last = jobs.size();
                     total += size;
                 }
             }
         }
-        std::atomic<size_t> next{0};
-        std::vector<std::thread> threads;
-        for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency()/2); ++i) {
-            threads.emplace_back([&]() {
-                for (size_t j; (j = next.fetch_add(1)) < jobs.size(); ) {
-                    rp_expert(jobs[j].type, jobs[j].src, jobs[j].dst, jobs[j].ne0, jobs[j].ne1);
-                }
-            });
-        }
-        for (auto & t : threads) {
-            t.join();
+        // one thread reads a tensor in one piece, hard disks do not like it otherwise, then all of them repack it
+        std::sort(tjobs.begin(), tjobs.end(), [](const tensor_job & a, const tensor_job & b) { return a.src < b.src; });
+        for (const tensor_job & tj : tjobs) {
+            if (tj.first == tj.last) {
+                continue;
+            }
+#if defined(__linux__)
+            const uintptr_t a = (uintptr_t) tj.src & ~(uintptr_t) 4095, b = (uintptr_t) tj.src + tj.size;
+            madvise((void *) a, b - a, MADV_SEQUENTIAL);
+            volatile uint8_t sink = 0;
+            for (uintptr_t p = a; p < b; p += 4096) {
+                sink = *(const volatile uint8_t *) p;
+            }
+            GGML_UNUSED(sink);
+#endif
+            std::atomic<size_t> next{tj.first};
+            std::vector<std::thread> threads;
+            for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency()/2); ++i) {
+                threads.emplace_back([&]() {
+                    for (size_t j; (j = next.fetch_add(1)) < tj.last; ) {
+                        rp_expert(jobs[j].type, jobs[j].src, jobs[j].dst, jobs[j].ne0, jobs[j].ne1);
+                    }
+                });
+            }
+            for (auto & t : threads) {
+                t.join();
+            }
+            if (marks) {
+                marks[tj.mark] = 1;
+            }
+#if defined(__linux__)
+            madvise((void *) a, b - a, MADV_DONTNEED); // file pages, they can be read again
+#endif
         }
         LLAMA_LOG_INFO("%s: %.2f GiB of experts repacked in %.1f s\n", __func__, total/1024.0/1024.0/1024.0, (ggml_time_us() - t0)/1e6);
     }
 
-    void rp_upload(ggml_backend_t backend, const group & g, const layer & l) {
+    void rp_upload(ggml_backend_t backend, const group & g, const layer & l, bool side = false) {
         for (size_t ip = 0; ip < g.banks.size(); ++ip) {
             const size_t st = g.stride[ip];
             for (size_t i = 0; i < fills.size();) {
@@ -1156,7 +1482,7 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                rp_set(backend, (uint8_t *) g.banks[ip]->data + fills[i].slot*st, l.host[ip] + fills[i].expert*st, n*st);
+                (side ? rp_side : rp_set)(backend, (uint8_t *) g.banks[ip]->data + fills[i].slot*st, l.host[ip] + fills[i].expert*st, n*st);
                 i += n;
             }
         }
@@ -1178,6 +1504,14 @@ struct llama_moe_cache::impl {
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
             GGML_ASSERT(node != sel && node != sel->view_src);
+        }
+        if (min_blind > 0) {
+            if (ggml_nelements(sel) >= min_blind*l.n_used && copy_blind(backend, il, sel, dst)) {
+                return true;
+            }
+            ggml_backend_synchronize(backend);
+            count_seen(backend, il, true);
+            flows[l.ig].last = 2;
         }
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
@@ -1226,10 +1560,12 @@ struct llama_moe_cache::impl {
                 if (was < 0 || i < n_must || c.crf[key] > 2.0f*c.crf[was]) {
                     if (was >= 0) {
                         c.slot_map[c.key_layer(was)][c.key_expert(was)] = c.empty;
+                        c.n_cached[c.key_layer(was)]--;
                     } else {
                         c.n_filled++;
                     }
                     c.key_of[s] = key;
+                    c.n_cached[il]++;
                     slots[e] = big[e] = s;
                     c.move(s, c.class_of(key));
                     fills.push_back({ e, s });
@@ -1575,6 +1911,7 @@ struct llama_moe_cache::impl {
         if (!no_alloc) {
             if (rp_expert != nullptr) {
                 repack_fill(model);
+                blind_init();
             }
             const auto mappings = model.get_mappings();
 
@@ -2026,6 +2363,8 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
+        count_seen(backend, il, true);
+
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
@@ -2109,6 +2448,9 @@ struct llama_moe_cache::impl {
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
         };
         log("ubatch <= 8", stats_small);
+        if (min_blind > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: uploads before the ids: %zu layers, %zu had to wait\n", n_blind, n_waited);
+        }
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
