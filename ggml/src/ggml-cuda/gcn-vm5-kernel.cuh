@@ -871,6 +871,7 @@ static __device__ __forceinline__ void f5_exp1(const f5_args & A, q4_lds L, cons
     }
     q4_mark(A, n, 15);
     q4_lsync();
+    q4_check_dead();
     const int nh = __builtin_amdgcn_readfirstlane(NH[0]), nm = __builtin_amdgcn_readfirstlane(NH[1]);
     if (nm > 0 && w == 2) { // own part of the input for the host
         const int u0 = f5_u0(b);

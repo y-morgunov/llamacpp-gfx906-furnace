@@ -11849,6 +11849,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_token_link") == 0) {
         return (void *)ggml_cuda_vm_token_link;
     }
+    if (strcmp(name, "ggml_backend_token_done") == 0) {
+        return (void *)ggml_cuda_vm_token_done;
+    }
+    if (strcmp(name, "ggml_backend_aside") == 0) {
+        return (void *)ggml_cuda_vm_aside;
+    }
     if (strcmp(name, "ggml_backend_token_ahead") == 0) {
         return (void *)ggml_cuda_vm_token_ahead;
     }

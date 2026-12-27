@@ -61,6 +61,10 @@ struct llama_context {
 
     void synchronize();
 
+    void run_lookahead(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens);
+    size_t get_lookahead(llama_token * tokens) const;
+    bool set_state_rows(uint32_t n_rows);
+    bool get_state_row(llama_pos pos, llama_token * token, float * out) const;
     void     set_lookahead(llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
     uint32_t max_lookahead() const;
     bool     load_drafter(const char * path);
@@ -447,7 +451,7 @@ private:
     uint64_t                  single_passes = 0;
 
     // functions of a backend that keeps several tokens in flight
-    void     (*token_hint_fn)  (bool logits, bool more, bool ahead, int32_t seq, int32_t pos) = nullptr;
+    void     (*token_hint_fn)  (bool logits, bool more, bool ahead, int32_t seq, int32_t pos, void * state) = nullptr;
     bool     (*token_submit_fn)()            = nullptr;
     uint64_t (*token_ahead_fn) ()            = nullptr;
     bool     (*token_adopt_fn) (uint64_t id) = nullptr;
@@ -490,6 +494,16 @@ private:
         llama_seq_id seq = -1; // -1: nothing new
         llama_pos    pos = 0;
     };
+    // hidden states of the last tokens of sequence 0, see llama_set_state_rows(): position p is in row p % state_rows.size()
+    struct state_row {
+        llama_pos   pos    = -1;
+        llama_token token  = -1;
+        bool        packed = false; // by the backend: 4 floats of 24 bits in 16 bytes
+    };
+    std::vector<state_row>  state_rows;
+    ggml_backend_buffer_ptr state_buf;
+    float * state_put(llama_seq_id seq, llama_pos pos, llama_token token, bool packed);
+
     bool                   drafter = false;
     std::vector<draft_row> draft_rows; // of layer_inp_dev
     bool                   draft_rows_new = false;

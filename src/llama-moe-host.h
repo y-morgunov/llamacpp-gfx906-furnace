@@ -14,6 +14,7 @@ struct llama_moe_host_layer {
     float *         res;
     uint32_t        tok, seq;
     int32_t         il;
+    const uint32_t * stop;    // *stop >= seq: drop the launch
 };
 
 struct llama_moe_host_use { // the experts of a token in a layer, the most important one first

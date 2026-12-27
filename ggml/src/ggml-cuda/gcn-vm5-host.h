@@ -325,7 +325,7 @@ static std::unique_ptr<q4_prog> f5_build(int card, const vm_cursor & C, vm_prog 
         }
     }
     count({ { GGML_OP_GET_ROWS, nslots + nsel } });
-    need(nsel == 0 || nsel == 3, C.v[0], "output selection");
+    need(nsel == 0 || nsel == 1 || nsel == 3, C.v[0], "output selection");
     for (const auto & x : want) {
         if (have[x.first] != x.second) {
             if (ok && vm_debug()) {
@@ -411,6 +411,28 @@ static constexpr size_t F5_LIST   = 512*8*Q4_MAXL;      // changes of the slots 
 static constexpr size_t F5_FLIGHT = GGML_PAD(F5_LAYERS*F5_MH + VM_MAXC*F5_LIST, 4096);
 
 // tok: that of the launch
+// the launch with this number for the cards is not needed: the host drops it as well
+static bool f5_stop(uint32_t run) {
+    for (auto & r : f5_ring) {
+        if (r.seq != 0 && r.run == run) {
+            __atomic_store_n(&r.stop, r.seq, __ATOMIC_RELEASE);
+            r.dirty = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// tokens of 8 bits: a stopped launch leaves some that later ones could take for theirs
+static void f5_clear() {
+    for (int c = 0; c < g_vm.ncards; c++) {
+        if (g_q4.x[c]) {
+            ggml_cuda_set_device(c);
+            CUDA_CHECK(hipMemsetAsync((uint8_t *) g_q4.x[c] + Q4_X_SIZE, 0, F5_X_AC - Q4_X_SIZE, g_vm.card[c].stream));
+        }
+    }
+}
+
 static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, uint64_t launch, uint32_t tok) {
     static uint8_t * mem = nullptr;
     static uint32_t  seq = 0;
@@ -420,6 +442,15 @@ static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, 
     }
     seq += seq + 1 == 0 ? 2 : 1;
     uint8_t * h = mem + (launch % VM_FLIGHTS)*F5_FLIGHT, * list = h + F5_LAYERS*F5_MH;
+    auto & ring = f5_ring[launch % VM_FLIGHTS];
+    if (ring.dirty) {
+        for (int i = 0; i < F5_LAYERS; i++) {
+            memset(h + i*F5_MH, 0, F5_REQ);
+        }
+    }
+    ring.seq   = seq;
+    ring.run   = 0;
+    ring.dirty = false;
     std::vector<ggml_cuda_moe_layer> L;
     int k = 0;
     for (size_t i = 0; i < P.size(); i++) {
@@ -432,7 +463,7 @@ static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, 
             if (P[i]->F[n].tab) {
                 tab = (const void *) P[i]->F[n].tab;
                 uint8_t * p = h + k*F5_MH;
-                L.push_back({ tab, (uint32_t *) p, (float *) (p + F5_REQ + F5_RES_Y), (tok + (2*(uint32_t) n + 1)*Q4_OPS + 4) % 255u + 1u, seq });
+                L.push_back({ tab, (uint32_t *) p, (float *) (p + F5_REQ + F5_RES_Y), (tok + (2*(uint32_t) n + 1)*Q4_OPS + 4) % 255u + 1u, seq, &ring.stop });
             }
         }
         if (tab) {

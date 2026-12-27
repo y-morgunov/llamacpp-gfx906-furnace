@@ -261,12 +261,18 @@ struct mh_team {
             left.fetch_sub(1, std::memory_order_acq_rel);
         }
     }
-    void layer(const llama_moe_host_layer & l, llama_moe_host_use & u) {
+    static bool dropped(const llama_moe_host_layer & l) {
+        return l.stop && (int32_t) (__atomic_load_n(l.stop, __ATOMIC_ACQUIRE) - l.seq) >= 0;
+    }
+    bool layer(const llama_moe_host_layer & l, llama_moe_host_use & u) { // false: nobody needs it
         volatile uint32_t * r = l.req;
         float w[MH_USED];
         u.il = l.il;
         for (int k = 0; k < MH_USED/2; k++) {
             while ((r[4*k + 3] & 0xFF) != l.tok) {
+                if (dropped(l)) {
+                    return false;
+                }
                 mh_relax();
             }
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -285,7 +291,7 @@ struct mh_team {
             }
         }
         if (n == 0) {
-            return;
+            return true;
         }
         cur = l;
         const int64_t t0 = ggml_time_us();
@@ -293,6 +299,9 @@ struct mh_team {
         for (int i = 0; i < MH_E/4; i++) {
             uint32_t s;
             while (((s = v[2*i + 1]) & 0xFF) != l.tok) {
+                if (dropped(l)) {
+                    return false;
+                }
                 _mm_pause();
             }
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -315,6 +324,7 @@ struct mh_team {
         stats[n].us[2] += t3 - t2;
         _mm_sfence();
         ((std::atomic<uint32_t> *) (l.res - 16))->store(l.seq, std::memory_order_release);
+        return true;
     }
     void lead() { // tokens in flight are at different layers: whichever has a request is served, the oldest one first
         pin(0);
@@ -344,12 +354,19 @@ struct mh_team {
             bool any = false;
             for (auto w = run.begin(); w != run.end() && !any; ++w) {
                 const llama_moe_host_layer & l = w->l[w->at];
+                if (dropped(l)) {
+                    run.erase(w);
+                    any = true;
+                    break;
+                }
                 if ((((volatile uint32_t *) l.req)[3] & 0xFF) != l.tok) {
                     continue;
                 }
                 any = true;
                 llama_moe_host_use u;
-                layer(l, u);
+                if (!layer(l, u)) {
+                    continue; // the next round drops it
+                }
                 {
                     std::lock_guard<std::mutex> lock(mu);
                     log.push_back(u);

@@ -24,6 +24,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "lookahead.h"
+#include "lookahead-mtp.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1155,6 +1156,8 @@ private:
     bool         lookahead_drafter = false; // env: LLAMA_DRAFTER
     uint32_t     n_lookahead_trust = 8;     // env: LLAMA_LOOKAHEAD_TRUST, matching tokens from which on the drafter is not asked
     llama_tokens lookahead_next;
+    uint64_t     n_mtp_log = 0;
+    std::unique_ptr<common_lookahead_mtp> lookahead_mtp; // env: LLAMA_MTP, file of the MTP head, LLAMA_MTP_DEVICE
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -1623,6 +1626,15 @@ private:
                     SRV_INF("drafter %s: %s\n", LLAMA_DRAFTER, lookahead_drafter ? "loaded" : "not supported");
                 }
             }
+        }
+
+        if (const char * LLAMA_MTP = getenv("LLAMA_MTP"); n_lookahead > 0 && LLAMA_MTP && *LLAMA_MTP) {
+            const char * LLAMA_MTP_DEVICE = getenv("LLAMA_MTP_DEVICE");
+            lookahead_mtp = std::make_unique<common_lookahead_mtp>();
+            if (!lookahead_mtp->init(LLAMA_MTP, ctx_tgt, LLAMA_MTP_DEVICE ? atoi(LLAMA_MTP_DEVICE) : -1)) {
+                lookahead_mtp.reset();
+            }
+            SRV_INF("MTP head %s: %s\n", LLAMA_MTP, lookahead_mtp ? "loaded" : "not supported");
         }
 
         {
@@ -4774,6 +4786,7 @@ private:
         }
 
         // one chat generates: the tokens that will probably follow are evaluated at once, see llama_set_lookahead()
+        server_slot * mtp_slot = nullptr;
         if (n_lookahead > 0 && !spec && batch.view.size() == 1 && has_output && !batch.tokens[off].is_prompt && batch.tokens[off].i_embd < 0) {
             server_slot * slot = get_slot_by_id(batch.tokens[off].id_slot);
             if (slot) {
@@ -4781,9 +4794,35 @@ private:
                 if (lookahead_drafter && slot->lookahead.n_match < n_lookahead_trust) {
                     lookahead_next.clear(); // the drafter knows better
                 }
-                llama_set_lookahead(ctx_tgt, slot->id, lookahead_next.data(), lookahead_next.size());
+                if (!lookahead_mtp) {
+                    llama_set_lookahead(ctx_tgt, slot->id, lookahead_next.data(), lookahead_next.size());
+                } else if (slot->id == 0) {
+                    mtp_slot = slot;
+                }
             }
         }
+        if (lookahead_mtp && !mtp_slot) {
+            lookahead_mtp->reset();
+        }
+        const auto run_mtp = [&]() { // the token is under way, those that will probably follow go behind it
+            const auto & t = batch.tokens[off];
+            if (mtp_slot->lookahead.n_match < n_lookahead_trust) {
+                llama_token v[8];
+                const llama_tokens given(v, v + llama_get_lookahead(ctx_tgt, v));
+                lookahead_mtp->begin(t.pos[0], t.token, given);
+                for (;;) {
+                    const auto st = lookahead_mtp->advance(lookahead_next, n_lookahead);
+                    if (st == common_lookahead_mtp::GUESS) {
+                        llama_run_lookahead(ctx_tgt, mtp_slot->id, t.pos[0] + 1, lookahead_next.data(), lookahead_next.size());
+                    } else if (st == common_lookahead_mtp::NOTHING || lookahead_mtp->token_done()) {
+                        break; // a step under way goes on
+                    }
+                }
+                return;
+            }
+            lookahead_mtp->reset();
+            llama_run_lookahead(ctx_tgt, mtp_slot->id, t.pos[0] + 1, lookahead_next.data(), lookahead_next.size());
+        };
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
@@ -4791,6 +4830,9 @@ private:
         auto work = [&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             ckpt_move_ready(); // the devices are busy with the batch
+            if (ret == 0 && mtp_slot) {
+                run_mtp();
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
                 ckpt_set_ready();
@@ -4859,6 +4901,10 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+        if (mtp_slot && ++n_mtp_log % 200 == 0) {
+            SRV_INF("MTP: %s\n", lookahead_mtp->stats().c_str());
+        }
+
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {

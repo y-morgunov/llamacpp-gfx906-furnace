@@ -45,6 +45,16 @@ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, b
 LLAMA_API void     llama_set_lookahead(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
 LLAMA_API uint32_t llama_max_lookahead(const struct llama_context * ctx);
 
+// The same after the llama_decode() of the token in front of pos: tokens[0] is the guess for pos. Guesses in flight that are the same go on
+LLAMA_API void     llama_run_lookahead(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens);
+// tokens in flight after the last one decoded, returns their number
+LLAMA_API size_t   llama_get_lookahead(const struct llama_context * ctx, llama_token * tokens);
+
+// Keeps the hidden states behind the last layer (the input of an MTP head) of the last n_rows tokens of sequence 0
+LLAMA_API bool     llama_set_state_rows(struct llama_context * ctx, uint32_t n_rows);
+// false: not there any more. The token must have been synchronized. token: -1 for embeddings
+LLAMA_API bool     llama_get_state_row(const struct llama_context * ctx, llama_pos pos, llama_token * token, float * out);
+
 // DFlash2 drafter for llama_set_lookahead(): it guesses the tokens when none are given. Runs in the backend, false: not supported
 LLAMA_API bool llama_load_drafter(struct llama_context * ctx, const char * path);
 

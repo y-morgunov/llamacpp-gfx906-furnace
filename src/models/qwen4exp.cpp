@@ -197,7 +197,9 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+    const auto * out_w = ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str());
+    // an MTP file may have the rows of a part of the tokens
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, out_w && (trunk_flags & TENSOR_NOT_REQUIRED) ? out_w->tensor->ne[1] : n_vocab }, TENSOR_NOT_REQUIRED);
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
     }

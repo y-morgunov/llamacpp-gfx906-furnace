@@ -1635,7 +1635,7 @@ struct llama_moe_cache::impl {
             const int32_t il = tab_of.at(p[i].table);
             const layer & l = layers[il];
             const group & g = groups[l.ig];
-            v.push_back({ { l.host[0], l.host[1], l.host[2] }, { g.stride[0], g.stride[1], g.stride[2] }, p[i].req, p[i].res, p[i].tok, p[i].seq, il });
+            v.push_back({ { l.host[0], l.host[1], l.host[2] }, { g.stride[0], g.stride[1], g.stride[2] }, p[i].req, p[i].res, p[i].tok, p[i].seq, il, p[i].stop });
         }
         host->launch(std::move(v));
     }

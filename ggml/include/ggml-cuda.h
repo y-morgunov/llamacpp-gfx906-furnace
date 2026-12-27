@@ -51,6 +51,7 @@ struct ggml_cuda_moe_layer {
     uint32_t *   req;       // 5 x { expert | card has it << 16, weight, expert, weight and tok in the low byte }, at byte 128 the input: 640 x { 4 x int8, scale and tok }
     float *      res;       // weighted sum of the others, 16 words earlier: seq when it is there
     uint32_t     tok, seq;
+    const uint32_t * stop;  // *stop >= seq: nobody needs the launch any more, its requests may never come
 };
 
 struct ggml_cuda_moe_iface {

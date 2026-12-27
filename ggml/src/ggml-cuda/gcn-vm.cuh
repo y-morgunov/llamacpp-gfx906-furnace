@@ -40,14 +40,18 @@ bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const s
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context & ctx, const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy);
 // Tokens in flight: a token is launched behind those that still run, the cards then work on different tokens.
 // logits: the next token needs them, more: another token follows at once, ahead: it may turn out to be the wrong one
-// seq, pos: place of the token, for the drafter
-void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead, int32_t seq, int32_t pos);
+// seq, pos: place of the token, for the drafter, state: host memory for the residual behind the last layer or null
+void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead, int32_t seq, int32_t pos, void * state);
 // A token ahead keeps the states before it. Number of its launch, 0: not launched, only whole tokens can be taken back
 uint64_t ggml_cuda_vm_token_ahead();
 // it was the right one; false: its states are lost, somebody has read or written the memory of the cards since
 bool ggml_cuda_vm_token_adopt(uint64_t id);
 // takes it back with all later tokens of its sequence
 void ggml_cuda_vm_token_cancel(uint64_t id);
+// graphs and copies that have nothing to do with the tokens in flight: these go on
+void ggml_cuda_vm_aside(bool on);
+// false: a token that somebody waits for is still under way
+bool ggml_cuda_vm_token_done();
 // launches a collected token; true: the cards read none of the inputs of its graph any more
 bool ggml_cuda_vm_token_submit();
 // ggml_cuda_vm_link() before the scheduler waits for the destination, nothing is copied

@@ -210,6 +210,7 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
+    cparams.state_rows              = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
@@ -2830,7 +2831,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // the graph of a single token always has its output, the backend leaves it out if nobody reads it
         const uint32_t n_outputs_cur = n_outputs;
         if (n_tokens_all <= n_single && single_begin(ubatch, mctx.get())) {
-            token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all || want, false, drafter ? ubatch.seq_id[0][0] : -1, ubatch.pos[0]);
+            token_hint_fn(n_outputs > 0, (size_t) n_tokens_prev + 1 < n_tokens_all || want, false, drafter ? ubatch.seq_id[0][0] : -1, ubatch.pos[0],
+                state_put(ubatch.seq_id[0][0], ubatch.pos[0], ubatch.token[0], true));
             n_outputs = 1;
         } else {
             want = false;
@@ -2903,7 +2905,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs > 1 ? n_outputs*n_vocab*sizeof(float) : ggml_nbytes(t_logits)); // the MTP head may know a part of the vocabulary
             }
         }
 
@@ -3006,6 +3008,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+        }
+
+        if (cparams.state_rows && !single && res->get_h_nextn()) { // the last rows of the batch, without those that later ones replace
+            ggml_tensor * t = res->get_h_nextn();
+            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+            const int64_t n = state_rows.size();
+            for (int64_t i = std::max<int64_t>(0, (int64_t) n_tokens_all - n - n_tokens_prev); i < ubatch.n_tokens && t->ne[1] == ubatch.n_tokens; ) {
+                float * dst = state_put(ubatch.seq_id[i][0], ubatch.pos[i], ubatch.token ? ubatch.token[i] : -1, false);
+                int64_t k = 1;
+                while (dst && i + k < ubatch.n_tokens && ubatch.seq_id[i + k][0] == 0 && ubatch.pos[i + k] == ubatch.pos[i] + k && ubatch.pos[i + k] % n != 0) {
+                    state_put(0, ubatch.pos[i + k], ubatch.token ? ubatch.token[i + k] : -1, false);
+                    k++;
+                }
+                if (dst) {
+                    ggml_backend_tensor_get_async(backend, t, dst, i*t->nb[1], k*t->nb[1]);
+                }
+                i += k;
+            }
         }
 
         for (uint32_t i = 0; drafter && ubatch.n_tokens > 1 && i < ubatch.n_tokens; i++) {
@@ -3120,6 +3140,73 @@ void llama_context::set_lookahead(llama_seq_id seq_id, const llama_token * token
     ahead_want     = true;
 }
 
+void llama_context::run_lookahead(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens) {
+    if (n_tokens == 0 || max_lookahead() == 0) {
+        return;
+    }
+    if (ahead_pause > 0) {
+        ahead_pause--;
+        return;
+    }
+    ahead_next_seq = seq_id;
+    ahead_launch(seq_id, pos, -1, std::vector<llama_token>(tokens, tokens + n_tokens));
+}
+
+size_t llama_context::get_lookahead(llama_token * tokens) const {
+    for (size_t i = 0; i < ahead.size(); i++) {
+        tokens[i] = ahead[i].token;
+    }
+    return ahead.size();
+}
+
+bool llama_context::set_state_rows(uint32_t n_rows) {
+    state_rows.clear();
+    state_buf.reset();
+    if (n_rows > 0 && buf_output) {
+        state_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(buf_output.get()), (size_t) n_rows*model.hparams.n_embd_out()*sizeof(float)));
+        if (state_buf) {
+            state_rows.assign(n_rows, {});
+        }
+    }
+    const bool on = !state_rows.empty();
+    if (on != cparams.state_rows) {
+        ahead_drop();
+        singles.clear();
+        sched_need_reserve = true;
+        cparams.state_rows = on;
+    }
+    return on || n_rows == 0;
+}
+
+float * llama_context::state_put(llama_seq_id seq, llama_pos pos, llama_token token, bool packed) {
+    if (state_rows.empty() || seq != 0 || pos < 0) {
+        return nullptr;
+    }
+    const size_t i = pos % state_rows.size();
+    state_rows[i] = { pos, token, packed };
+    return (float *) ggml_backend_buffer_get_base(state_buf.get()) + i*model.hparams.n_embd_out();
+}
+
+bool llama_context::get_state_row(llama_pos pos, llama_token * token, float * out) const {
+    if (state_rows.empty() || pos < 0 || state_rows[pos % state_rows.size()].pos != pos) {
+        return false;
+    }
+    const size_t      i = pos % state_rows.size(), n = model.hparams.n_embd_out();
+    const uint32_t *  v = (const uint32_t *) ggml_backend_buffer_get_base(state_buf.get()) + i*n;
+    if (token) {
+        *token = state_rows[i].token;
+    }
+    if (out && !state_rows[i].packed) {
+        memcpy(out, v, n*sizeof(float));
+    } else if (out) {
+        for (size_t k = 0; k + 4 <= n; k += 4, v += 4) {
+            const uint32_t x[4] = { v[0] << 8, (v[1] << 16) | ((v[0] >> 16) & 0xFF00), (v[2] << 24) | ((v[1] >> 8) & 0xFFFF00), v[2] & 0xFFFFFF00 };
+            memcpy(out + k, x, sizeof(x));
+        }
+    }
+    return true;
+}
+
 uint32_t llama_context::max_lookahead() const {
     const bool ok = token_ahead_fn && token_adopt_fn && token_cancel_fn && token_submit_fn && single_token_passes() > 0 && cparams.n_rs_seq == 0 &&
         !cparams.embeddings && !cparams.embeddings_nextn && dynamic_cast<const llama_memory_hybrid_idx *>(memory.get()) != nullptr;
@@ -3203,7 +3290,7 @@ bool llama_context::ahead_run(llama_seq_id seq, llama_pos pos, llama_token token
 
     float * out = (float *) ggml_backend_buffer_get_base(ahead_buf.get()) + (ahead_n++ % n_ahead_buf)*n_vocab;
 
-    token_hint_fn(true, true, true, drafter ? seq : -1, pos);
+    token_hint_fn(true, true, true, drafter ? seq : -1, pos, state_put(seq, pos, token, true));
     const auto n_outputs_cur = n_outputs;
     n_outputs = 1;
     ggml_status status;
@@ -3293,7 +3380,9 @@ void llama_context::ahead_drop(size_t keep) {
     if (ahead.size() <= keep) {
         return;
     }
-    token_cancel_fn(ahead[keep].id);
+    for (size_t i = keep; i < ahead.size(); i++) { // the backend may have lost the first ones
+        token_cancel_fn(ahead[i].id);
+    }
     static_cast<llama_memory_hybrid_idx *>(memory.get())->seq_undo(ahead[keep].seq, ahead[keep].pos);
     ahead.erase(ahead.begin() + keep, ahead.end());
 }
@@ -5533,6 +5622,22 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_set_lookahead(llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens) {
     ctx->set_lookahead(seq_id, tokens, n_tokens);
+}
+
+void llama_run_lookahead(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens) {
+    ctx->run_lookahead(seq_id, pos, tokens, n_tokens);
+}
+
+size_t llama_get_lookahead(const llama_context * ctx, llama_token * tokens) {
+    return ctx->get_lookahead(tokens);
+}
+
+bool llama_set_state_rows(llama_context * ctx, uint32_t n_rows) {
+    return ctx->set_state_rows(n_rows);
+}
+
+bool llama_get_state_row(const llama_context * ctx, llama_pos pos, llama_token * token, float * out) {
+    return ctx->get_state_row(pos, token, out);
 }
 
 uint32_t llama_max_lookahead(const llama_context * ctx) {

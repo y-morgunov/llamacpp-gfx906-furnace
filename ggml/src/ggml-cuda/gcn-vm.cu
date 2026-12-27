@@ -241,6 +241,7 @@ static struct vm_state {
     bool                  more    = false;
     bool                  ahead   = false;
     bool                  refused = false;         // the token ahead was not launched
+    void *                state   = nullptr;       // the residual behind the last layer goes here
     uint64_t              n_ahead = 0;             // number of the last one
     bool                  quiet   = false;         // the last graph was a whole token, it has taken its inputs
     std::deque<vm_flight> run;                     // the tokens that run, as far as we know
@@ -1071,10 +1072,14 @@ static void vm_finish(size_t keep) {
     S.waiting = !S.wait.empty() || !S.run.empty();
 }
 
+static thread_local bool t_aside = false;
+
+void ggml_cuda_vm_aside(bool on) { t_aside = on; }
+
 // the DMA engines read past the caches of the cards, their copies need the real end of the kernels
 void ggml_cuda_vm_settle() {
     vm_state & S = g_vm;
-    if (!S.open) {
+    if (!S.open || t_aside) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1196,6 +1201,7 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
                 how.share = !more;
                 how.ahead = ahead ? ++S.n_ahead : 0;
                 how.tap   = S.chat >= 0;
+                how.state = (uint64_t) S.state;
             }
             q4_launch(Q, how);
             for (const vm_wait & w : W) {
@@ -1280,7 +1286,7 @@ static bool vm_launch_waiting(bool together, void * dst = nullptr) {
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context & ctx, const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy) {
     vm_state & S = g_vm;
     static const bool on = vm_env("GGML_CUDA_VM_DEFER", 1) != 0;
-    if (!on || !S.hot[ctx.device]) {
+    if (!on || !S.hot[ctx.device] || t_aside) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1292,7 +1298,7 @@ bool ggml_cuda_vm_defer(const ggml_backend_cuda_context & ctx, const ggml_tensor
 
 void ggml_cuda_vm_flush(const ggml_backend_cuda_context * ctx, bool ahead) {
     vm_state & S = g_vm;
-    if (!S.waiting) {
+    if (!S.waiting || t_aside) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1330,7 +1336,7 @@ static void vm_submit() {
     }
 }
 
-void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead, int32_t seq, int32_t pos) {
+void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead, int32_t seq, int32_t pos, void * state) {
     std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
     vm_submit(); // the hint is for the next one
     g_vm.want    = logits;
@@ -1338,6 +1344,7 @@ void ggml_cuda_vm_token_hint(bool logits, bool more, bool ahead, int32_t seq, in
     g_vm.ahead   = ahead;
     g_vm.chat    = seq;
     g_vm.pos     = pos;
+    g_vm.state   = state;
     g_vm.refused = false;
 }
 
@@ -1376,6 +1383,19 @@ cudaStream_t ggml_cuda_vm_stream(int device) {
     return vm_init(device) ? g_vm.card[device].stream : nullptr;
 }
 
+bool ggml_cuda_vm_token_done() {
+    std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
+    vm_submit();
+    for (const vm_flight & F : g_vm.run) {
+        for (const ggml_backend_cuda_context * ctx : F.cards) {
+            if (F.ahead == 0 && (int32_t) (__atomic_load_n(g_vm.done + 16*ctx->device, __ATOMIC_ACQUIRE) - F.seq) < 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool ggml_cuda_vm_token_submit() {
     std::lock_guard<std::recursive_mutex> lock(g_vm.mu);
     vm_submit();
@@ -1384,7 +1404,7 @@ bool ggml_cuda_vm_token_submit() {
 
 bool ggml_cuda_vm_get(const ggml_backend_cuda_context & ctx, const ggml_tensor * t, void * dst, size_t offset, size_t size) {
     vm_state & S = g_vm;
-    if ((!S.waiting && S.run_y == 0) || size == 0) {
+    if ((!S.waiting && S.run_y == 0) || size == 0 || t_aside) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1434,7 +1454,7 @@ bool ggml_cuda_vm_token_link(ggml_backend_t backend_src, ggml_backend_t backend_
 
 bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const std::function<void()> & copy) {
     vm_state & S = g_vm;
-    if (!S.waiting) {
+    if (!S.waiting || t_aside) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1452,7 +1472,7 @@ bool ggml_cuda_vm_link(const ggml_tensor * src, const ggml_tensor * dst, const s
 
 bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event) {
     vm_state & S = g_vm;
-    if (!S.waiting) {
+    if (!S.waiting || t_aside) {
         return false;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1473,7 +1493,7 @@ bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event) {
 
 void ggml_cuda_vm_event_use(const void * event) {
     vm_state & S = g_vm;
-    if (!S.waiting) {
+    if (!S.waiting || t_aside) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1621,7 +1641,7 @@ bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context & ctx, ggml_cgraph * c
     static const int  mode  = vm_env("GGML_CUDA_VM", 0);     // number of cards, 1: no exchange
     static const bool chain = vm_env("GGML_CUDA_VM_CHAIN", 1) != 0;
     static int        check = vm_env("GGML_CUDA_VM_CHECK", 0);
-    if (mode <= 0) {
+    if (mode <= 0 || t_aside) {
         return false;
     }
     vm_state & S = g_vm;
@@ -1692,10 +1712,11 @@ void ggml_cuda_vm_free_range(const void *, size_t) {}
 
 void ggml_cuda_vm_flush(const ggml_backend_cuda_context *, bool) {}
 void ggml_cuda_vm_settle() {}
+void ggml_cuda_vm_aside(bool) {}
 bool ggml_cuda_vm_get(const ggml_backend_cuda_context &, const ggml_tensor *, void *, size_t, size_t) { return false; }
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
 bool ggml_cuda_vm_link(const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
-void ggml_cuda_vm_token_hint(bool, bool, bool, int32_t, int32_t) {}
+void ggml_cuda_vm_token_hint(bool, bool, bool, int32_t, int32_t, void *) {}
 cudaStream_t ggml_cuda_vm_stream(int) { return nullptr; }
 void ggml_cuda_vm_moe_set(const ggml_cuda_moe_iface *) {}
 bool ggml_cuda_vm_moe_lookup(ggml_backend_cuda_context &, ggml_tensor *) { return false; }
@@ -1703,6 +1724,7 @@ uint64_t ggml_cuda_vm_token_ahead() { return 0; }
 bool ggml_cuda_vm_token_adopt(uint64_t) { return false; }
 void ggml_cuda_vm_token_cancel(uint64_t) {}
 bool ggml_cuda_vm_token_submit() { return false; }
+bool ggml_cuda_vm_token_done() { return true; }
 bool ggml_cuda_vm_token_link(ggml_backend_t, ggml_backend_t, const ggml_tensor *, ggml_tensor *) { return false; }
 bool ggml_cuda_vm_event_record(ggml_backend_cuda_context &, void *) { return false; }
 void ggml_cuda_vm_event_use(const void *) {}

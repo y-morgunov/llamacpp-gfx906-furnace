@@ -67,6 +67,7 @@ struct q4_how { // kind of a launch
     bool     share = true;                        // all cards compute them
     uint64_t ahead = 0;                           // number of a token that may be taken back
     bool     tap   = false;                       // features for the drafter
+    uint64_t state = 0;                           // host memory for the last residual
     bool     in_place = false;                    // the states stay where they are
 };
 
@@ -561,6 +562,9 @@ static bool q4_can_go_ahead(const std::vector<vm_wait> & W) {
     return q4_make_copies(P);
 }
 
+static bool f5_stop(uint32_t run);
+static void f5_clear();
+
 static bool q4_adopt(uint64_t id) {
     auto & V = g_q4.ahead;
     const auto it = std::find_if(V.begin(), V.end(), [&](const std::pair<uint64_t, int> & a) { return a.first == id; });
@@ -578,15 +582,22 @@ static void q4_cancel(uint64_t id) {
         return;
     }
     const int cell = it->second;
+    bool f5 = false;
     for (auto i = it; i != V.end(); ) {
         if (i->second == cell) {
             int & k = g_q4.loc[cell];
             k = (k + Q4_COPIES - 1) % Q4_COPIES;
+            for (const vm_flight & F : g_vm.run) {
+                f5 = (F.ahead == i->first && f5_stop(F.seq)) || f5;
+            }
             vm_stop(i->first);
             i = V.erase(i);
         } else {
             ++i;
         }
+    }
+    if (f5) {
+        f5_clear();
     }
 }
 
@@ -775,6 +786,7 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & A, 
 }
 
 static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, uint64_t launch, uint32_t tok);
+static struct { uint32_t seq, run; uint32_t stop; bool dirty; } f5_ring[VM_FLIGHTS]; // the last vm5 launch of a place
 
 // the splits of a token; the residual goes from card to card through host memory
 static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {}) {
@@ -809,7 +821,8 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
     }
     const bool   vm5 = !P[0]->F.empty();
     const size_t hop = P[0]->hid*16;
-    uint8_t * const host = g_vm.host + (S.launch % VM_FLIGHTS)*Q4_FLIGHT;
+    const int place = (int) (S.launch % VM_FLIGHTS);
+    uint8_t * const host = g_vm.host + place*Q4_FLIGHT;
     uint8_t * const row = how.tap ? ggml_cuda_draft_row(S.launch) : nullptr;
     if (vm5) {
         f5_feed(P, T, S.launch, S.tok);
@@ -873,6 +886,9 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
             T[i].fin_last = C.fin += Q4_NB*Q4_NT/64;
             T[i].run      = g_vm.run_seq;
         }
+        if (vm5) {
+            f5_ring[place].run = g_vm.run_seq;
+        }
     }
     for (int i = 0; i < n; i++) { // every card starts as soon as it is done with the token before
         const q4_prog & p = *P[i];
@@ -880,9 +896,9 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         A.L     = S.d[p.card] + (size_t) p.slot*Q4_DESC;
         A.x     = (uint64_t) S.x[p.card];
         A.hin   = i > 0 ? (uint64_t) (host + hop*(i - 1)) : 0;
-        A.hout  = i + 1 < n ? (uint64_t) (host + hop*i) : 0;
+        A.hout  = i + 1 < n ? (uint64_t) (host + hop*i) : how.state;
         A.abort = g_vm.abort;
-        A.stop  = g_vm.card[p.card].stop + (how.flag && !vm5 ? A.run % VM_STOPS : VM_STOPS); // the host takes part in vm5 launches to their end
+        A.stop  = g_vm.card[p.card].stop + (how.flag ? A.run % VM_STOPS : VM_STOPS);
         A.prof  = prof ? S.prof[p.card] : nullptr;
         A.gate  = {};
         A.tok0  = S.tok;
