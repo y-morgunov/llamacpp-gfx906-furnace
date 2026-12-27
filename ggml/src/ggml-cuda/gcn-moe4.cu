@@ -8,7 +8,7 @@
 #define M4_PF 8 // lines of a prefetch block
 
 static constexpr size_t M4_SGU = (size_t) M4_FF*(M4_NE/32)*18 + (size_t) M4_FF*(M4_NE/256)*4; // bytes of an expert
-static constexpr size_t M4_SD  = (size_t) M4_NE*(M4_FF/32)*24;
+static constexpr size_t M4_SD  = (size_t) M4_NE*(M4_FF/32)*24, M4_SD8 = (size_t) M4_NE*(M4_FF/32)*34; // down in Q5_1 or Q8_0
 
 static int64_t moe4_max_tiles(const int64_t n_assign) { return n_assign/M4_TN + M4_NEXP; }
 
@@ -163,6 +163,7 @@ struct moe4_weights { // 64 of a row
     float  d[2], m[2];
 };
 
+template <bool MIN>
 static __device__ __forceinline__ float moe4_mac(float acc, const moe4_weights & k, const moe_i16 x, const int dx, const int sx) {
     int i0 = 0, i1 = 0;
 #pragma unroll
@@ -175,8 +176,11 @@ static __device__ __forceinline__ float moe4_mac(float acc, const moe4_weights &
     }
     acc = fmaf(moe4_mul<0>(k.d[0], dx), (float) i0, acc);
     acc = fmaf(moe4_mul<1>(k.d[1], dx), (float) i1, acc);
-    acc = moe4_nmac<0>(acc, k.m[0], sx);
-    return moe4_nmac<1>(acc, k.m[1], sx);
+    if constexpr (MIN) {
+        acc = moe4_nmac<0>(acc, k.m[0], sx);
+        acc = moe4_nmac<1>(acc, k.m[1], sx);
+    }
+    return acc;
 }
 
 // the activations of a tile as one stream, two tokens ahead of the products
@@ -196,6 +200,7 @@ struct moe4_stream {
         pf = moe_gload<int>((moe_gptr) (uintptr_t) xq + vx);
     }
     // back: the stream starts again behind the last pair
+    template <bool MIN>
     __device__ __forceinline__ void step(float (&acc)[M4_TN], const moe4_weights & k, const int n_pairs, const bool back, const moe_sptr x, const moe_sptr s) {
         auto pair = [&](auto I) MOE_INL {
             constexpr int j = 2*decltype(I)::value;
@@ -210,8 +215,8 @@ struct moe4_stream {
                 pf = moe_gload<int>((moe_gptr) (uintptr_t) xq + (size_t) ((M4_PF - 2)*64) + vx);
             }
             __builtin_amdgcn_sched_barrier(0); // or the loads sink below the products
-            acc[j]     = moe4_mac(acc[j],     k, x0, d.x, d.y);
-            acc[j + 1] = moe4_mac(acc[j + 1], k, x1, d.z, d.w);
+            acc[j]     = moe4_mac<MIN>(acc[j],     k, x0, d.x, d.y);
+            acc[j + 1] = moe4_mac<MIN>(acc[j + 1], k, x1, d.z, d.w);
             asm volatile("" : "+v"(acc[j]), "+v"(acc[j + 1])); // or the sums sink below the loop
             x0 = y0; x1 = y1; d = e;
         };
@@ -222,11 +227,13 @@ struct moe4_stream {
 
 // A wave runs 64 weight rows, one per lane, against the tokens of a tile. gate/up: two waves, one per matrix; they swap half of the
 // sums at the end and write the quantized SiLU(gate)*up. down: a wave has 4 x 64 rows one after another
-template <bool DOWN>
+// KIND 0: gate and up, 1: down in Q5_1, 2: down in Q8_0
+template <int KIND>
 static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(128) moe4_gemm(const ggml_cuda_moe4_args) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const auto ka = (const __attribute__((address_space(4))) ggml_cuda_moe4_args *) __builtin_amdgcn_kernarg_segment_ptr();
 #define M4_ARG(f) (*(const volatile __attribute__((address_space(4))) decltype(ggml_cuda_moe4_args::f) *) &ka->f) // SGPRs are scarce in the inner loop
+    constexpr bool DOWN = KIND > 0, Q8 = KIND == 2;
     constexpr int KS    = DOWN ? M4_QK : M4_XK;        // steps of a row
     constexpr int NSTEP = M4_XK;                       // steps of a wave
     constexpr int CH    = DOWN ? 2 : 4;                // steps that share a load of scales
@@ -243,18 +250,27 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     const int      cnt   = tile.z, even = (cnt + 1) & ~1, n_pairs = even >> 1;
     const int      lane  = threadIdx.x & 63, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     const uint32_t row0  = DOWN ? (part*2 + wave)*(NSTEP/KS)*64 : part*64;
-    const moe_gptr w0    = (moe_gptr) (DOWN ? M4_ARG(wd) + tile.x*M4_SD : (wave ? M4_ARG(wu) : M4_ARG(wg)) + tile.x*M4_SGU);
+    const moe_gptr w0    = (moe_gptr) (DOWN ? M4_ARG(wd) + tile.x*(Q8 ? M4_SD8 : M4_SD) : (wave ? M4_ARG(wu) : M4_ARG(wg)) + tile.x*M4_SGU);
     const moe_sptr xb    = (moe_sptr) (uintptr_t) ((DOWN ? M4_ARG(qc) : M4_ARG(xc)) + (size_t) (uint32_t) tile.w*(KS*64));
     const moe_sptr db    = (moe_sptr) (uintptr_t) ((DOWN ? M4_ARG(qs) : M4_ARG(xs)) + (size_t) (uint32_t) tile.w*(KS*8));
 
     // planes: [row][block] 16 bytes of nibbles; Q4_K: scale and minimum in 6 bits, two fp16 for 8 blocks; Q5_1: fifth bits, two fp16
     const uint32_t vq = lane*(uint32_t) NSUB*16, v1 = lane*(uint32_t) NSUB*(DOWN ? 4 : 2), v2 = lane*(uint32_t) (DOWN ? NSUB*4 : NSUB/2);
     constexpr size_t P1 = ROWS*NSUB*16, P2 = P1 + ROWS*NSUB*(DOWN ? 4 : 2);
-    moe_i4   nw[2], ns = {};
+    moe_i4   nw[Q8 ? 4 : 2], ns = {};
     moe_i4   nd = {};
     auto load = [&](const int s) MOE_INL {
         const size_t   r = row0 + s/KS*64;
         const uint32_t k = s%KS;
+        if constexpr (Q8) { // [row][block] 32 values, then the fp16 scales
+            const moe_gptr b = w0 + (r*NSUB*32 + k*64);
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                nw[i] = moe_gload<moe_i4>(b + vq*2 + 16*i);
+            }
+            nd.x = moe_gload<int>(w0 + (ROWS*NSUB*32 + r*NSUB*2 + k*4) + lane*(uint32_t) NSUB*2);
+            return;
+        }
         const moe_gptr b = w0 + (r*NSUB*16 + k*32);
         nw[0] = moe_gload<moe_i4>(b + vq);
         nw[1] = moe_gload<moe_i4>(b + vq + 16);
@@ -282,7 +298,13 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
         moe4_weights k;
         {
             const moe_i4 n0 = nw[0], n1 = nw[1];
-            if (s%CH == 0) {
+            if constexpr (Q8) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    k.w[i] = nw[i];
+                }
+            }
+            if (Q8 || s%CH == 0) {
                 sc = ns;
                 dm = nd;
             }
@@ -291,7 +313,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
             }
             const uint32_t F = 0x0F0F0F0Fu;
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < 4 && !Q8; j++) {
                 k.w[0][j] = n0[j] & F;
                 k.w[1][j] = ((uint32_t) n0[j] >> 4) & F;
                 k.w[2][j] = n1[j] & F;
@@ -299,7 +321,10 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
             }
         }
         const int c = s%CH;
-        if constexpr (DOWN) {
+        if constexpr (Q8) {
+            k.d[0] = moe4_half<0>(dm.x, 1.0f);
+            k.d[1] = moe4_half<1>(dm.x, 1.0f);
+        } else if constexpr (DOWN) {
             const uint32_t h[2] = { (uint32_t) (c ? sc.z : sc.x), (uint32_t) (c ? sc.w : sc.y) }, f[2] = { (uint32_t) (c ? dm.z : dm.x), (uint32_t) (c ? dm.w : dm.y) };
 #pragma unroll
             for (int b = 0; b < 2; b++) {
@@ -318,7 +343,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
             k.d[1] = moe4_half<0>(dm.x, (float) ((v >> 16) & 255));
             k.m[1] = moe4_half<1>(dm.x, (float) (v >> 24));
         }
-        st.step(acc, k, n_pairs, DOWN && s%KS == KS - 1, xb, db);
+        st.template step<!Q8>(acc, k, n_pairs, DOWN && s%KS == KS - 1, xb, db);
 
         if (DOWN && s%KS == KS - 1) {
             moe_sptr ob = (moe_sptr) (uintptr_t) (M4_ARG(order) + first);
@@ -372,7 +397,7 @@ size_t ggml_cuda_moe4_scratch(const int64_t n) {
     return (size_t) ns*(M4_XK + M4_QK)*72 + 4*256 + GGML_PAD(nt*sizeof(moe4_tile), 256) + GGML_PAD(n*sizeof(uint32_t), 256) + GGML_PAD(n*2*sizeof(uint32_t), 256);
 }
 
-void ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream) {
+void ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream, const bool down_q8) {
     const int64_t n = (int64_t) a.T*a.n_used, nt = moe4_max_tiles(n), ns = n + nt + 8;
     char * p = (char *) scratch;
     auto place = [&](const size_t size) { char * r = p; p += GGML_PAD(size, 256); return r; };
@@ -386,8 +411,13 @@ void ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stre
     a.qs      = p;
     moe4_route<<<1, M4_NEXP, 0, stream>>>(a);
     moe4_quant_scatter<<<dim3(a.T, M4_XK/4), 256, 0, stream>>>(a);
-    moe4_gemm<false><<<nt*(M4_FF/64), 128, 0, stream>>>(a);
-    moe4_gemm<true><<<nt*(M4_NE/64/(M4_XK/M4_QK)/2), 128, 0, stream>>>(a);
+    moe4_gemm<0><<<nt*(M4_FF/64), 128, 0, stream>>>(a);
+    const int64_t nd = nt*(M4_NE/64/(M4_XK/M4_QK)/2);
+    if (down_q8) {
+        moe4_gemm<2><<<nd, 128, 0, stream>>>(a);
+    } else {
+        moe4_gemm<1><<<nd, 128, 0, stream>>>(a);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -487,7 +517,8 @@ int ggml_cuda_try_moe4_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
             w->ne[0] == k && w->ne[1] == r && (slots || w->ne[2] == M4_NEXP) && w->ne[3] == 1;
     };
     const int64_t T = ids->ne[1], U = ids->ne[0];
-    if (!weight(gate->src[0], GGML_TYPE_Q4_K, M4_NE, M4_FF) || !weight(up->src[0], GGML_TYPE_Q4_K, M4_NE, M4_FF) || !weight(down->src[0], GGML_TYPE_Q5_1, M4_FF, M4_NE) ||
+    const bool q8 = down->src[0]->type == GGML_TYPE_Q8_0;
+    if (!weight(gate->src[0], GGML_TYPE_Q4_K, M4_NE, M4_FF) || !weight(up->src[0], GGML_TYPE_Q4_K, M4_NE, M4_FF) || !weight(down->src[0], q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q5_1, M4_FF, M4_NE) ||
             (slots && (ggml_nelements(slots) != M4_NEXP || slots->type != GGML_TYPE_I32)) ||
             x->type != GGML_TYPE_F32 || x->ne[1] != 1 || x->ne[2] != T || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
             ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || U > 64 || T*U > (1 << 20) ||
@@ -508,7 +539,7 @@ int ggml_cuda_try_moe4_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     a.out     = (float *) down->data; // may lie over x or ids: both are read before the first write
     ggml_cuda_pool_alloc<char> scratch(ctx.pool());
     char * p = scratch.alloc(ggml_cuda_moe4_scratch(T*U) + 256);
-    ggml_cuda_moe4_ffn(a, (void *) GGML_PAD((uintptr_t) p, 256), ctx.stream());
+    ggml_cuda_moe4_ffn(a, (void *) GGML_PAD((uintptr_t) p, 256), ctx.stream(), q8);
     return 4;
 #else
     GGML_UNUSED(ctx); GGML_UNUSED(cgraph); GGML_UNUSED(i);

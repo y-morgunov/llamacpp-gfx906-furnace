@@ -5229,10 +5229,9 @@ char * ggml_cuda_gq_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor *
         return nullptr;
     }
     ggml_cuda_repack_route_cache & rc = ctx.repack_rc;
-    auto & e = rc.gqc[rc.gqc_next];
-    rc.gqc_next = (rc.gqc_next + 1) % ggml_cuda_repack_route_cache::N_GQ;
-    e.gen = 0;
     const int64_t cols = t->ne[1]*t->ne[2]*t->ne[3];
+    auto & e = rc.pick(rc.gqc, 2, ggml_cuda_gq_x_size(t->ne[0], cols));
+    e.gen = 0;
     repack_rc_reserve(ctx, rc, (void **) &e.buf, &e.cap, ggml_cuda_gq_x_size(t->ne[0], cols), false);
     e.gen      = ctx.graph_gen;
     e.data     = t->data;
@@ -6007,12 +6006,11 @@ void * ggml_cuda_repack_xq_emit_target(ggml_backend_cuda_context & ctx, const gg
         return nullptr;
     }
     ggml_cuda_repack_route_cache & rc = ctx.repack_rc;
-    auto & e = rc.xqc[rc.xqc_next];
-    rc.xqc_next = (rc.xqc_next + 1) % ggml_cuda_repack_route_cache::N_XQ;
-    e.gen = 0;
     const int64_t id_stride = id_x != nullptr ? GGML_PAD(id_x->ne[0], MATRIX_ROW_PADDING) / QK8_1 : 0;
     const size_t bytes = id_x != nullptr ? (size_t) id_x->ne[2] * id_x->ne[1] * id_stride * sizeof(block_q8_1)
                                          : ggml_nelements(t) / QK8_1 * sizeof(block_q8_1);
+    auto & e = rc.pick(rc.xqc, 4, bytes);
+    e.gen = 0;
     if (!repack_rc_reserve(ctx, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
         return nullptr;
     }
@@ -6067,8 +6065,7 @@ static const block_q8_1 * repack_quantize_x(ggml_backend_cuda_context & ctx, con
             return (const block_q8_1 *) e.buf;
         }
     }
-    auto & e = rc.xqc[rc.xqc_next];
-    rc.xqc_next = (rc.xqc_next + 1) % ggml_cuda_repack_route_cache::N_XQ;
+    auto & e = rc.pick(rc.xqc, 4, bytes);
     e.gen = 0;
     if (!repack_rc_reserve(ctx, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
         char * p = fallback.alloc(bytes);

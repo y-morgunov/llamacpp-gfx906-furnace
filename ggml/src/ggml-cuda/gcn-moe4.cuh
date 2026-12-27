@@ -1,7 +1,7 @@
 #pragma once
 #include "common.cuh"
 
-// Prompt batches of an expert FFN (gate, up, SiLU, down) for gfx906 with gate and up in Q4_K, down in Q5_1, both repacked.
+// Prompt batches of an expert FFN (gate, up, SiLU, down) for gfx906 with gate and up in Q4_K, down in Q5_1 or Q8_0, repacked.
 // A pass over the weights of an expert serves up to 64 of its tokens. All weights are d*q - m with q >= 0 for blocks of 32,
 // so the sums of the activations of a block go along with their scale.
 #define M4_NE   2560
@@ -33,6 +33,6 @@ struct ggml_cuda_moe4_args {
 };
 
 size_t ggml_cuda_moe4_scratch(int64_t n_assign);
-void   ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream);
+void   ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream, bool down_q8 = false);
 int    ggml_cuda_try_moe4_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 bool   ggml_cuda_moe4_reduce(const float * experts, const float * weights, float * dst, int64_t n_embd, int64_t n_tokens, int n_used, cudaStream_t stream);

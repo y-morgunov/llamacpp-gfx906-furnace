@@ -9896,6 +9896,28 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             hash_node(cgraph->n_nodes - 1);
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
+        if (gfxprof::enabled()) {
+            static double before[GGML_CUDA_MAX_DEVICES] = {};
+            static std::map<std::string, double> ops;
+            const int d = cuda_ctx->device;
+            if (gfxprof::g_dev[d] - before[d] > 30) {
+                std::string top;
+                std::lock_guard<std::mutex> lk(gfxprof::g_mtx);
+                std::vector<std::pair<double, std::string>> v;
+                for (const auto & [k, x] : gfxprof::g_acc) {
+                    v.push_back({ x.ms - ops[k], k });
+                    ops[k] = x.ms;
+                }
+                std::sort(v.rbegin(), v.rend());
+                char b[128];
+                for (size_t k = 0; k < std::min<size_t>(v.size(), 4); k++) {
+                    snprintf(b, sizeof(b), " | %s %.0f", v[k].second.c_str(), v[k].first);
+                    top += b;
+                }
+                fprintf(stderr, "GFXUB %d %.0f ms%s\n", d, gfxprof::g_dev[d] - before[d], top.c_str());
+            }
+            before[d] = gfxprof::g_dev[d];
+        }
         // every conv_store deferred to a later conv (ggml_cuda_defer_conv_store) ran with it
         GGML_ASSERT(cuda_ctx->conv_store_pending.empty());
 

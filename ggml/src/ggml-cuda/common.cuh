@@ -1580,6 +1580,7 @@ struct ggml_cuda_repack_route_cache {
     // decode activation cache: q8_1 copies of recently quantized src1, reused while
     // no node has written their range (ggml_cuda_repack_xq_invalidate)
     struct xq_entry {
+        uint64_t     used = 0; // see pick()
         uint64_t     gen  = 0;
         const void * data = nullptr;
         int64_t      ne[4] = {};
@@ -1594,10 +1595,32 @@ struct ggml_cuda_repack_route_cache {
     };
     static constexpr int N_XQ = 8;
     xq_entry xqc[N_XQ];
-    int      xqc_next = 0;
+    uint64_t tick = 0;
+
+    // an entry for bytes: of those that were not used for the longest time the one that fits best. In turn all of them would grow
+    // to the largest size, and growing drains the device
+    template <typename E, int N> E & pick(E (&v)[N], const int keep, const size_t bytes) {
+        E * best = nullptr;
+        for (E & e : v) {
+            int newer = 0;
+            for (const E & o : v) {
+                newer += o.used > e.used;
+            }
+            if (e.used != 0 && newer < keep) {
+                continue;
+            }
+            const bool fits = e.cap >= bytes, best_fits = best != nullptr && best->cap >= bytes;
+            if (best == nullptr || (fits && (!best_fits || e.cap < best->cap)) || (!fits && !best_fits && e.cap > best->cap)) {
+                best = &e;
+            }
+        }
+        best->used = ++tick;
+        return *best;
+    }
 
     // activations of prompt batches in the format of gcn-gemm.cu
     struct gq_entry {
+        uint64_t     used = 0;
         uint64_t     gen  = 0;
         const void * data = nullptr;
         int64_t      k = 0, cols = 0;
@@ -1609,7 +1632,6 @@ struct ggml_cuda_repack_route_cache {
     };
     static constexpr int N_GQ = 4;
     gq_entry   gqc[N_GQ];
-    int        gqc_next = 0;
     std::shared_ptr<void> gq_state; // of repack-gcn.cu
 
     std::vector<void *> retired;
