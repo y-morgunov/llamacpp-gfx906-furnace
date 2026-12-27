@@ -121,7 +121,8 @@ static __global__ void __launch_bounds__(256) gq_quant(const float * v, const in
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             const uint32_t j = u*512 + i*64 + lane;
-            t[i] = a.K >= 2048 ? GQ_U(u*512/Q) : j/Q;
+            // a unit can have the end of one token and the start of the next one (K = 2560)
+            t[i] = a.K % 2048 == 0 ? GQ_U(u*512/Q) : a.K % 256 == 0 ? GQ_U((u*512 + i*64)/Q) : j/Q;
             const uint32_t c = j - t[i]*Q;
             b[i] = c >> 3;
             const gq_f4 zero = {};
