@@ -229,6 +229,13 @@ struct moe_cache_lru {
                 res_score = score;
             }
         }
+        if (res < 0 && min_cached > 0) { // every other layer is at its least
+            moe_cache_lru & self = const_cast<moe_cache_lru &>(*this);
+            const int32_t least = min_cached;
+            self.min_cached = 0;
+            res = victim(il);
+            self.min_cached = least;
+        }
         if (res < 0) {
             GGML_ABORT("no MoE cache victim");
         }
