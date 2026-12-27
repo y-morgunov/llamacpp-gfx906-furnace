@@ -60,6 +60,12 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
     qwen4exp_require_nonzero(ml, LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
     ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n_layer_all, false);
+    // some files have 0 for the MTP block although it has the tensors of the indexer
+    for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all && il > 0; ++il) {
+        if (hparams.dsv4_compress_ratios[il] == 0) {
+            hparams.dsv4_compress_ratios[il] = *std::max_element(hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer());
+        }
+    }
 
     // QSA pools the indexer keys of blocks of compress_ratio cells, one block size for the whole model
     hparams.indexer_kpool = 0;
