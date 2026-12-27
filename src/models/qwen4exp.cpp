@@ -831,7 +831,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
-static constexpr int64_t QSA_PART = 512; // tokens of a mask: it has a row of n_kv for each of them
+static constexpr int64_t QSA_PART = 512; // up to so many tokens of a mask: it has a row of n_kv for each of them
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
@@ -1048,11 +1048,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    if (sel == nullptr) { // parts of 512 tokens
+    if (sel == nullptr) { // in parts
         GGML_ASSERT(n_stream == 1);
         std::vector<ggml_tensor *> v_out;
-        for (int64_t t = 0; t < n_tokens; t += QSA_PART) {
-            const int64_t nt = std::min(QSA_PART, n_tokens - t);
+        const int64_t part = llm_graph_part_size(n_tokens, QSA_PART, cparams.n_ubatch);
+        for (int64_t t = 0; t < n_tokens; t += part) {
+            const int64_t nt = std::min(part, n_tokens - t);
             ggml_tensor * m  = build_qsa_sel_part(inp_kpool, parts[0], parts[1], t, nt, il);
             m = ggml_reshape_4d(ctx0, m, m->ne[0], m->ne[1], 1, 1);
             ggml_tensor * qp = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t*q->nb[2]);

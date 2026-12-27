@@ -1111,6 +1111,13 @@ struct llm_graph_amax_src1 {
 
 int64_t llm_graph_moe_part();
 
+// size of the parts of a batch, as many as a full one has: a graph with another number of nodes would be allocated anew,
+// and that drains the pipeline of the devices
+static inline int64_t llm_graph_part_size(int64_t n_tokens, int64_t part, int64_t n_ubatch) {
+    const int64_t n = (n_ubatch + part - 1)/part;
+    return n <= 1 ? part : (n_tokens + n - 1)/n;
+}
+
 struct llm_graph_context {
     const llama_model & model;
 

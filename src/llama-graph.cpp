@@ -2635,9 +2635,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts of a large batch in parts: the outputs of the single experts take 40*n_embd*n_expert_used bytes for ten tokens
     const int64_t n_part = llm_graph_moe_part();
-    if (n_part > 0 && n_tokens > n_part && !weight_before_ffn && !post_exp_norm && !down_exps_b && loras->empty() &&
+    if (n_part > 0 && n_tokens > std::min<int64_t>(n_part, 512) && cparams.n_ubatch > n_part && !weight_before_ffn && !post_exp_norm && !down_exps_b && loras->empty() &&
             cache.slots_miss == nullptr && cache.cpu_ids == nullptr) {
-        return build_moe_parts(cur, { up_exps, gate_exps, down_exps, gate_up_exps }, selected_experts, cache, weights, type_op, n_part, il);
+        return build_moe_parts(cur, { up_exps, gate_exps, down_exps, gate_up_exps }, selected_experts, cache, weights, type_op,
+                llm_graph_part_size(n_tokens, n_part, cparams.n_ubatch), il);
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
