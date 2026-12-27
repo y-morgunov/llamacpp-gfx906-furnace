@@ -1,4 +1,5 @@
 #include "gcn-moe4.cuh"
+#include "gcn-spread.cuh"
 #include "gcn-q8.cuh"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -40,6 +41,10 @@ static __global__ void __launch_bounds__(M4_NEXP) moe4_route(const ggml_cuda_moe
         atomicAdd(&cnt[expert(i)], 1u);
     }
     __syncthreads();
+    if (a.slot_of && a.slot_of[t] < 0) { // on another card
+        cnt[t] = 0;
+    }
+    __syncthreads();
     // np tiles, rem of them with sz + 1 tokens and then those with sz; hist[64 - size]
     const uint32_t c = cnt[t], np = (c + M4_TN - 1)/M4_TN, sz = np ? c/np : 0, rem = c - sz*np;
     uint32_t o = scan(c);
@@ -64,6 +69,10 @@ static __global__ void __launch_bounds__(M4_NEXP) moe4_route(const ggml_cuda_moe
     __syncthreads();
     for (int i = t; i < A; i += M4_NEXP) {
         const int      e = expert(i);
+        if (cnt[e] == 0) {
+            a.loc[i*2] = ~0u;
+            continue;
+        }
         const uint32_t k = atomicAdd(&nxt[e], 1u), ce = cnt[e], ne = (ce + M4_TN - 1)/M4_TN, se = ce/ne, re = ce - se*ne, big = re*(se + 1);
         const bool     b = k < big;
         const uint32_t n = b ? se + 1 : se, r0 = b ? k : k - big, q0 = r0/n, q = b ? q0 : re + q0, r = r0 - q0*n, start = k - r;
@@ -105,6 +114,7 @@ static __device__ __forceinline__ uint32_t moe4_quant64(const float v, uint32_t 
 #endif
 
 // quantize the activations and copy them to the places of their experts
+template <bool SKIP>
 static __global__ void __launch_bounds__(256) moe4_quant_scatter(const ggml_cuda_moe4_args a) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const int t = blockIdx.x, lane = threadIdx.x & 63, step = blockIdx.y*4 + __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
@@ -115,10 +125,13 @@ static __global__ void __launch_bounds__(256) moe4_quant_scatter(const ggml_cuda
         const uint32_t   r = l[1];
         return (size_t) l[0]*M4_XK + step*(r >> 8) + (r & 255);
     };
+    auto here = [&](const int i) MOE_INL { return !SKIP || a.loc[(size_t) (t*a.n_used + i)*2] != ~0u; };
     for (int i = lane & 3; i < a.n_used; i += 4) {
-        *(uint32_t *) (a.xc + line(i)*64 + (lane & ~3)) = w;
+        if (here(i)) {
+            *(uint32_t *) (a.xc + line(i)*64 + (lane & ~3)) = w;
+        }
     }
-    if (lane < a.n_used) {
+    if (lane < a.n_used && here(lane)) {
         *(uint2 *) (a.xs + line(lane)*8) = make_uint2(dd, ss);
     }
 #else
@@ -397,7 +410,7 @@ size_t ggml_cuda_moe4_scratch(const int64_t n) {
     return (size_t) ns*(M4_XK + M4_QK)*72 + 4*256 + GGML_PAD(nt*sizeof(moe4_tile), 256) + GGML_PAD(n*sizeof(uint32_t), 256) + GGML_PAD(n*2*sizeof(uint32_t), 256);
 }
 
-void ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream, const bool down_q8) {
+void ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream, const bool down_q8, const bool skip) {
     const int64_t n = (int64_t) a.T*a.n_used, nt = moe4_max_tiles(n), ns = n + nt + 8;
     char * p = (char *) scratch;
     auto place = [&](const size_t size) { char * r = p; p += GGML_PAD(size, 256); return r; };
@@ -410,7 +423,11 @@ void ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stre
     a.xs      = place((size_t) ns*M4_XK*8);
     a.qs      = p;
     moe4_route<<<1, M4_NEXP, 0, stream>>>(a);
-    moe4_quant_scatter<<<dim3(a.T, M4_XK/4), 256, 0, stream>>>(a);
+    if (skip) {
+        moe4_quant_scatter<true><<<dim3(a.T, M4_XK/4), 256, 0, stream>>>(a);
+    } else {
+        moe4_quant_scatter<false><<<dim3(a.T, M4_XK/4), 256, 0, stream>>>(a);
+    }
     moe4_gemm<0><<<nt*(M4_FF/64), 128, 0, stream>>>(a);
     const int64_t nd = nt*(M4_NE/64/(M4_XK/M4_QK)/2);
     if (down_q8) {
@@ -482,7 +499,7 @@ static int moe4_no(const int why) {
 }
 
 // MUL_MAT_ID (gate, up) -> GLU -> MUL_MAT_ID (down) at node i; returns the number of nodes done
-int ggml_cuda_try_moe4_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+static int moe4_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
 #ifdef GGML_USE_HIP
     static const bool off = getenv("GGML_CUDA_NO_MOE4_FFN") != nullptr;
     const ggml_tensor * m = cgraph->nodes[i];
@@ -539,10 +556,21 @@ int ggml_cuda_try_moe4_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     a.out     = (float *) down->data; // may lie over x or ids: both are read before the first write
     ggml_cuda_pool_alloc<char> scratch(ctx.pool());
     char * p = scratch.alloc(ggml_cuda_moe4_scratch(T*U) + 256);
-    ggml_cuda_moe4_ffn(a, (void *) GGML_PAD((uintptr_t) p, 256), ctx.stream(), q8);
+    const auto * parts = slots ? ggml_cuda_spread_find(slots->data) : nullptr;
+    if (parts) {
+        ggml_cuda_spread_start(ctx, a, *parts);
+    }
+    ggml_cuda_moe4_ffn(a, (void *) GGML_PAD((uintptr_t) p, 256), ctx.stream(), q8, parts != nullptr);
     return 4;
 #else
     GGML_UNUSED(ctx); GGML_UNUSED(cgraph); GGML_UNUSED(i);
     return 0;
 #endif
+}
+
+int ggml_cuda_try_moe4_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    const int n = moe4_try(ctx, cgraph, i);
+    const ggml_tensor * slots = cgraph->nodes[i]->src[3];
+    GGML_ASSERT((n > 0 || slots == nullptr || ggml_cuda_spread_find(slots->data) == nullptr) && "experts on several cards need the fused kernels");
+    return n;
 }

@@ -77,6 +77,10 @@ public:
     // on: only graphs of single tokens run from now on, the compute buffer of the others may hold experts
     void set_single(bool on);
 
+    // n_tokens > 0: the next graph is a prompt of one or two passes, the cards take turns. Those next to the memory with the experts of
+    // a layer share the missing ones then, if the compute buffers of the allocated graph have room for it
+    void set_spread(ggml_backend_sched_t sched, int64_t n_tokens);
+
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 

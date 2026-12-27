@@ -33,6 +33,7 @@ struct ggml_cuda_moe4_args {
 };
 
 size_t ggml_cuda_moe4_scratch(int64_t n_assign);
-void   ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream, bool down_q8 = false);
+// skip: experts with a negative place are left out, so are their outputs
+void   ggml_cuda_moe4_ffn(ggml_cuda_moe4_args a, void * scratch, cudaStream_t stream, bool down_q8 = false, bool skip = false);
 int    ggml_cuda_try_moe4_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 bool   ggml_cuda_moe4_reduce(const float * experts, const float * weights, float * dst, int64_t n_embd, int64_t n_tokens, int n_used, cudaStream_t stream);

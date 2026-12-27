@@ -470,6 +470,8 @@ private:
     static constexpr size_t n_ahead_max = 3;
     static constexpr size_t n_ahead_buf = 8;
 
+    uint32_t n_tokens_pass = 0; // tokens of the batch that is decoded
+
     std::deque<ahead_pass>           ahead;
     std::vector<llama_token>         ahead_next;           // wanted with the next decode
     llama_seq_id                     ahead_next_seq = -1;

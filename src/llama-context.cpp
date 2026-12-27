@@ -673,6 +673,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (!ahead.empty()) {
+        ahead_drop(0); // launches that wait for the threads of the MoE cache
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -2215,6 +2218,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     static const uint32_t async_min = getenv("LLAMA_ASYNC_INPUT_MIN_TOKENS") ? (uint32_t) atoi(getenv("LLAMA_ASYNC_INPUT_MIN_TOKENS")) : 64;
     ggml_backend_sched_set_input_async(sched.get(), cparams.pipeline_parallel && ubatch.n_tokens >= async_min);
 
+    if (moe_cache) {
+        moe_cache->set_spread(sched.get(), ubatch.n_tokens == n_tokens_pass ? ubatch.n_tokens : 0);
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -2713,6 +2720,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         n_ubatch = (n_tokens_all + k - 1)/k;
     }
+
+    n_tokens_pass = n_tokens_all;
 
     while (true) {
         mctx = memory->init_batch(*balloc, n_ubatch, embd_all);

@@ -31,6 +31,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/gcn-spread.cuh"
 #include "ggml-cuda/gcn-vm.cuh"
 #include "ggml-cuda/gcn-df.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -11798,6 +11799,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_set_raw_side") == 0) {
         return (void *) ggml_backend_cuda_set_raw_side;
+    }
+    if (strcmp(name, "ggml_backend_moe_spread") == 0) {
+        return (void *) ggml_backend_cuda_moe_spread;
+    }
+    if (strcmp(name, "ggml_backend_moe_area") == 0) {
+        return (void *) ggml_backend_cuda_moe_area;
     }
     if (strcmp(name, "ggml_backend_side_event") == 0) {
         return (void *) ggml_backend_cuda_side_event;

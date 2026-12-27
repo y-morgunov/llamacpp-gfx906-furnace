@@ -378,6 +378,8 @@ extern "C" {
     GGML_API int64_t              ggml_backend_sched_get_n_realloc(ggml_backend_sched_t sched);
     // copy graph inputs to the devices asynchronously from pinned staging (default: off)
     GGML_API void                 ggml_backend_sched_set_input_async(ggml_backend_sched_t sched, bool enable);
+    // the part of the compute buffer of the backend that only the kernels of its splits use, in their order: no copies of split inputs
+    GGML_API bool                 ggml_backend_sched_get_spare(ggml_backend_sched_t sched, ggml_backend_t backend, void ** ptr, size_t * size);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);

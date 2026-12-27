@@ -3437,6 +3437,36 @@ int64_t ggml_backend_sched_get_n_realloc(ggml_backend_sched_t sched) {
     return sched->n_realloc;
 }
 
+bool ggml_backend_sched_get_spare(ggml_backend_sched_t sched, ggml_backend_t backend, void ** ptr, size_t * size) {
+    const int id = ggml_backend_sched_backend_id(sched, backend);
+    ggml_backend_buffer_t buf = NULL;
+    char * top = NULL;
+    for (int i = 0; i < sched->n_splits; i++) {
+        const struct ggml_backend_sched_split * split = &sched->splits[i];
+        for (int k = 0; k < split->n_inputs && split->backend_id == id; k++) {
+            for (int c = 0; c < sched->n_copies; c++) {
+                const struct ggml_tensor * t = tensor_copy(split->inputs[k], id, c);
+                ggml_backend_buffer_t b = t == NULL ? NULL : t->view_src ? t->view_src->buffer : t->buffer;
+                if (b == NULL) {
+                    continue;
+                }
+                if (buf != NULL && b != buf) {
+                    return false;
+                }
+                buf = b;
+                top = std::max(top, (char *) t->data + ggml_nbytes(t));
+            }
+        }
+    }
+    if (buf == NULL) {
+        return false;
+    }
+    char * end = (char *) ggml_backend_buffer_get_base(buf) + ggml_backend_buffer_get_size(buf);
+    *ptr  = top;
+    *size = end > top ? end - top : 0;
+    return true;
+}
+
 void ggml_backend_sched_set_input_async(ggml_backend_sched_t sched, bool enable) {
     GGML_ASSERT(sched);
     sched->input_async_req = enable;

@@ -54,6 +54,13 @@ struct ggml_cuda_moe_layer {
     const uint32_t * stop;  // *stop >= seq: nobody needs the launch any more, its requests may never come
 };
 
+// a card that computes a part of the missing experts of a layer for the card of the layer, in prompts
+struct ggml_cuda_moe_part {
+    ggml_backend_t  backend;
+    const void *    bank[3]; // its experts: gate, up, down
+    const int32_t * places;  // expert -> place there, -1: not on this card. Stays as it is while the kernels run
+};
+
 struct ggml_cuda_moe_iface {
     void * ctx;
     // the regular kernels have come to the lookup, they need all experts of src[1] on the card

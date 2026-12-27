@@ -1,4 +1,5 @@
 #include "gcn-moe4.cuh"
+#include "gcn-spread.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "gcn-moe.cuh"
 
@@ -84,6 +85,9 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
     cudaStream_t  stream        = ctx.stream();
 
+    if (expert_scale == nullptr && ggml_cuda_spread_finish(ctx, experts->data, (const float *) weights->data, (float *) dst->data, n_tokens)) {
+        return;
+    }
     if (scale_ids) {
         GGML_ASSERT(expert_scale && scale_ids->type == GGML_TYPE_I32 && scale_ids->nb[0] == sizeof(int32_t));
         GGML_ASSERT(scale_ids->ne[0] == n_expert_used && scale_ids->ne[1] == n_tokens && experts->ne[3] == 1);
