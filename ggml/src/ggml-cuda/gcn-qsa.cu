@@ -513,7 +513,7 @@ int ggml_cuda_try_qsa(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
             return 0;
         }
     }
-    if (Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->ne[1] != T || Q->ne[2] != 16 || Q->ne[3] != 1 || Q->nb[0] != 4 || Q->nb[1] % 16 != 0 || Q->nb[2] % 16 != 0 ||
+    if (Q->type != GGML_TYPE_F32 || Q->ne[0] != 256 || Q->ne[1] != T || (Q->ne[2] != 16 && Q->ne[2] != 24) || Q->ne[3] != 1 || Q->nb[0] != 4 || Q->nb[1] % 16 != 0 || Q->nb[2] % 16 != 0 ||
             fa->src[4] != nullptr || fa->src[5] != nullptr || ggml_flash_attn_ext_has_indexed_bias(fa) || !ggml_is_contiguous(fa) ||
             ggml_get_op_params_f32(fa, 1) != 0.0f || ggml_get_op_params_f32(fa, 2) != 0.0f) {
         return 0;
@@ -536,6 +536,7 @@ int ggml_cuda_try_qsa(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     a.tail  = (const int32_t *) tail->data;
     a.T     = s.T;
     a.q     = (const char *) Q->data;
+    a.nh    = Q->ne[2];
     a.sqt   = Q->nb[1];
     a.sqh   = Q->nb[2];
     a.k     = (const char *) K->data;

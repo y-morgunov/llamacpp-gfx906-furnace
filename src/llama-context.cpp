@@ -3788,6 +3788,53 @@ ggml_cgraph * llama_context::graph_reserve(
         return nullptr;
     }
 
+    // LLAMA_GRAPH_PEAK=1: the tensors that are alive when a backend needs the most memory
+    if (getenv("LLAMA_GRAPH_PEAK")) {
+        std::map<const ggml_tensor *, int> last;
+        std::map<const ggml_tensor *, int> born;
+        const int n = ggml_graph_n_nodes(gf);
+        auto root = [](const ggml_tensor * t) { while (t->view_src) { t = t->view_src; } return t; };
+        for (int k = 0; k < n; ++k) {
+            const ggml_tensor * t = ggml_graph_node(gf, k);
+            if (!t->view_src) {
+                born[t] = k;
+                last[t] = k;
+            }
+            for (const ggml_tensor * q : t->src) {
+                if (q && born.count(root(q))) {
+                    last[root(q)] = k;
+                }
+            }
+        }
+        std::map<std::string, std::vector<int64_t>> use;
+        for (const auto & [t, k] : born) {
+            ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(t));
+            auto & v = use[b ? ggml_backend_name(b) : "?"];
+            v.resize(n + 1);
+            v[k] += ggml_nbytes(t);
+            v[last[t] + 1] -= ggml_nbytes(t);
+        }
+        for (auto & [name, v] : use) {
+            int64_t cur = 0, best = 0;
+            int at = 0;
+            for (int k = 0; k < n; ++k) {
+                cur += v[k];
+                if (cur > best) {
+                    best = cur;
+                    at = k;
+                }
+            }
+            fprintf(stderr, "PEAK %s tokens %u: %.0f MiB at %s %s\n", name.c_str(), n_tokens, best/1048576.0, ggml_op_name(ggml_graph_node(gf, at)->op), ggml_graph_node(gf, at)->name);
+            for (const auto & [t, k] : born) {
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(t));
+                if (name == (b ? ggml_backend_name(b) : "?") && k <= at && last[t] >= at && ggml_nbytes(t) > (8u << 20)) {
+                    fprintf(stderr, "PEAK   %.0f MiB %s %s [%lld,%lld,%lld,%lld] %s -> %s\n", ggml_nbytes(t)/1048576.0, ggml_op_name(t->op), t->name,
+                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_type_name(t->type), ggml_graph_node(gf, last[t])->name);
+                }
+            }
+        }
+    }
+
     return gf;
 }
 
