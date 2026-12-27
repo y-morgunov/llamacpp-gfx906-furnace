@@ -4467,6 +4467,7 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
     if (!ggml_cuda_copy_stream(ctx_src, ctx_src->copy_out) || !ggml_cuda_copy_stream(ctx_dst, ctx_dst->copy_in)) {
         return false;
     }
+    const bool direct = nbytes > (size_t) 32 << 20; // no room for snapshots of large batches, and their kernels take far longer than the copy
     int  & next = ctx_src->piped_next[ctx_dst->device];
     auto & st   = ctx_src->piped[ctx_dst->device][next];
     ggml_cuda_set_device(ctx_src->device);
@@ -4476,18 +4477,25 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
             st.used = false;
         }
         if (st.size > 0) {
-            CUDA_CHECK(cudaFree(st.snap));
+            if (st.snap) {
+                CUDA_CHECK(cudaFree(st.snap));
+                st.snap = nullptr;
+            }
             CUDA_CHECK(cudaFreeHost(st.host));
             st.size = 0;
         }
         const size_t size = GGML_PAD(nbytes, (size_t) 1 << 20);
-        if (cudaMalloc(&st.snap, size) != cudaSuccess) {
+        if (!direct && cudaMalloc(&st.snap, size) != cudaSuccess) {
             (void) cudaGetLastError();
+            st.snap = nullptr;
             return false;
         }
         if (cudaHostAlloc(&st.host, size, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
-            CUDA_CHECK(cudaFree(st.snap));
+            if (st.snap) {
+                CUDA_CHECK(cudaFree(st.snap));
+                st.snap = nullptr;
+            }
             return false;
         }
         st.size = size;
@@ -4505,11 +4513,16 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
 
     if (st.used) {
         CUDA_CHECK(cudaStreamWaitEvent(ctx_src->stream(), st.d2h_done[NP - 1], 0));
-        CUDA_CHECK(cudaStreamWaitEvent(ctx_src->copy_out, st.h2d_done, 0));
+        CUDA_CHECK(cudaStreamWaitEvent(st.snap ? ctx_src->copy_out : ctx_src->stream(), st.h2d_done, 0));
     }
-    CUDA_CHECK(cudaMemcpyAsync(st.snap, src_ptr, nbytes, cudaMemcpyDeviceToDevice, ctx_src->stream()));
-    CUDA_CHECK(cudaEventRecord(st.snap_done, ctx_src->stream()));
-    CUDA_CHECK(cudaStreamWaitEvent(ctx_src->copy_out, st.snap_done, 0));
+    const cudaStream_t out = st.snap ? ctx_src->copy_out : ctx_src->stream();
+    const void * from = src_ptr;
+    if (st.snap) {
+        CUDA_CHECK(cudaMemcpyAsync(st.snap, src_ptr, nbytes, cudaMemcpyDeviceToDevice, ctx_src->stream()));
+        CUDA_CHECK(cudaEventRecord(st.snap_done, ctx_src->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_src->copy_out, st.snap_done, 0));
+        from = st.snap;
+    }
     // in parts, so that the second half of the way starts before the first one ends
     const size_t part = GGML_PAD((nbytes + NP - 1)/NP, 4096);
     auto range = [&](const int i, size_t & off, size_t & n) {
@@ -4520,9 +4533,9 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
     for (int i = 0; i < NP; i++) {
         range(i, off, n);
         if (n > 0) {
-            CUDA_CHECK(cudaMemcpyAsync((char *) st.host + off, (const char *) st.snap + off, n, cudaMemcpyDeviceToHost, ctx_src->copy_out));
+            CUDA_CHECK(cudaMemcpyAsync((char *) st.host + off, (const char *) from + off, n, cudaMemcpyDeviceToHost, out));
         }
-        CUDA_CHECK(cudaEventRecord(st.d2h_done[i], ctx_src->copy_out));
+        CUDA_CHECK(cudaEventRecord(st.d2h_done[i], out));
     }
     ggml_cuda_set_device(ctx_dst->device);
     for (int i = 0; i < NP; i++) {
@@ -4594,7 +4607,14 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                     ggml_cuda_copy_piped(cuda_ctx_src, cuda_ctx_dst, src->data, dst->data, ggml_nbytes(dst))) {
                 return true;
             }
-            return ggml_cuda_copy_staged(cuda_ctx_src, cuda_ctx_dst, src->data, dst->data, ggml_nbytes(dst));
+            static const bool log_slow = getenv("GGML_CUDA_LOG_SLOW_COPY") != nullptr;
+            const int64_t t0 = log_slow ? ggml_time_us() : 0;
+            const bool ok = ggml_cuda_copy_staged(cuda_ctx_src, cuda_ctx_dst, src->data, dst->data, ggml_nbytes(dst));
+            if (log_slow && ggml_time_us() - t0 > 2000) {
+                fprintf(stderr, "SLOWCPY %d -> %d %s [%lld,%lld,%lld] flags %x %.1f ms\n", cuda_ctx_src->device, cuda_ctx_dst->device, src->name,
+                        (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], dst->flags, (ggml_time_us() - t0)/1000.0);
+            }
+            return ok;
 #else
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
 #endif // GGML_CUDA_NO_PEER_COPY
@@ -10578,6 +10598,15 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     const int share_count = ggml_cuda_physical_device_share_count(device);
     *free  /= share_count;
     *total /= share_count;
+}
+
+// captured graphs that may use memory which is about to be freed
+void ggml_cuda_drop_graphs(ggml_backend_cuda_context & ctx) {
+#ifdef USE_CUDA_GRAPH
+    ctx.cuda_graphs.clear();
+#else
+    GGML_UNUSED(ctx);
+#endif
 }
 
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {

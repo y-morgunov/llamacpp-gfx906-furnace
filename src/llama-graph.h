@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <array>
 #include <vector>
 #include <memory>
 #include <set>
@@ -1108,6 +1109,8 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+int64_t llm_graph_moe_part();
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1156,6 +1159,11 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    // batches in parts of a few tokens, for the size of the compute buffers
+    ggml_tensor * build_join(std::vector<ggml_tensor *> v) const;
+    ggml_tensor * build_moe_parts(ggml_tensor * cur, std::array<ggml_tensor *, 4> w, ggml_tensor * selected, const struct llama_moe_cache_lookup & cache,
+            ggml_tensor * weights, llm_ffn_op_type type_op, int64_t n_part, int il) const;
+
     mutable ggml_tensor * moe_slot_of = nullptr; // places of the experts in the MoE cache, for the matmuls that are built now
 
     const llama_hadamard * hdmd;

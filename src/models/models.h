@@ -3022,7 +3022,9 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                         int64_t   n_sel,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+              llm_graph_input_kpool * inp_kpool,
+                      ggml_tensor ** parts);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
@@ -3033,7 +3035,11 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                      ggml_tensor ** parts);
+
+        ggml_tensor * build_qsa_sel_part(llm_graph_input_kpool * inp_kpool, ggml_tensor * q, ggml_tensor * pooled, int64_t t0, int64_t nt, int il);
+
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

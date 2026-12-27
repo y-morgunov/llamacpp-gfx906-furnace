@@ -4593,7 +4593,8 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            // (only the last one with large batches: a batch of its own would cross all devices alone)
+                            static const int checkpoint_offsets[] = {4 + (n_ubatch > 2048 ? 0 : n_ubatch), 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {

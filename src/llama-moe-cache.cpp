@@ -1236,6 +1236,27 @@ struct llama_moe_cache::impl {
         for (int32_t e = 0; e < c.n_expert; ++e) {
             n += slots[e] >= c.n_slots;
         }
+        if (n > half && c.min_cached > 0) { // slots of layers that have more than they need
+            fills.clear();
+            if (++c.seen_gen == 0) {
+                std::fill(c.seen.begin(), c.seen.end(), 0);
+                c.seen_gen = 1;
+            }
+            for (int32_t e = 0; e < c.n_expert; ++e) {
+                c.seen[e] = slots[e] < c.n_slots ? c.seen_gen : c.seen[e]; // those of this layer stay
+            }
+            for (int32_t e = 0; e < c.n_expert && n > half; ++e) {
+                if (slots[e] >= c.n_slots) {
+                    const int32_t key = c.make_key(il, e);
+                    c.crf[key]      = std::max(1.0f, c.crf[key]);
+                    c.last_use[key] = c.clock[il];
+                    c.seen[e]       = c.seen_gen;
+                    take_slot(g, il, e, c.victim(il));
+                    n--;
+                }
+            }
+            rp_upload(backend, g, l);
+        }
         if (n > half) {
             n_waited++;
             return false;
@@ -1482,6 +1503,10 @@ struct llama_moe_cache::impl {
     }
 
     void rp_upload(ggml_backend_t backend, const group & g, const layer & l, bool side = false) {
+        static const bool noup = getenv("LLAMA_MOE_CACHE_NOUP") != nullptr; // timing only, the results are wrong
+        if (noup && side) {
+            return;
+        }
         for (size_t ip = 0; ip < g.banks.size(); ++ip) {
             const size_t st = g.stride[ip];
             for (size_t i = 0; i < fills.size();) {
@@ -1505,6 +1530,9 @@ struct llama_moe_cache::impl {
             const ggml_tensor * node = ggml_graph_node(graph, i);
             if (node->op == GGML_OP_MUL_MAT_ID && node->src[3] == dst) {
                 sel = node->src[2];
+                if (sel->view_src != nullptr && sel->view_src->op == GGML_OP_CONT) { // a part of the batch, see build_moe_parts
+                    sel = sel->view_src;
+                }
             }
         }
         GGML_ASSERT(sel != nullptr && ggml_is_contiguous(sel));
@@ -1694,6 +1722,15 @@ struct llama_moe_cache::impl {
                 d.split = (double) tensor_split[it - model.devices.begin()];
             }
             split_sum += d.split;
+        }
+        if (const char * env = getenv("LLAMA_MOE_CACHE_SPLIT"); env != nullptr && *env != '\0') { // shares of the devices, in their order
+            split_sum = 0.0;
+            std::stringstream ss(env);
+            std::string x;
+            for (device & d : devices) {
+                d.split = std::getline(ss, x, ',') && d.host_bytes > 0 ? atof(x.c_str()) : 0.0;
+                split_sum += d.split;
+            }
         }
         if (split_sum == 0.0) {
             // the devices do not report their free memory

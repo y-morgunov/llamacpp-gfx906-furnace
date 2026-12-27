@@ -5205,7 +5205,8 @@ static const block_q8_1 * repack_quantize_x(ggml_backend_cuda_context & ctx, con
         int64_t ne10_padded, ggml_cuda_pool_alloc<char> & fallback, cudaStream_t stream);
 
 static bool repack_route_cache_usable(ggml_backend_cuda_context & ctx, cudaStream_t stream, bool * capturing);
-static bool repack_rc_reserve(int device, ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing);
+void ggml_cuda_drop_graphs(ggml_backend_cuda_context & ctx);
+static bool repack_rc_reserve(ggml_backend_cuda_context & ctx, ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing);
 
 // prompt batches of Q8_0 matrices for the dense kernel of gcn-gemm.cu: columns at equal distances, all slices as one batch
 bool ggml_cuda_gq_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
@@ -5232,7 +5233,7 @@ char * ggml_cuda_gq_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor *
     rc.gqc_next = (rc.gqc_next + 1) % ggml_cuda_repack_route_cache::N_GQ;
     e.gen = 0;
     const int64_t cols = t->ne[1]*t->ne[2]*t->ne[3];
-    repack_rc_reserve(ctx.device, rc, (void **) &e.buf, &e.cap, ggml_cuda_gq_x_size(t->ne[0], cols), false);
+    repack_rc_reserve(ctx, rc, (void **) &e.buf, &e.cap, ggml_cuda_gq_x_size(t->ne[0], cols), false);
     e.gen      = ctx.graph_gen;
     e.data     = t->data;
     e.k        = t->ne[0];
@@ -5903,17 +5904,23 @@ static bool repack_route_cache_usable(ggml_backend_cuda_context & ctx, cudaStrea
 }
 
 // grow-only cache buffer; false if it would have to grow during capture
-static bool repack_rc_reserve(int device, ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing) {
+static bool repack_rc_reserve(ggml_backend_cuda_context & ctx, ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing) {
     if (need <= *cap) {
         return true;
     }
     if (capturing) {
         return false;
     }
+    ggml_cuda_set_device(ctx.device);
     if (*buf != nullptr) {
-        rc.retired.push_back(*buf);
+#ifdef USE_CUDA_GRAPH
+        ggml_cuda_drop_graphs(ctx); // they may use the old one, they must be captured again
+#endif
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        CUDA_CHECK(cudaFree(*buf));
+        *buf = nullptr;
+        *cap = 0;
     }
-    ggml_cuda_set_device(device);
     CUDA_CHECK(cudaMalloc(buf, need));
     *cap = need;
     return true;
@@ -6005,7 +6012,7 @@ void * ggml_cuda_repack_xq_emit_target(ggml_backend_cuda_context & ctx, const gg
     const int64_t id_stride = id_x != nullptr ? GGML_PAD(id_x->ne[0], MATRIX_ROW_PADDING) / QK8_1 : 0;
     const size_t bytes = id_x != nullptr ? (size_t) id_x->ne[2] * id_x->ne[1] * id_stride * sizeof(block_q8_1)
                                          : ggml_nelements(t) / QK8_1 * sizeof(block_q8_1);
-    if (!repack_rc_reserve(ctx.device, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
+    if (!repack_rc_reserve(ctx, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
         return nullptr;
     }
     e.gen      = ctx.graph_gen;
@@ -6062,7 +6069,7 @@ static const block_q8_1 * repack_quantize_x(ggml_backend_cuda_context & ctx, con
     auto & e = rc.xqc[rc.xqc_next];
     rc.xqc_next = (rc.xqc_next + 1) % ggml_cuda_repack_route_cache::N_XQ;
     e.gen = 0;
-    if (!repack_rc_reserve(ctx.device, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
+    if (!repack_rc_reserve(ctx, rc, (void **) &e.buf, &e.cap, bytes, capturing)) {
         char * p = fallback.alloc(bytes);
         quantize(p);
         return (const block_q8_1 *) p;
@@ -6214,7 +6221,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         } else {
             rc.gen = 0; // invalid until rewritten below
             const size_t need = (2 * n_assign + 2 * (ne02 + 1) + max_tiles) * sizeof(int32_t);
-            if (repack_rc_reserve(ctx.device, rc, &rc.route_buf, &rc.cap, need, capturing)) {
+            if (repack_rc_reserve(ctx, rc, &rc.route_buf, &rc.cap, need, capturing)) {
                 rc.ids_src1    = (int32_t *) rc.route_buf;
                 rc.ids_dst     = rc.ids_src1 + n_assign;
                 rc.bounds      = rc.ids_dst + n_assign;
@@ -6251,7 +6258,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             p_xq = rc.xq;
         } else {
             rc.x_gen = 0;
-            if (repack_rc_reserve(ctx.device, rc, (void **) &rc.xq, &rc.xq_cap, xq_bytes, capturing)) {
+            if (repack_rc_reserve(ctx, rc, (void **) &rc.xq, &rc.xq_cap, xq_bytes, capturing)) {
                 p_xq        = rc.xq;
                 rc.x_gen    = ctx.graph_gen;
                 rc.x        = src1;

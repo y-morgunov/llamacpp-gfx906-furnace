@@ -2697,7 +2697,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (draft_rows_new && n_tokens_all <= n_single) {
         draft_import();
     }
-    const uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : cparams.n_ubatch;
+    uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : cparams.n_ubatch;
+
+    // LLAMA_UBATCH_TARGET: equal parts of about this size. A last part of another size makes the scheduler allocate its graph anew, which
+    // drains the pipeline of the devices, and they are busy all the time when the uploads for a part take as long as its kernels
+    static const uint32_t n_target = getenv("LLAMA_UBATCH_TARGET") ? (uint32_t) atoi(getenv("LLAMA_UBATCH_TARGET")) : 0;
+    if (n_target > 0 && cparams.pipeline_parallel && n_ubatch > 1 && n_tokens_all > n_target/2) {
+        uint32_t k = std::max(1u, (n_tokens_all + n_target/2)/n_target);
+        while ((n_tokens_all + k - 1)/k > n_ubatch) {
+            k++;
+        }
+        n_ubatch = (n_tokens_all + k - 1)/k;
+    }
 
     while (true) {
         mctx = memory->init_batch(*balloc, n_ubatch, embd_all);
@@ -3581,6 +3592,12 @@ uint32_t llama_context::graph_max_nodes() const {
     // which the per-tensor estimates above do not cover for models with few tensors per layer
     if (cparams.moe_cache_size > 0) {
         res += 32u*model.hparams.n_layer_all;
+    }
+    if (llm_graph_moe_part() > 0) {
+        res += (cparams.n_ubatch/llm_graph_moe_part() + 1)*48u*model.hparams.n_layer_all;
+    }
+    if (model.arch == LLM_ARCH_QWEN4EXP) { // the attention goes by 512 tokens
+        res += (cparams.n_ubatch/512 + 1)*8u*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

@@ -2346,6 +2346,62 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+// LLAMA_MOE_PART: tokens of a part, 0: whole batches
+int64_t llm_graph_moe_part() {
+    static const int64_t n = getenv("LLAMA_MOE_PART") ? atoll(getenv("LLAMA_MOE_PART")) : 0;
+    return n;
+}
+
+ggml_tensor * llm_graph_context::build_join(std::vector<ggml_tensor *> v) const {
+    while (v.size() > 1) {
+        std::vector<ggml_tensor *> w;
+        for (size_t i = 0; i < v.size(); i += 2) {
+            w.push_back(i + 1 < v.size() ? ggml_concat(ctx0, v[i], v[i + 1], 1) : v[i]);
+            ggml_build_forward_expand(gf, w.back());
+        }
+        v = std::move(w);
+    }
+    return v[0];
+}
+
+ggml_tensor * llm_graph_context::build_moe_parts(ggml_tensor * cur, std::array<ggml_tensor *, 4> w, ggml_tensor * selected, const llama_moe_cache_lookup & cache,
+        ggml_tensor * weights, llm_ffn_op_type type_op, int64_t n_part, int il) const {
+    GGML_ASSERT(type_op == LLM_FFN_SILU && w[1] != nullptr && w[3] == nullptr);
+    const int64_t n_embd = cur->ne[0], n_tokens = cur->ne[1], n_used = selected->ne[0];
+    ggml_tensor * ids = cache.slots ? cache.slots : selected;
+    std::vector<ggml_tensor *> parts;
+    moe_slot_of = cache.slot_of;
+    for (int64_t t = 0; t < n_tokens; t += n_part) {
+        const int64_t n = std::min(n_part, n_tokens - t);
+        ggml_tensor * x  = ggml_view_3d(ctx0, cur, n_embd, 1, n, cur->nb[1], cur->nb[1], t*cur->nb[1]);
+        ggml_tensor * id = ggml_view_2d(ctx0, ids, n_used, n, ids->nb[1], t*ids->nb[1]);
+        ggml_tensor * rw = ggml_view_3d(ctx0, weights, 1, n_used, n, weights->nb[1], weights->nb[2], t*weights->nb[2]);
+        ggml_tensor * up   = build_lora_mm_id(w[0], x, id, cache.slots ? id : nullptr, cache.slots != nullptr);
+        ggml_tensor * gate = build_lora_mm_id(w[1], x, id, cache.slots ? id : nullptr, cache.slots != nullptr);
+        ggml_tensor * y    = ggml_swiglu_split(ctx0, gate, up);
+        y = build_lora_mm_id(w[2], y, id, cache.slots ? id : nullptr, cache.slots != nullptr);
+        cb(y, "ffn_moe_down", il);
+        y = ggml_mul(ctx0, y, rw);
+        cb(y, "ffn_moe_weighted", il);
+        ggml_build_forward_expand(gf, y);
+        std::vector<ggml_tensor *> e(n_used);
+        for (int64_t i = 0; i < n_used; ++i) { // views before the adds
+            e[i] = ggml_view_2d(ctx0, y, n_embd, n, y->nb[2], i*y->nb[1]);
+            ggml_build_forward_expand(gf, e[i]);
+        }
+        ggml_tensor * sum = e[0];
+        for (int64_t i = 1; i < n_used; ++i) {
+            sum = ggml_add(ctx0, sum, e[i]);
+            ggml_build_forward_expand(gf, sum);
+        }
+        parts.push_back(sum);
+    }
+    moe_slot_of = nullptr;
+    ggml_tensor * res = build_join(parts);
+    cb(res, "ffn_moe_out", il);
+    return res;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2576,6 +2632,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+
+    // the experts of a large batch in parts: the outputs of the single experts take 40*n_embd*n_expert_used bytes for ten tokens
+    const int64_t n_part = llm_graph_moe_part();
+    if (n_part > 0 && n_tokens > n_part && !weight_before_ffn && !post_exp_norm && !down_exps_b && loras->empty() &&
+            cache.slots_miss == nullptr && cache.cpu_ids == nullptr) {
+        return build_moe_parts(cur, { up_exps, gate_exps, down_exps, gate_up_exps }, selected_experts, cache, weights, type_op, n_part, il);
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
