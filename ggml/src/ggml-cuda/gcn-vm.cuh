@@ -2,6 +2,8 @@
 
 #include "common.cuh"
 
+#include "ggml-cuda.h"
+
 #include <functional>
 
 // prints the nodes of the first graphs to $GGML_CUDA_VM_DUMP
@@ -51,5 +53,8 @@ bool ggml_cuda_vm_token_link(ggml_backend_t backend_src, ggml_backend_t backend_
 // true: the event will be recorded after the launch
 bool ggml_cuda_vm_event_record(ggml_backend_cuda_context & ctx, void * event);
 void ggml_cuda_vm_event_use(const void * event);
+// experts that are not on the card, see ggml_cuda_moe_iface
+void ggml_cuda_vm_moe_set(const ggml_cuda_moe_iface * iface);
+bool ggml_cuda_vm_moe_lookup(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // true: dst is such a lookup
 // stream of the programs of a card, null: not supported
 cudaStream_t ggml_cuda_vm_stream(int device);

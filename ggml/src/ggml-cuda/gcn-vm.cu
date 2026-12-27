@@ -1,6 +1,7 @@
 #include "gcn-vm.cuh"
 #include "gcn-df.cuh"
 #include "repack-gcn.cuh"
+#include "ggml-cuda.h"
 
 #include "ggml-backend-impl.h"
 
@@ -908,6 +909,7 @@ static float vm_val(const std::vector<uint8_t> & b, ggml_type type, size_t i) {
 
 #include "gcn-vm2-host.h"
 #include "gcn-vm4-host.h"
+#include "gcn-vm5-host.h"
 
 vm_prog::~vm_prog()   = default;
 vm_chain::~vm_chain() = default;
@@ -942,7 +944,7 @@ static std::unique_ptr<vm_prog> vm_build(ggml_backend_cuda_context & ctx, const 
     for (const ggml_tensor * n : C.v) {
         if (n->op == GGML_OP_DSV4_HC_PRE) {
             P->owner = ctx.device;
-            P->q4    = q4_build(ctx.device, C, *P);
+            P->q4    = n->ne[0] == F5_E ? f5_build(ctx.device, C, *P) : q4_build(ctx.device, C, *P);
             ggml_cuda_set_device(ctx.device);
             return P->q4 ? std::move(P) : nullptr;
         }
@@ -1690,6 +1692,8 @@ bool ggml_cuda_vm_defer(const ggml_backend_cuda_context &, const ggml_tensor *, 
 bool ggml_cuda_vm_link(const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }
 void ggml_cuda_vm_token_hint(bool, bool, bool, int32_t, int32_t) {}
 cudaStream_t ggml_cuda_vm_stream(int) { return nullptr; }
+void ggml_cuda_vm_moe_set(const ggml_cuda_moe_iface *) {}
+bool ggml_cuda_vm_moe_lookup(ggml_backend_cuda_context &, ggml_tensor *) { return false; }
 uint64_t ggml_cuda_vm_token_ahead() { return 0; }
 bool ggml_cuda_vm_token_adopt(uint64_t) { return false; }
 void ggml_cuda_vm_token_cancel(uint64_t) {}

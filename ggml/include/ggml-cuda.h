@@ -42,6 +42,27 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
+// Experts of MoE layers that are partly on the card, if one launch computes a token: the host has the others and takes part.
+// A GGML_OP_GET_ROWS with this op param reads the slots of the experts from a table on the card, -1: not there
+#define GGML_CUDA_MOE_LOOKUP 0x4D6F4531
+
+struct ggml_cuda_moe_layer {
+    const void * table;     // slots of the experts of the layer
+    uint32_t *   req;       // 5 x { expert | card has it << 16, weight, expert, weight and tok in the low byte }, at byte 128 the input: 640 x { 4 x int8, scale and tok }
+    float *      res;       // weighted sum of the others, 16 words earlier: seq when it is there
+    uint32_t     tok, seq;
+};
+
+struct ggml_cuda_moe_iface {
+    void * ctx;
+    // the regular kernels have come to the lookup, they need all experts of src[1] on the card
+    void (*lookup)(void * ctx, struct ggml_tensor * node);
+    // changes of the tables of the card since the last launch: pairs of a place behind *base and its slot; idle: no launch runs
+    int  (*changes)(void * ctx, const void * table, const void ** base, int32_t * pairs, int max, bool idle);
+    // the layers of the next launch in their order
+    void (*launch)(void * ctx, const struct ggml_cuda_moe_layer * layers, int n);
+};
+
 #ifdef  __cplusplus
 }
 #endif

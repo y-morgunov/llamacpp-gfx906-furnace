@@ -2,19 +2,19 @@
 
 // included by gcn-vm.cu: qwen4exp 35B-A3B, every card runs the layers of its split with one kernel, all are launched at once
 
-#include "gcn-vm4-kernel.cuh"
+#include "gcn-vm5-kernel.cuh"
 
 #include "ggml-impl.h"
 
 static constexpr int    Q4_MAXL = 24;             // layers per split
 static constexpr size_t Q4_HOST = 2048*16;        // residual on its way to the next card, 4 values per chunk
-static constexpr int    Q4_DESC = Q4_MAXL + 2;    // descriptors of a program: layers, inputs, n-gram layer
+static constexpr int    Q4_DESC = Q4_MAXL + 2 + (int) ((Q4_MAXL*sizeof(f5_layer) + sizeof(q4_layer) - 1)/sizeof(q4_layer)); // descriptors of a program: layers, inputs, n-gram layer, layers of vm5
 
 // host memory of a token in flight: the residuals, then the embedding, the n-gram embedding and the input of the output matrix, 8 KB each,
-// then the changes of the two pool arrays
-static constexpr size_t Q4_FLIGHT = 1u << 20, Q4_H_EMB = 512u << 10, Q4_H_PLE = Q4_H_EMB + 8192, Q4_H_X = Q4_H_EMB + 32768;
+// then the changes of the two pool arrays. The vectors of vm5 have 2560 values
+static constexpr size_t Q4_FLIGHT = 1u << 20, Q4_H_EMB = 512u << 10, Q4_H_PLE = Q4_H_EMB + 16384, Q4_H_X = Q4_H_EMB + 32768;
 static constexpr size_t Q4_H_POOL = Q4_H_EMB + 65536, Q4_POOL = 128u << 10;
-static_assert(Q4_HOST*VM_MAXC <= Q4_H_EMB && Q4_H_POOL + 2*Q4_POOL <= Q4_FLIGHT && Q4_FLIGHT*VM_FLIGHTS <= VM_HOST);
+static_assert(F5_E*16*VM_MAXC <= Q4_H_EMB && F5_E*4 <= 16384 && Q4_H_POOL + 2*Q4_POOL <= Q4_FLIGHT && Q4_FLIGHT*VM_FLIGHTS <= VM_HOST);
 static_assert(sizeof(q4_inputs) <= sizeof(q4_layer) && sizeof(q4_ple) <= sizeof(q4_layer));
 
 struct q4_mem { // part of a tensor that the program changes
@@ -29,6 +29,8 @@ struct q4_mem { // part of a tensor that the program changes
 struct q4_prog {
     ~q4_prog();
     std::vector<q4_layer> D;
+    std::vector<f5_layer> F;                      // vm5 instead
+    int       hid = 2048;                         // width of the model
     q4_inputs I    = {};
     struct { uint64_t pos, cell, vcell, icell, s_copy, tail, nidx, nrep, npos, vis; } T = {}; // token inputs on the card: i32[4], 3 x i64, i32, i32[3], i32[4], i64, i32[4], i32[2]
     q4_ple    ple  = {};
@@ -65,6 +67,7 @@ struct q4_how { // kind of a launch
     bool     share = true;                        // all cards compute them
     uint64_t ahead = 0;                           // number of a token that may be taken back
     bool     tap   = false;                       // features for the drafter
+    bool     in_place = false;                    // the states stay where they are
 };
 
 // States of the sequences. A token writes them to the next one of Q4_COPIES buffers with the same layout, the first one is that of the graph.
@@ -107,6 +110,23 @@ static bool q4_is_w(const ggml_tensor * t, int64_t K, int64_t M, int64_t n) {
 }
 
 static constexpr int Q4_U = 1 << 16; // unary ops
+
+static void q4_init_card(int card) {
+    for (int c = 0; c < VM_MAXC && g_q4.x[card] == nullptr; c++) {
+        if (c != card) {
+            continue;
+        }
+        ggml_cuda_set_device(card);
+        CUDA_CHECK(hipMalloc((void **) &g_q4.x[card], F5_X_SIZE));
+        CUDA_CHECK(hipMemset(g_q4.x[card], 0, F5_X_SIZE));
+        CUDA_CHECK(hipMalloc((void **) &g_q4.d[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS));
+#ifdef Q4_PROF
+        CUDA_CHECK(hipMalloc((void **) &g_q4.prof[card], 8*8*Q4_NB*Q4_MARKS*(Q4_MAXL + 1)));
+#endif
+        CUDA_CHECK(hipHostMalloc((void **) &g_q4.h[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS, 0));
+        CUDA_CHECK(hipDeviceSynchronize());
+    }
+}
 
 // the layers of a split, one token
 static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
@@ -368,20 +388,7 @@ static std::unique_ptr<q4_prog> q4_build(int card, vm_cursor & C, vm_prog & V) {
     }
 #undef Q4_REQ
     P->A.nl = (int32_t) P->D.size();
-    for (int c = 0; c < VM_MAXC && g_q4.x[card] == nullptr; c++) {
-        if (c != card) {
-            continue;
-        }
-        ggml_cuda_set_device(card);
-        CUDA_CHECK(hipMalloc((void **) &g_q4.x[card], Q4_X_SIZE));
-        CUDA_CHECK(hipMemset(g_q4.x[card], 0, Q4_X_SIZE));
-        CUDA_CHECK(hipMalloc((void **) &g_q4.d[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS));
-#ifdef Q4_PROF
-        CUDA_CHECK(hipMalloc((void **) &g_q4.prof[card], 8*8*Q4_NB*Q4_MARKS*(Q4_MAXL + 1)));
-#endif
-        CUDA_CHECK(hipHostMalloc((void **) &g_q4.h[card], sizeof(q4_layer)*Q4_DESC*VM_SLOTS, 0));
-        CUDA_CHECK(hipDeviceSynchronize());
-    }
+    q4_init_card(card);
     return P;
 }
 
@@ -396,16 +403,21 @@ static void q4_upload(q4_prog & P) {
         }
         S.slots[c][P.slot] = &P;
     }
-    const size_t nl = P.D.size();
+    const size_t nl = P.A.nl;
     q4_layer * h = S.h[c] + (size_t) P.slot*Q4_DESC, * d = S.d[c] + (size_t) P.slot*Q4_DESC;
-    memcpy(h, P.D.data(), sizeof(q4_layer)*nl);
-    for (size_t i = 0; i < nl; i++) {
+    for (size_t i = 0; i < P.D.size(); i++) {
+        h[i]     = P.D[i];
         h[i].ple = (uint64_t) (d + nl + 1);
+    }
+    f5_layer * f = (f5_layer *) (h + nl + 2);
+    for (size_t i = 0; i < P.F.size(); i++) {
+        f[i]     = P.F[i];
+        f[i].ple = (uint64_t) (d + nl + 1);
     }
     memcpy((void *) (h + nl), &P.I, sizeof(P.I));
     memcpy((void *) (h + nl + 1), &P.ple, sizeof(P.ple));
     ggml_cuda_set_device(c);
-    CUDA_CHECK(hipMemcpyAsync(d, h, sizeof(q4_layer)*(nl + 2), hipMemcpyHostToDevice, g_vm.card[c].stream));
+    CUDA_CHECK(hipMemcpyAsync(d, h, sizeof(q4_layer)*(nl + 2) + sizeof(f5_layer)*P.F.size(), hipMemcpyHostToDevice, g_vm.card[c].stream));
     CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
 }
 
@@ -539,6 +551,9 @@ static bool q4_make_copies(const std::vector<q4_prog *> & P) {
 
 static bool q4_can_go_ahead(const std::vector<vm_wait> & W) {
     const auto & A = g_q4.ahead;
+    if (W[0].prog->q4 && !W[0].prog->q4->F.empty()) { // the cache of the experts does not take a token back
+        return false;
+    }
     if (W[0].prog->q4 && std::count_if(A.begin(), A.end(), [&](const std::pair<uint64_t, int> & a) { return a.second == W[0].prog->q4->cell; }) >= Q4_COPIES - 1) {
         return false;
     }
@@ -669,7 +684,7 @@ static void q4_range(const uint8_t * x, const uint8_t * y, size_t n, size_t & a,
 }
 
 // inputs of the token: the small ones go with the arguments, the embedding and changes of the pool arrays through host memory
-static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A, uint8_t * host) {
+static void q4_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & A, uint8_t * host) {
     q4_state & S = g_q4;
     const ggml_tensor * done[2] = {};
     q4_table * tab[2] = {};
@@ -708,14 +723,14 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A, 
         get64(p.T.nrep,  K.nrep);
         if (p.A.embd) {
             if (const ggml_tensor * t = vm_deferred(p.card, p.A.in)) {
-                memcpy(host + Q4_H_EMB, t->data, 2048*4);
+                memcpy(host + Q4_H_EMB, t->data, p.hid*4);
                 A[i].in = (uint64_t) (host + Q4_H_EMB);
             }
         }
         if (p.ple.emb) {
             if (const ggml_tensor * t = vm_deferred(p.card, p.ple.emb)) {
-                memcpy(host + Q4_H_PLE, t->data, 2048*4);
-                A[i].up[3] = { (uint64_t) (host + Q4_H_PLE), p.ple.emb, 512 };
+                memcpy(host + Q4_H_PLE, t->data, p.hid*4);
+                A[i].up[3] = { (uint64_t) (host + Q4_H_PLE), p.ple.emb, p.hid/4 };
             }
         }
         const uint64_t dst[2] = { p.I.pcell, p.I.pidx };
@@ -762,6 +777,8 @@ static void q4_feed(const std::vector<q4_prog *> & P, std::vector<q4_args> & A, 
     S.launch++;
 }
 
+static void f5_feed(const std::vector<q4_prog *> & P, std::vector<f5_args> & T, uint64_t launch, uint32_t tok, bool idle);
+
 // the splits of a token; the residual goes from card to card through host memory
 static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {}) {
     q4_state & S = g_q4;
@@ -779,22 +796,27 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
             if (S.x[c]) {
                 ggml_cuda_set_device(c);
                 CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
-                CUDA_CHECK(hipMemsetAsync(S.x[c], 0, Q4_X_SIZE, g_vm.card[c].stream));
+                CUDA_CHECK(hipMemsetAsync(S.x[c], 0, F5_X_SIZE, g_vm.card[c].stream));
                 CUDA_CHECK(hipStreamSynchronize(g_vm.card[c].stream));
             }
         }
         for (int f = 0; f < VM_FLIGHTS; f++) {
-            memset(g_vm.host + f*Q4_FLIGHT, 0, Q4_HOST*VM_MAXC);
+            memset(g_vm.host + f*Q4_FLIGHT, 0, Q4_H_EMB);
             memset(g_vm.host + f*Q4_FLIGHT + Q4_H_X, 0, 8192);
         }
         S.tok = 8;
     }
-    std::vector<q4_args> T;
-    for (const q4_prog * p : P) {
-        T.push_back(p->A);
+    std::vector<f5_args> T(P.size());
+    for (size_t i = 0; i < P.size(); i++) {
+        (q4_args &) T[i] = P[i]->A;
     }
+    const bool   vm5 = !P[0]->F.empty();
+    const size_t hop = P[0]->hid*16;
     uint8_t * const host = g_vm.host + (S.launch % VM_FLIGHTS)*Q4_FLIGHT;
     uint8_t * const row = how.tap ? ggml_cuda_draft_row(S.launch) : nullptr;
+    if (vm5) {
+        f5_feed(P, T, S.launch, S.tok, g_vm.run.empty());
+    }
     q4_feed(P, T, host);
     const int n = (int) P.size();
     for (size_t k = 0; row && k < ggml_cuda_draft_layers().size(); k++) {
@@ -809,7 +831,8 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
     if (!how.head) {
         T[n - 1].hd = {};
     } else if (how.yh) {
-        const q4_head & H = q4_get_head(P);
+        static const q4_head none;
+        const q4_head & H = vm5 ? none : q4_get_head(P);
         const bool share = how.share && H.r[n - 1] > 0;
         for (int i = 0; i < n; i++) {
             q4_args & A = T[i];
@@ -829,8 +852,9 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         const int  cs = T[0].tk.s_copy, cd = P[0]->cell;
         const auto ls = S.loc.find(cs);
         const int  from = ls == S.loc.end() ? 0 : ls->second;
-        const int  to   = cs != cd ? 0 : how.ahead || q4_make_copies(P) ? (from + 1) % Q4_COPIES : from;
+        const int  to   = cs != cd || how.in_place ? 0 : how.ahead || q4_make_copies(P) ? (from + 1) % Q4_COPIES : from;
         GGML_ASSERT(how.ahead == 0 || cs == cd);
+        GGML_ASSERT(!how.in_place || from == 0);
         for (int i = 0; i < n; i++) {
             const q4_states & D = S.st[P[i]->card];
             T[i].ds = from ? (uint64_t) D.copy[from] - D.base : 0;
@@ -858,8 +882,8 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         q4_args & A = T[i];
         A.L     = S.d[p.card] + (size_t) p.slot*Q4_DESC;
         A.x     = (uint64_t) S.x[p.card];
-        A.hin   = i > 0 ? (uint64_t) (host + Q4_HOST*(i - 1)) : 0;
-        A.hout  = i + 1 < n ? (uint64_t) (host + Q4_HOST*i) : 0;
+        A.hin   = i > 0 ? (uint64_t) (host + hop*(i - 1)) : 0;
+        A.hout  = i + 1 < n ? (uint64_t) (host + hop*i) : 0;
         A.abort = g_vm.abort;
         A.stop  = g_vm.card[p.card].stop + (how.flag ? A.run % VM_STOPS : VM_STOPS);
         A.prof  = prof ? S.prof[p.card] : nullptr;
@@ -868,7 +892,11 @@ static void q4_launch(const std::vector<q4_prog *> & P, const q4_how & how = {})
         A.xt    = S.tok + need - 1;
         ggml_cuda_set_device(p.card);
         (void) hipGetLastError(); // errors of earlier calls
-        vm4_main<<<Q4_NB, Q4_NT, 0, g_vm.card[p.card].stream>>>(A);
+        if (vm5) {
+            vm5_main<<<Q4_NB, Q4_NT, 0, g_vm.card[p.card].stream>>>(T[i]);
+        } else {
+            vm4_main<<<Q4_NB, Q4_NT, 0, g_vm.card[p.card].stream>>>(A);
+        }
         CUDA_CHECK(hipGetLastError());
     }
     S.tok += need;
@@ -909,9 +937,10 @@ static void q4_check(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, q4_p
         CUDA_CHECK(hipMemcpy(b.data(), (const void *) p, n, hipMemcpyDeviceToHost));
         return b;
     };
-    const size_t nh = P.half.size();
+    const size_t nh = P.half.size(), rb = P.hid*16; // bytes of the residual
+    auto set_dump = [&](size_t i, uint64_t p) { (P.F.empty() ? P.D[i/2].hc[i & 1].dump : P.F[i/2].hc[i & 1].dump) = p; };
     uint8_t * dump = nullptr;
-    CUDA_CHECK(hipMalloc((void **) &dump, nh*32768 + 32768));
+    CUDA_CHECK(hipMalloc((void **) &dump, nh*rb + rb));
     int64_t cell = 0, rep = 0;
     if (P.T.cell) {
         CUDA_CHECK(hipMemcpy(&cell, (const void *) P.T.cell, 8, hipMemcpyDeviceToHost));
@@ -923,13 +952,15 @@ static void q4_check(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, q4_p
         old.push_back(m.state ? read(place(m), m.size) : std::vector<uint8_t>());
     }
     for (size_t i = 0; i < nh; i++) {
-        P.D[i/2].hc[i & 1].dump = (uint64_t) (dump + i*32768);
+        set_dump(i, (uint64_t) (dump + i*rb));
     }
     const uint64_t out = P.A.out;
-    P.A.out = (uint64_t) (dump + (nh - 1)*32768);
+    P.A.out = (uint64_t) (dump + (nh - 1)*rb);
     q4_upload(P);
     const int64_t t0 = ggml_time_us();
-    q4_launch({ &P });
+    q4_how how;
+    how.in_place = true;
+    q4_launch({ &P }, how);
     ggml_cuda_set_device(ctx.device);
     CUDA_CHECK(hipStreamSynchronize(g_vm.card[ctx.device].stream));
     fprintf(stderr, "vm check: device %d %d layers in %lld us%s\n", ctx.device, P.A.nl, (long long) (ggml_time_us() - t0), *g_vm.abort ? " ABORTED" : "");
@@ -938,8 +969,8 @@ static void q4_check(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, q4_p
         *g_vm.abort = 0;
     }
     for (size_t i = 0; i < nh; i++) {
-        res.push_back(read((uint64_t) (dump + i*32768), 32768));
-        P.D[i/2].hc[i & 1].dump = 0;
+        res.push_back(read((uint64_t) (dump + i*rb), rb));
+        set_dump(i, 0);
     }
     P.A.out = out;
     for (size_t i = 0; i < P.mem.size(); i++) {
@@ -961,7 +992,7 @@ static void q4_check(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, q4_p
         ggml_cgraph part = q4_part(cgraph, at, e + 1);
         run(&part);
         CUDA_CHECK(hipStreamSynchronize(ctx.stream()));
-        const std::vector<uint8_t> ref = read((uint64_t) P.half[i]->data, 32768);
+        const std::vector<uint8_t> ref = read((uint64_t) P.half[i]->data, rb);
         q4_diff(ctx.device, "residual", P.half[i]->name, res[i], ref, GGML_TYPE_F32);
         at = e + 1;
     }

@@ -3925,6 +3925,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_repeat_back(ctx, dst);
             break;
         case GGML_OP_GET_ROWS:
+            (void) ggml_cuda_vm_moe_lookup(ctx, dst);
             ggml_cuda_op_get_rows(ctx, dst);
             break;
         case GGML_OP_GET_ROWS_BACK:
@@ -4707,6 +4708,11 @@ static bool ggml_cuda_graph_check_compability(const ggml_backend_cuda_context & 
 
         // the kernels of prompt batches keep state between launches; nothing is gained by a replay either
         if (node->op == GGML_OP_MUL_MAT && ggml_cuda_gq_takes(ctx, node)) {
+            return false;
+        }
+
+        // the host takes part in it
+        if (node->op == GGML_OP_GET_ROWS && ggml_get_op_params_i32(node, 0) == GGML_CUDA_MOE_LOOKUP) {
             return false;
         }
 
@@ -11671,6 +11677,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_set_moe_iface") == 0) {
+        return (void *)ggml_cuda_vm_moe_set;
     }
     if (strcmp(name, "ggml_backend_token_hint") == 0) {
         return (void *)ggml_cuda_vm_token_hint;

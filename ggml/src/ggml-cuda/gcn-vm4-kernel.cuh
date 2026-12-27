@@ -230,11 +230,11 @@ static __device__ __forceinline__ void q4_lsync() {
 #define Q4_KA     [ka] "s"((uint64_t) __builtin_amdgcn_kernarg_segment_ptr())
 static_assert(offsetof(q4_args, done) == offsetof(q4_args, fin) + 8 && offsetof(q4_args, run) == offsetof(q4_args, fin_last) + 4, "");
 
-// vcc: arguments, m0: place of a poll that has waited too long; once per kernel, before the first use
+// vcc: arguments, m0: place of a poll that has waited too long; once per kernel, in its first block: 77 and 78 are the last ones before a use
 static __device__ __forceinline__ void q4_way_out() {
-    asm volatile("s_branch 9f\nq4_hang:\n\ts_load_dwordx2 s[0:1], vcc, %[abort]\n\ts_waitcnt lgkmcnt(0)\n\tv_mov_b32_e32 v0, 0\n\tv_mov_b32_e32 v1, m0\n\t"
+    asm volatile("s_branch 9f\n77:\n\ts_load_dwordx2 s[0:1], vcc, %[abort]\n\ts_waitcnt lgkmcnt(0)\n\tv_mov_b32_e32 v0, 0\n\tv_mov_b32_e32 v1, m0\n\t"
                  "global_store_dword v0, v1, s[0:1]\n"
-                 "q4_quit:\n\ts_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_mov_b64 exec, 1\n\tv_mov_b32_e32 v0, %[dead]\n\tv_mov_b32_e32 v1, 1\n\tds_write_b32 v0, v1\n\t"
+                 "78:\n\ts_waitcnt vmcnt(0) lgkmcnt(0)\n\ts_mov_b64 exec, 1\n\tv_mov_b32_e32 v0, %[dead]\n\tv_mov_b32_e32 v1, 1\n\tds_write_b32 v0, v1\n\t"
                  "s_load_dwordx4 s[0:3], vcc, %[fin]\n\ts_load_dwordx2 s[4:5], vcc, %[fin_last]\n\ts_waitcnt lgkmcnt(0)\n\ts_cmp_eq_u64 s[0:1], 0\n\ts_cbranch_scc1 8f\n\t"
                  "s_mov_b32 s6, 1\n\ts_atomic_add s6, s[0:1], 0x0 glc\n\ts_waitcnt lgkmcnt(0)\n\ts_add_u32 s6, s6, 1\n\ts_cmp_eq_u32 s6, s4\n\ts_cbranch_scc0 8f\n\t"
                  "v_mov_b32_e32 v0, 0\n\tv_mov_b32_e32 v1, s5\n\tglobal_store_dword v0, v1, s[2:3]\n\ts_waitcnt vmcnt(0)\n8:\n\ts_endpgm\n9:"
@@ -247,19 +247,19 @@ static __device__ __forceinline__ uint32_t q4_ask_stop() {
     return v;
 }
 static __device__ __forceinline__ void q4_check_stop(uint32_t v) {
-    asm volatile("s_load_dword vcc_lo, %[ka], %[run]\n\ts_waitcnt lgkmcnt(0)\n\ts_cmp_eq_u32 vcc_lo, %[v]\n\ts_mov_b64 vcc, %[ka]\n\ts_cbranch_scc1 q4_quit"
+    asm volatile("s_load_dword vcc_lo, %[ka], %[run]\n\ts_waitcnt lgkmcnt(0)\n\ts_cmp_eq_u32 vcc_lo, %[v]\n\ts_mov_b64 vcc, %[ka]\n\ts_cbranch_scc1 78b"
                  :: [v] "s"(v), Q4_KA, Q4_ARG(run) : "vcc", "scc", "memory");
 }
 // behind a barrier, where the results of the other waves become addresses
 static __device__ __forceinline__ void q4_check_dead() {
     uint32_t v = Q4_L_DEAD;
-    asm volatile("ds_read_b32 %[v], %[v]\n\ts_waitcnt lgkmcnt(0)\n\tv_readfirstlane_b32 vcc_lo, %[v]\n\ts_cmp_lg_u32 vcc_lo, 0\n\ts_mov_b64 vcc, %[ka]\n\ts_cbranch_scc1 q4_quit"
+    asm volatile("ds_read_b32 %[v], %[v]\n\ts_waitcnt lgkmcnt(0)\n\tv_readfirstlane_b32 vcc_lo, %[v]\n\ts_cmp_lg_u32 vcc_lo, 0\n\ts_mov_b64 vcc, %[ka]\n\ts_cbranch_scc1 78b"
                  : [v] "+v"(v) : Q4_KA : "vcc", "scc", "memory");
 }
 // after spin rounds without the data
 template <int PLACE> static __device__ __forceinline__ void q4_look_up(uint32_t spin) {
     q4_check_stop(q4_ask_stop());
-    asm volatile("s_mov_b32 m0, %[place]\n\ts_cmp_ge_u32 %[spin], %[most]\n\ts_cbranch_scc1 q4_hang"
+    asm volatile("s_mov_b32 m0, %[place]\n\ts_cmp_ge_u32 %[spin], %[most]\n\ts_cbranch_scc1 77b"
                  :: [spin] "s"(spin), [place] "i"(PLACE), [most] "i"(V2_SPIN) : "scc", "m0", "memory");
 }
 // 16-byte chunks, the token is the upper half of the last word
@@ -1565,7 +1565,7 @@ static __device__ __forceinline__ int q4_before(VM_L const uint32_t * C, int & s
 }
 
 // score of every own pool: replaces its cell in SC, -1: not visible
-static __device__ __forceinline__ void q4_scores(const q4_args & A, const VM_C q4_layer & Y, VM_L uint32_t * SC, VM_L const float * IQ, VM_L const vm_u4 * NP,
+template <class LY> static __device__ __forceinline__ void q4_scores(const q4_args & A, const VM_C LY & Y, VM_L uint32_t * SC, VM_L const float * IQ, VM_L const vm_u4 * NP,
                                                  int n, int fresh, float g0, float g1, float g2, float g3) {
     Q4_OP("scores");
     const int t = v2_tid(), seg = t & 15, wave = t >> 6, gr = (t >> 4) & 3;
