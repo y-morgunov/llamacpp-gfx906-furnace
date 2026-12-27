@@ -1263,7 +1263,7 @@ struct llama_moe_cache::impl {
         }
         const int h = w.last == 0 ? 1 : 0;
         // the places are read by an upload that is still in flight: a copy for each batch in flight
-        std::vector<int32_t> & big = maps[(il*4 + (maps_next[il]++ & 3))];
+        std::vector<int32_t> & big = maps[(il*8 + (maps_next[il]++ & 7))];
         big.resize(c.n_expert);
         fills.clear();
         for (int32_t e = 0, i = 0; e < c.n_expert; ++e) {
