@@ -505,6 +505,10 @@ static void vm_finish(size_t keep = 0);
 static void q4_home();
 static bool q4_can_go_ahead(const std::vector<vm_wait> & W);
 
+void ggml_cuda_vm_wait(int device, void * event) {
+    CUDA_CHECK(hipStreamWaitEvent(g_vm.card[device].stream, (hipEvent_t) event, 0));
+}
+
 void ggml_cuda_vm_free_range(const void * base, size_t size) {
     vm_state & S = g_vm;
     std::lock_guard<std::recursive_mutex> lock(S.mu);
@@ -1683,6 +1687,7 @@ bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context & ctx, ggml_cgraph * c
 bool ggml_cuda_vm_graph_compute(ggml_backend_cuda_context &, ggml_cgraph *, const vm_run &) { return false; }
 void ggml_cuda_vm_check(ggml_backend_cuda_context &, const ggml_cgraph *) {}
 void ggml_cuda_vm_cuts(ggml_backend_cuda_context &, ggml_cgraph *, const std::function<void()> &) {}
+void ggml_cuda_vm_wait(int, void *) {}
 void ggml_cuda_vm_free_range(const void *, size_t) {}
 
 void ggml_cuda_vm_flush(const ggml_backend_cuda_context *, bool) {}

@@ -74,6 +74,9 @@ public:
     // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
 
+    // on: only graphs of single tokens run from now on, the compute buffer of the others may hold experts
+    void set_single(bool on);
+
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
 

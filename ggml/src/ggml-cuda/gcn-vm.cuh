@@ -21,6 +21,8 @@ void ggml_cuda_vm_check(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
 void ggml_cuda_vm_cuts(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const std::function<void()> & run);
 
 // drops weight copies made from [base, base + size)
+// the next launch on the card waits for the event
+void ggml_cuda_vm_wait(int device, void * event);
 void ggml_cuda_vm_free_range(const void * base, size_t size);
 
 // The splits of a token are collected and launched as one program after the last one. Until then the backend functions report

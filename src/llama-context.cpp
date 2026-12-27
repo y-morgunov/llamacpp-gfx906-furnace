@@ -2140,6 +2140,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * gf  = res->get_gf();
 
     const bool active = single ? single->active : gf_res_prev_active == res;
+    if (moe_cache) {
+        moe_cache->set_single(single != nullptr);
+    }
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -3923,6 +3926,9 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    if (moe_cache) {
+        moe_cache->set_single(single != nullptr);
+    }
 
     auto status = turboprefill.stage != 0
             ? ggml_backend_sched_graph_compute_async_turboprefill(sched.get(), gf, turboprefill.stage)

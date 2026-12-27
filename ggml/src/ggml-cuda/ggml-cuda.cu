@@ -1110,10 +1110,103 @@ struct ggml_backend_cuda_buffer_context {
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
+    std::function<void()> release; // instead of cudaFree
+
     ~ggml_backend_cuda_buffer_context() {
+        if (release) {
+            release();
+            return;
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
+
+#if defined(GGML_USE_HIP)
+// Memory with two addresses: the end of the banks of the MoE cache, and the start of the next large buffer (the compute buffer).
+// The users take turns, see llama_moe_cache::set_single()
+struct ggml_cuda_lent {
+    static constexpr size_t chunk = (size_t) 32 << 20;
+    std::vector<hipMemGenericAllocationHandle_t> mem;
+    bool used = false; // a buffer has it
+};
+static ggml_cuda_lent g_lent[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_cuda_vmem_create(int device, size_t size, hipMemGenericAllocationHandle_t * res) {
+    hipMemAllocationProp prop = {};
+    prop.type          = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id   = device;
+    if (hipMemCreate(res, size, &prop, 0) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return true;
+}
+
+// maps the parts one after another, own: those that are freed with the mapping
+struct ggml_cuda_vmap {
+    struct part { hipMemGenericAllocationHandle_t mem; size_t size; bool own; };
+    std::vector<part> parts;
+    char * base = nullptr;
+    size_t size = 0;
+    void add(hipMemGenericAllocationHandle_t mem, size_t n, bool own) {
+        parts.push_back({ mem, n, own });
+        size += n;
+    }
+    void map(int device) {
+        CUDA_CHECK(hipMemAddressReserve((void **) &base, size, 0, nullptr, 0));
+        size_t at = 0;
+        for (const part & p : parts) {
+            CUDA_CHECK(hipMemMap(base + at, p.size, 0, p.mem, 0));
+            at += p.size;
+        }
+        hipMemAccessDesc d = {};
+        d.location.type = hipMemLocationTypeDevice;
+        d.location.id   = device;
+        d.flags         = hipMemAccessFlagsProtReadWrite;
+        CUDA_CHECK(hipMemSetAccess(base, size, &d, 1));
+    }
+    void unmap() {
+        size_t at = 0;
+        for (const part & p : parts) {
+            CUDA_CHECK(hipMemUnmap(base + at, p.size));
+            at += p.size;
+            if (p.own) {
+                CUDA_CHECK(hipMemRelease(p.mem));
+            }
+        }
+        CUDA_CHECK(hipMemAddressFree(base, size));
+    }
+};
+
+static void * ggml_cuda_malloc_lent(int device, size_t size, std::function<void()> & release) {
+    ggml_cuda_lent & l = g_lent[device];
+    const size_t total = l.mem.size()*ggml_cuda_lent::chunk;
+    if (total == 0 || l.used || size < total/2) {
+        return nullptr;
+    }
+    auto m = std::make_shared<ggml_cuda_vmap>();
+    for (size_t i = 0; i < l.mem.size() && m->size < size; i++) {
+        m->add(l.mem[i], ggml_cuda_lent::chunk, false);
+    }
+    if (m->size < size) {
+        const size_t rest = GGML_PAD(size - m->size, (size_t) 2 << 20);
+        hipMemGenericAllocationHandle_t h;
+        if (!ggml_cuda_vmem_create(device, rest, &h)) {
+            return nullptr;
+        }
+        m->add(h, rest, true);
+    }
+    m->map(device);
+    l.used = true;
+    release = [m, device] {
+        CUDA_CHECK(hipDeviceSynchronize());
+        m->unmap();
+        g_lent[device].used = false;
+    };
+    return m->base;
+}
+#endif
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1473,6 +1566,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_cuda_set_device(buft_ctx->device);
 
     void * dev_ptr;
+#if defined(GGML_USE_HIP)
+    std::function<void()> release;
+    if (void * p = ggml_cuda_malloc_lent(buft_ctx->device, size, release)) {
+        ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, p);
+        ctx->release = std::move(release);
+        return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+    }
+#endif
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
@@ -4341,10 +4442,63 @@ static int ggml_backend_cuda_side_event(ggml_backend_t backend, int op, void ** 
         case 3: CUDA_CHECK(cudaEventRecord(e, ctx->stream(ctx->device, GGML_CUDA_MAX_STREAMS - 1))); break;
         case 4: CUDA_CHECK(cudaStreamWaitEvent(ctx->stream(), e, 0)); break;
         case 5: CUDA_CHECK(cudaEventDestroy(e)); break;
+        case 7: ggml_cuda_vm_wait(ctx->device, e); break;
         case 6: { const cudaError_t r = hipEventQuery(e); if (r != cudaSuccess) { (void) cudaGetLastError(); } return r == cudaSuccess; }
     }
     return 0;
 }
+#if defined(GGML_USE_HIP)
+// n tensors of all[i] bytes, the part after own[i] is in memory that the next large buffer of the card has too
+static ggml_backend_buffer_t ggml_backend_cuda_alloc_lend(ggml_backend_buffer_type_t buft, int n, const size_t * own, const size_t * all, void ** addr) {
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, 128); // the interface of the type
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    const int device = ctx->device;
+    ggml_cuda_set_device(device);
+    ggml_cuda_lent & l = g_lent[device];
+    GGML_ASSERT(l.mem.empty());
+    auto m = std::make_shared<ggml_cuda_vmap>();
+    std::vector<size_t> at;
+    for (int i = 0; i < n; i++) {
+        at.push_back(m->size);
+        const size_t head = GGML_PAD(own[i], (size_t) 2 << 20);
+        hipMemGenericAllocationHandle_t h;
+        if (!ggml_cuda_vmem_create(device, head, &h)) {
+            return nullptr;
+        }
+        m->add(h, head, true);
+        for (size_t k = head; k < all[i]; k += ggml_cuda_lent::chunk) {
+            if (!ggml_cuda_vmem_create(device, ggml_cuda_lent::chunk, &h)) {
+                return nullptr;
+            }
+            l.mem.push_back(h);
+            m->add(h, ggml_cuda_lent::chunk, false);
+        }
+    }
+    m->map(device);
+    for (int i = 0; i < n; i++) {
+        addr[i] = m->base + at[i];
+    }
+    CUDA_CHECK(cudaFree(ctx->dev_ptr));
+    ctx->dev_ptr = m->base;
+    buf->size    = m->size;
+    ctx->release = [m, device] {
+        CUDA_CHECK(hipDeviceSynchronize());
+        m->unmap();
+        if (!g_lent[device].used) {
+            for (auto h : g_lent[device].mem) {
+                CUDA_CHECK(hipMemRelease(h));
+            }
+        }
+        g_lent[device].mem.clear();
+    };
+    GGML_LOG_INFO("%s: device %d: %.2f MiB of %.2f MiB are lent\n", __func__, device, l.mem.size()*ggml_cuda_lent::chunk/1048576.0, m->size/1048576.0);
+    return buf;
+}
+#endif
+
 static void ggml_backend_cuda_set_raw_side(ggml_backend_t backend, void * dst, const void * data, size_t size) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx->device);
@@ -11648,6 +11802,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_side_event") == 0) {
         return (void *) ggml_backend_cuda_side_event;
     }
+#if defined(GGML_USE_HIP)
+    if (strcmp(name, "ggml_backend_alloc_lend") == 0) {
+        return (void *) ggml_backend_cuda_alloc_lend;
+    }
+#endif
     if (strcmp(name, "ggml_backend_set_raw_async") == 0) {
         return (void *) ggml_backend_cuda_set_raw_async;
     }
