@@ -1090,6 +1090,18 @@ void ggml_cuda_vm_settle() {
     q4_home();
 }
 
+void ggml_cuda_vm_drain() {
+    vm_state & S = g_vm;
+    std::lock_guard<std::recursive_mutex> lock(S.mu);
+    ggml_cuda_vm_flush(nullptr, true);
+    int n = 0;
+    CUDA_CHECK(hipGetDeviceCount(&n));
+    for (int c = 0; c < n; c++) {
+        ggml_cuda_set_device(c);
+        CUDA_CHECK(hipDeviceSynchronize());
+    }
+}
+
 // a token ahead that cannot be launched as a whole is dropped, the regular kernels would overwrite the states
 static bool vm_refuse() {
     vm_state & S = g_vm;
@@ -1712,6 +1724,7 @@ void ggml_cuda_vm_free_range(const void *, size_t) {}
 
 void ggml_cuda_vm_flush(const ggml_backend_cuda_context *, bool) {}
 void ggml_cuda_vm_settle() {}
+void ggml_cuda_vm_drain() {}
 void ggml_cuda_vm_aside(bool) {}
 bool ggml_cuda_vm_get(const ggml_backend_cuda_context &, const ggml_tensor *, void *, size_t, size_t) { return false; }
 bool ggml_cuda_vm_defer(const ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const std::function<void()> &) { return false; }

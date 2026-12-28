@@ -11871,6 +11871,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_token_adopt") == 0) {
         return (void *)ggml_cuda_vm_token_adopt;
     }
+    if (strcmp(name, "ggml_backend_drain") == 0) {
+        return (void *)ggml_cuda_vm_drain;
+    }
     if (strcmp(name, "ggml_backend_token_cancel") == 0) {
         return (void *)ggml_cuda_vm_token_cancel;
     }

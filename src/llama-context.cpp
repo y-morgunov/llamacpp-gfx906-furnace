@@ -532,6 +532,7 @@ llama_context::llama_context(
                     token_ahead_fn  = (decltype(token_ahead_fn))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_ahead");
                     token_adopt_fn  = (decltype(token_adopt_fn))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_adopt");
                     token_cancel_fn = (decltype(token_cancel_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_token_cancel");
+                    drain_fn        = (decltype(drain_fn))        ggml_backend_reg_get_proc_address(reg, "ggml_backend_drain");
                     draft_load_fn   = (decltype(draft_load_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_load");
                     draft_rows_fn   = (decltype(draft_rows_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_rows");
                     draft_feed_fn   = (decltype(draft_feed_fn))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_draft_feed");
@@ -678,6 +679,9 @@ llama_context::~llama_context() {
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    if (drain_fn) { // uploads on the side streams and cancelled launches still use the memory
+        drain_fn();
+    }
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();

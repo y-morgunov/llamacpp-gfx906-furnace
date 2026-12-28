@@ -30,6 +30,7 @@ void ggml_cuda_vm_free_range(const void * base, size_t size);
 // launches the waiting splits if ctx is among them, nullptr: in any case, and waits for the results of a whole token
 // ahead: also of tokens that nobody has asked for yet
 void ggml_cuda_vm_flush(const ggml_backend_cuda_context * ctx, bool ahead = true);
+void ggml_cuda_vm_drain(); // every queue of every card, with the launches that were cancelled
 // before copies by the DMA engines: the caches of the cards have to be written back
 void ggml_cuda_vm_settle();
 // true: dst gets the logits before the next flush of ctx, the tensor itself is not written

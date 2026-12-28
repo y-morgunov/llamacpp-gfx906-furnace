@@ -1368,7 +1368,8 @@ struct ggml_backend_sched {
 // large inputs of a device, e.g. the results of the previous one: one copy is in use and one arrives,
 // the wait for the older one is on the device, so more copies would only take memory
 static bool ggml_backend_sched_two_copies(ggml_backend_sched_t sched, const struct ggml_tensor * src) {
-    return sched->n_copies >= 4 && sched->n_copies % 2 == 0 && ggml_nbytes(src) >= (32u << 20) &&
+    // not by the size of the batch: another number of copies than in the reserved graph would allocate the graph anew
+    return sched->n_copies >= 4 && sched->n_copies % 2 == 0 && ggml_nrows(src) >= 64 && ggml_row_size(src->type, src->ne[0]) >= 8192 &&
         (src->buffer == NULL || ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 }
 
@@ -2196,10 +2197,12 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
+    int  changed = -1; // the first node or leaf
     for (int i = 0; i < sched->graph.n_nodes; i++) {
         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
             sched->bufts[sched->node_backend_ids[i]] != sched->bufts[sched->prev_node_backend_ids[i]]) {
             backend_ids_changed = true;
+            changed = i;
             break;
         }
     }
@@ -2208,6 +2211,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             if (sched->leaf_backend_ids[i] != sched->prev_leaf_backend_ids[i] &&
                 sched->bufts[sched->leaf_backend_ids[i]] != sched->bufts[sched->prev_leaf_backend_ids[i]]) {
                 backend_ids_changed = true;
+                changed = sched->graph.n_nodes + i;
                 break;
             }
         }
@@ -2223,6 +2227,12 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             if (sched_time) {
                 GGML_LOG_INFO("%s: graph reallocation: backend_ids_changed = %d, nodes = %d, leafs = %d (syncs every backend)\n", __func__,
                         backend_ids_changed, sched->graph.n_nodes, sched->graph.n_leafs);
+                if (changed >= 0) {
+                    const int n = sched->graph.n_nodes, i = changed < n ? changed : changed - n;
+                    const struct ggml_tensor * t = changed < n ? sched->graph.nodes[i] : sched->graph.leafs[i];
+                    GGML_LOG_INFO("%s: %s %d %s: backend %d -> %d\n", __func__, changed < n ? "node" : "leaf", i, t->name,
+                            (changed < n ? sched->prev_node_backend_ids : sched->prev_leaf_backend_ids)[i], (changed < n ? sched->node_backend_ids : sched->leaf_backend_ids)[i]);
+                }
             }
         }
 

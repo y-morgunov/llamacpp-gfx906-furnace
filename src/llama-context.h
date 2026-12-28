@@ -456,6 +456,7 @@ private:
     uint64_t (*token_ahead_fn) ()            = nullptr;
     bool     (*token_adopt_fn) (uint64_t id) = nullptr;
     void     (*token_cancel_fn)(uint64_t id) = nullptr;
+    void     (*drain_fn)() = nullptr;
     ggml_backend_sched_link_callback token_link_fn = nullptr;
 
     // Lookahead, see llama_set_lookahead(): passes of tokens that are not confirmed yet, in the order of their positions.
