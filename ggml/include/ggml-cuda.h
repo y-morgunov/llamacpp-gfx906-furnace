@@ -61,6 +61,15 @@ struct ggml_cuda_moe_part {
     const int32_t * places;  // expert -> place there, -1: not on this card. Stays as it is while the kernels run
 };
 
+// what the host adds to such a layer, all of it in host memory
+struct ggml_cuda_moe_host {
+    const float *    x;      // inputs of the experts, [n_tokens][2560], there already
+    const float *    y;      // outputs of the experts that the CPU computes, times their weights: [rows][2560], nullptr: none
+    const int32_t *  rows;   // [n_tokens + 1] first row of a token
+    const uint32_t * done;   // gets seq when y is complete
+    uint32_t         seq;
+};
+
 struct ggml_cuda_moe_iface {
     void * ctx;
     // the regular kernels have come to the lookup, they need all experts of src[1] on the card

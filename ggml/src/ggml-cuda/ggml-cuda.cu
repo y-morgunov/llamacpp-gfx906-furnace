@@ -11803,6 +11803,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_moe_spread") == 0) {
         return (void *) ggml_backend_cuda_moe_spread;
     }
+    if (strcmp(name, "ggml_backend_moe_host_alloc") == 0) {
+        return (void *) ggml_backend_cuda_moe_host_alloc;
+    }
     if (strcmp(name, "ggml_backend_moe_area") == 0) {
         return (void *) ggml_backend_cuda_moe_area;
     }

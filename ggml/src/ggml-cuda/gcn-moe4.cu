@@ -556,7 +556,7 @@ static int moe4_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph,
     a.out     = (float *) down->data; // may lie over x or ids: both are read before the first write
     ggml_cuda_pool_alloc<char> scratch(ctx.pool());
     char * p = scratch.alloc(ggml_cuda_moe4_scratch(T*U) + 256);
-    const auto * parts = slots ? ggml_cuda_spread_find(slots->data) : nullptr;
+    ggml_cuda_spread * parts = slots ? ggml_cuda_spread_find(slots->data) : nullptr;
     if (parts) {
         ggml_cuda_spread_start(ctx, a, *parts);
     }
