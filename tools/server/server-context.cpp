@@ -39,6 +39,7 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <future>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -2779,18 +2780,38 @@ private:
         return true;
     }
 
+    // the copies out of the staging memory have a thread of their own: they take tens of ms, tokens should not wait for them
+    std::vector<ckpt_pending> ckpts_moving;
+    std::future<void>         ckpt_move;
+
+    void ckpt_move_end() {
+        if (ckpt_move.valid()) {
+            ckpt_move.get();
+            for (auto & cur : ckpts_moving) {
+                ckpt_bufs.push_back(std::move(cur.buf));
+            }
+            ckpts_moving.clear();
+        }
+    }
+
     // moves the finished checkpoints out of the staging memory
     void ckpt_move_ready() {
+        if (ckpts_pending.empty() || (ckpt_move.valid() && ckpt_move.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+            return;
+        }
+        ckpt_move_end();
         std::vector<ckpt_pending> rest;
         for (auto & cur : ckpts_pending) {
-            if (!cur.ready) {
-                rest.push_back(std::move(cur));
-                continue;
-            }
-            memcpy(cur.ckpt->data_tgt.data(), ggml_backend_buffer_get_base(cur.buf.get()), cur.ckpt->data_tgt.size());
-            ckpt_bufs.push_back(std::move(cur.buf));
+            (cur.ready ? ckpts_moving : rest).push_back(std::move(cur));
         }
         ckpts_pending = std::move(rest);
+        if (!ckpts_moving.empty()) {
+            ckpt_move = std::async(std::launch::async, [this]() {
+                for (auto & cur : ckpts_moving) {
+                    memcpy(cur.ckpt->data_tgt.data(), ggml_backend_buffer_get_base(cur.buf.get()), cur.ckpt->data_tgt.size());
+                }
+            });
+        }
     }
 
     void ckpt_set_ready() {
@@ -2801,10 +2822,12 @@ private:
 
     // everyone who reads checkpoint data has to call this first
     void ckpt_flush() {
+        ckpt_move_end();
         if (!ckpts_pending.empty()) {
             llama_synchronize(ctx_tgt);
             ckpt_set_ready();
             ckpt_move_ready();
+            ckpt_move_end();
         }
     }
 
