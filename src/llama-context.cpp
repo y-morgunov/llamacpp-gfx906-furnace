@@ -2157,7 +2157,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && active && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    // to reuse a graph is to wait for its last run: a prompt batch in a pipeline gets a new one
+    const bool in_pipeline = cparams.pipeline_parallel && ubatch.n_tokens >= 256;
+    if (!graph_reuse_disable && !in_pipeline && active && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running

@@ -1318,6 +1318,11 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
+uint32_t llama_kv_cache::get_n_kv_min_prompt() const {
+    // the scheduler keeps two copies of a mask with rows of 8 KB and more, as in the reserved graph
+    return model.arch == LLM_ARCH_NEMOCHONK ? GGML_PAD(hparams.indexer_top_k + 1, 4096) : 0;
+}
+
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     if (ubatch.n_seqs_unq == 1) {
         return 1;
@@ -3041,6 +3046,9 @@ bool llama_kv_cache_context::apply() {
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+    if (ubatches[i_cur].n_tokens > 1) {
+        n_kv = std::max<uint32_t>(n_kv, std::min(kv->get_n_kv_min_prompt(), kv->get_size()));
+    }
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
     return true;
