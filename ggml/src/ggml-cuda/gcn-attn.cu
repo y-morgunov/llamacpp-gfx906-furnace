@@ -375,6 +375,171 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(51
 #endif
 }
 
+// The same for single cells: a wave of the group takes its share of the words of the eight queries. The sets of the cells are counted,
+// that gives the packs; then the cells go to their places
+static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(512) fa_pack_cells(const ggml_cuda_fa_args) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const fa_kargs ka = (fa_kargs) __builtin_amdgcn_kernarg_segment_ptr();
+    __shared__ uint32_t hist[256], act[2*FA_LP], ord[FA_LP], sum[2];
+    typedef __attribute__((address_space(1))) uint32_t * u32p;
+    const uint32_t lane = threadIdx.x & 63, wave = FA_U(threadIdx.x >> 6), g = blockIdx.x, T = FA_ARG(T), nw = (uint32_t) FA_ARG(n_kv) >> 5, LP = FA_ARG(LP);
+    const uint32_t rows = (nw + 511) >> 9;
+    const moe_gptr pick = (moe_gptr) FA_ARG(pick) + (size_t) (g*8)*(nw*4);
+    auto rank_of = [](uint32_t m) MOE_INL { m ^= m >> 4; m ^= m >> 2; return m ^ (m >> 1); }; // place of a set in the Gray order
+    // f(cell, set of its queries) for the cells of this lane that some query takes
+    auto each = [&](auto f) MOE_INL {
+#pragma unroll 1
+        for (uint32_t r = 0; r < rows; r++) {
+            const uint32_t w = r*512 + threadIdx.x;
+            uint32_t u[8], any = 0;
+#pragma unroll
+            for (uint32_t q = 0; q < 8; q++) {
+                u[q] = g*8 + q < T && w < nw ? moe_gload<uint32_t>(pick + (size_t) (q*nw*4) + w*4) : 0;
+            }
+#pragma unroll
+            for (int q = 0; q < 8; q++) {
+                any |= u[q];
+            }
+#pragma unroll 1
+            while (any) {
+                const uint32_t b = __builtin_ctz(any);
+                uint32_t set = 0;
+#pragma unroll
+                for (int q = 7; q >= 0; q--) {
+                    set = set << 1 | __builtin_amdgcn_ubfe(u[q], b, 1);
+                }
+                f(w*32 + b, set);
+                any &= any - 1;
+            }
+        }
+    };
+    bool alone = false;
+    uint32_t nb;
+#pragma unroll 1
+    for (;; alone = true) { // when too many packs are taken by many queries: each query gets cells of its own
+        for (uint32_t i = threadIdx.x; i < 2*FA_LP; i += 512) {
+            act[i] = 0;
+        }
+        if (wave < 4) {
+            hist[threadIdx.x] = 0;
+        }
+        __syncthreads();
+        each([&](const uint32_t, uint32_t set) MOE_INL {
+            if (!alone) {
+                atomicAdd(&hist[rank_of(set)], 1u);
+            } else {
+#pragma unroll 1
+                for (; set; set &= set - 1) {
+                    atomicAdd(&hist[rank_of(set & -set)], 1u);
+                }
+            }
+        });
+        __syncthreads();
+        if (wave == 0) {
+            uint32_t n = 0;
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const uint32_t i = r*64 + lane, c = hist[i], e = moe_exscan(c) + n;
+                hist[i] = e;
+                n = FA_L(e + c, 63);
+#pragma unroll 1
+                for (uint32_t h = e >> 5; c && h*32 < e + c && h < 2*FA_LP; h++) {
+                    atomicOr(&act[h], i ^ i >> 1);
+                }
+            }
+            sum[0] = n;
+        }
+        __syncthreads();
+        nb = FA_U(sum[0]);
+        if (wave == 0) {
+            uint32_t n = 0;
+#pragma unroll
+            for (int r = 0; r < (2*FA_LP + 63)/64; r++) {
+                n += r*64 + lane < 2*FA_LP ? __popc(act[min(r*64 + lane, 2u*FA_LP - 1)]) : 0;
+            }
+            n += ggml_cuda_shfl_xor(n, 1, 64); n += ggml_cuda_shfl_xor(n, 2, 64); n += ggml_cuda_shfl_xor(n, 4, 64);
+            n += ggml_cuda_shfl_xor(n, 8, 64); n += ggml_cuda_shfl_xor(n, 16, 64); n += ggml_cuda_shfl_xor(n, 32, 64);
+            sum[1] = n;
+        }
+        __syncthreads();
+        if (alone || (nb <= LP*64 && FA_U(sum[1]) <= (uint32_t) FA_ARG(CAP))) {
+            break;
+        }
+    }
+
+    const uint32_t np = (nb + 63) >> 6;
+    __attribute__((address_space(1))) int32_t * cells = (__attribute__((address_space(1))) int32_t *) FA_ARG(cells) + (size_t) (g*LP*64);
+    __attribute__((address_space(1))) uint8_t * bits  = (__attribute__((address_space(1))) uint8_t *) FA_ARG(bits) + (size_t) (g*LP*64);
+    if (wave == 0) { // packs taken by more queries first
+        constexpr int R = (FA_LP + 63)/64;
+        uint32_t a[R][2], o[R], c[R], n = 0;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint32_t p = min(r*64 + lane, FA_LP - 1u);
+            a[r][0] = act[p*2];
+            a[r][1] = act[p*2 + 1];
+            c[r]    = r*64 + lane < np ? __popc(a[r][0] | a[r][1]) : 0;
+            o[r]    = 0;
+        }
+#pragma unroll 1
+        for (uint32_t k = 8; k > 0; k--) {
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const uint64_t m = __builtin_amdgcn_ballot_w64(c[r] == k);
+                o[r] = c[r] == k ? n + __builtin_amdgcn_mbcnt_hi((uint32_t) (m >> 32), __builtin_amdgcn_mbcnt_lo((uint32_t) m, 0)) : o[r];
+                n += __builtin_popcountll(m);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (r*64 + lane < np) {
+                ord[r*64 + lane] = o[r];
+                act[o[r]*2]      = a[r][0];
+                act[o[r]*2 + 1]  = a[r][1];
+            }
+        }
+        const uint32_t i = nb + lane;
+        if (i < np*64) {
+            const uint32_t f = ord[i >> 6]*64 + (i & 63);
+            cells[f] = 0;
+            bits[f]  = 0;
+        }
+    }
+    __syncthreads();
+    each([&](const uint32_t cell, uint32_t set) MOE_INL {
+        auto put = [&](const uint32_t x) MOE_INL {
+            const uint32_t at = atomicAdd(&hist[rank_of(x)], 1u), f = ord[at >> 6]*64 + (at & 63);
+            cells[f] = cell;
+            bits[f]  = x;
+        };
+        if (!alone) {
+            put(set);
+        } else {
+#pragma unroll 1
+            for (; set; set &= set - 1) {
+                put(set & -set);
+            }
+        }
+    });
+    if (wave == 0) {
+        uint32_t n = 0;
+#pragma unroll 1
+        for (uint32_t r = 0; r*64 < 2*np; r++) {
+            const uint32_t s = r*64 + lane, a = s < 2*np ? act[min(s, 2u*FA_LP - 1)] : 0, c = __popc(a), e = moe_exscan(c) + n;
+            n = FA_L(e + c, 63);
+            if (s < 2*np) {
+                ((u32p) FA_ARG(info))[(size_t) (g*LP*2 + s)] = a | e << 8 | FA_APART;
+            }
+        }
+        if (lane == 0) {
+            ((u32p) FA_ARG(np))[g] = np | n << 16;
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Queries as fp16 of powers of two, cleared counters, and the parts of fa_values. A wave per query and per part
 #define FA_COST_REC 17 // of a record and of half a pack
 #define FA_COST_SET 10
@@ -438,7 +603,7 @@ static __global__ void __launch_bounds__(256) fa_query(const ggml_cuda_fa_args) 
 }
 
 // Scores and weights. A workgroup takes units of four packs of a row, one per wave: the waves read the same queries at the same time
-template <int H>
+template <int H, bool CELLS = false>
 static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(256) fa_scores(const ggml_cuda_fa_args) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const fa_kargs ka = (fa_kargs) __builtin_amdgcn_kernarg_segment_ptr();
@@ -472,6 +637,14 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(2
                 inf   = moe_sload<moe_i2>((moe_sptr) (uintptr_t) FA_ARG(info) + (size_t) (at*8));
                 act   = (inf.x | inf.y) & 255;
                 first = __builtin_ctz(act);
+                if constexpr (CELLS) { // a lane reads its cell by itself
+                    const uint32_t c = moe_gload<uint32_t>((moe_gptr) FA_ARG(cells) + (size_t) (at*256) + lane*4)*512;
+                    bits = moe_gload<uint8_t>((moe_gptr) FA_ARG(bits) + (size_t) (at*64) + lane);
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        off[i] = c + i*16;
+                    }
+                } else {
                 const moe_i4 c = moe_gload<moe_i4>((moe_gptr) FA_ARG(cells) + (size_t) b*4);
                 bits  = moe_gload<uint32_t>((moe_gptr) FA_ARG(bits) + b) >> (lane & 3);
 #pragma unroll
@@ -479,8 +652,9 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(2
                     off[i] = c[i]*1024 + (lane & 3)*16;
                     asm volatile("" : "+v"(off[i]));
                 }
+                }
             }
-            moe_gptr kb = (moe_gptr) FA_ARG(k) + (size_t) ((row & 1)*512);
+            moe_gptr kb = (moe_gptr) FA_ARG(k) + (size_t) (CELLS ? 0 : (row & 1)*512);
             moe_i4   raw[4];
             uint32_t k[16];
             auto issue = [&]() MOE_INL {
@@ -501,7 +675,14 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(2
             moe_i16  x0 = moe_sload_now<moe_i16>(xp + po[0]), x1 = moe_sload_now<moe_i16>(xp + po[0] + 64);
 #pragma unroll 1
             for (int step = 0; step < 8; step++) {
-                fa_transpose(raw, k);
+                if constexpr (CELLS) {
+#pragma unroll
+                    for (int i = 0; i < 16; i++) {
+                        k[i] = raw[i >> 2][i & 3];
+                    }
+                } else {
+                    fa_transpose(raw, k);
+                }
                 if (wave == (uint32_t) (step & 3)) { // queries of the step after the next one to L2
                     asm volatile("" :: "v"(pf));
                     pf = moe_gload<int>(qv + (size_t) (((step + FA_PK) & 7)*4096) + lane*64);
@@ -549,7 +730,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(2
                 constexpr int q = decltype(Q)::value;
                 auto place = [&](const uint32_t w) MOE_INL { return (w >> q) & 1 ? (row*CAP + FA_FIRST(w) + __builtin_popcount(w & ((1u << q) - 1)))*FA_REC : trash; };
                 const uint32_t o0 = place(inf.x), o1 = place(inf.y), o = lane < 32 ? o0 : o1;
-                const bool take = (bits >> (q*4)) & 1;
+                const bool take = (bits >> (CELLS ? q : q*4)) & 1;
                 float s[8], m[8], w[8];
                 if constexpr (H < 8) {
 #pragma unroll
@@ -603,7 +784,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(2
 }
 
 // Sums of the values. The rows are cut into ng parts of equal cost; a wave has a quarter of the 256 values for all heads of a row
-template <int H>
+template <int H, bool CELLS = false>
 static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(256) fa_values(const ggml_cuda_fa_args) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const fa_kargs ka = (fa_kargs) __builtin_amdgcn_kernarg_segment_ptr();
@@ -632,11 +813,11 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(2
             blocks(s0);
             uint32_t raw[32], act = FA_L(in, 0);
             auto issue = [&](const uint32_t i) MOE_INL { // of the half pack of act
-                const moe_gptr vb = (moe_gptr) FA_ARG(v) + (size_t) (kv*512);
-                if (act & FA_APART) {
+                const moe_gptr vb = (moe_gptr) FA_ARG(v) + (size_t) (CELLS ? 0 : kv*512);
+                if (CELLS || (act & FA_APART)) {
 #pragma unroll
                     for (int b = 0; b < 32; b++) {
-                        raw[b] = moe_gload<uint32_t>(vb + (size_t) (uint32_t) FA_L(id[b & 3], i*8 + (b >> 2))*1024 + off);
+                        raw[b] = moe_gload<uint32_t>(vb + (size_t) (uint32_t) FA_L(id[b & 3], i*8 + (b >> 2))*(CELLS ? 512 : 1024) + off);
                     }
                 } else {
 #pragma unroll
@@ -808,6 +989,19 @@ size_t ggml_cuda_fa_plan(ggml_cuda_fa_args & a, const int n_pool, char * mem) {
         a.qf2    = place(G*2*FA_QS + 4096);
     }
     return at;
+}
+
+size_t ggml_cuda_fa_plan_cells(ggml_cuda_fa_args & a, char * mem) {
+    const size_t n = ggml_cuda_fa_plan(a, 1 << 20, mem);
+    GGML_ASSERT(a.LP == FA_LP && a.CAP == FA_CAP && a.nh == 16 && !a.qf2);
+    return n;
+}
+
+void ggml_cuda_fa_run_cells(const ggml_cuda_fa_args & a, cudaStream_t stream) {
+    fa_pack_cells<<<a.G, 512, 0, stream>>>(a);
+    fa_query<8><<<dim3(std::max((a.T + 3)/4, a.ng/4 + 1)), 256, 0, stream>>>(a);
+    fa_scores<8, true><<<FA_GROUPS, 256, 0, stream>>>(a);
+    fa_values<8, true><<<a.ng, 256, 0, stream>>>(a);
 }
 
 void ggml_cuda_fa_run(const ggml_cuda_fa_args & a, cudaStream_t stream) {

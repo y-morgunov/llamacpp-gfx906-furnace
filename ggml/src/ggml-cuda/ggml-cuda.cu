@@ -82,6 +82,7 @@
 #include "ggml-cuda/gcn-moe.cuh"
 #include "ggml-cuda/gcn-moe4.cuh"
 #include "ggml-cuda/gcn-qsa.cuh"
+#include "ggml-cuda/gcn-tka.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -8046,7 +8047,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 #if defined(GGML_USE_HIP)
     // choice of the pools and attention over them in a prompt batch
     if (no_concurrent && node->op == GGML_OP_LIGHTNING_INDEXER) {
-        const int n = ggml_cuda_try_qsa(*cuda_ctx, cgraph, i);
+        int n = ggml_cuda_try_qsa(*cuda_ctx, cgraph, i);
+        if (n == 0) {
+            n = ggml_cuda_try_tka(*cuda_ctx, cgraph, i);
+        }
         if (n > 0) {
             return n;
         }

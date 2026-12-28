@@ -32,6 +32,7 @@ struct ggml_cuda_fa_args {
     uint32_t *   start;   // [ng + 1] row << 16 | half pack: where the workgroups of fa_values start, from fa_query
     float *      part;    // [ng][2][wave] sums of rows that are cut
     uint32_t *   cnt;     // [0] next unit of work, [row] units done, [row][wave] half packs done
+    const uint64_t * pick; // [T][n_kv/64] cells that a query takes: packs of 64 single cells, one KV head, cells and bits by lane
     char *       qf2;     // qf, start and cnt of the second pass
     uint32_t *   start2, * cnt2;
 };
@@ -42,4 +43,6 @@ struct ggml_cuda_fa_args {
 #if defined(GGML_USE_HIP)
 size_t ggml_cuda_fa_plan(ggml_cuda_fa_args & a, int n_pool, char * mem); // sizes and places of the buffers, returns the bytes they take
 void   ggml_cuda_fa_run(const ggml_cuda_fa_args & a, cudaStream_t stream);
+size_t ggml_cuda_fa_plan_cells(ggml_cuda_fa_args & a, char * mem); // the same for the cells of pick, 16 query heads
+void   ggml_cuda_fa_run_cells(const ggml_cuda_fa_args & a, cudaStream_t stream);
 #endif
