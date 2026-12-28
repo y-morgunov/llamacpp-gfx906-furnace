@@ -1,5 +1,6 @@
 #include "internal-ops.cuh"
 #include "mtp-shortlist.cuh"
+#include "gcn-gdp.cuh"
 
 #include <algorithm>
 
@@ -665,6 +666,49 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 #endif
 }
 
+// q, k, v, conv weights, logits of beta and alpha, bias and factor of the decay, conv inputs before the batch, state
+// result: read-out [64*24, T], then the conv inputs and the state after the batch
+static bool ggml_cuda_internal_gdp_supported(const ggml_tensor * op) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * const * s = op->src;
+    for (int i = 0; i < 10; i++) {
+        if (s[i] == nullptr || s[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(s[i])) {
+            return false;
+        }
+    }
+    const int64_t T = s[0]->ne[1];
+    return ggml_cuda_info().devices[0].warp_size == 64 && s[0]->ne[0] == GDP_H*GDP_D && s[1]->ne[0] == 3*GDP_H*GDP_D && s[2]->ne[0] == 3*GDP_H*GDP_V &&
+        ggml_nelements(s[0]) == T*GDP_H*GDP_D && s[1]->ne[1] == T && s[2]->ne[1] == T && ggml_nelements(s[3]) == 4*GDP_C &&
+        ggml_nelements(s[4]) == 3*GDP_H*T && ggml_nelements(s[5]) == GDP_H*T && ggml_nelements(s[6]) == GDP_H && ggml_nelements(s[7]) == GDP_H &&
+        ggml_nelements(s[8]) == 3*GDP_C && ggml_nelements(s[9]) == GDP_H*GDP_V*GDP_D && op->type == GGML_TYPE_F32 &&
+        ggml_nelements(op) == T*GDP_H*GDP_V + 3*GDP_C + GDP_H*GDP_V*GDP_D;
+#else
+    GGML_UNUSED(op);
+    return false;
+#endif
+}
+
+static void ggml_cuda_internal_gdp(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    ggml_cuda_gdp_args a = {};
+    const float ** in[10] = { &a.q, &a.k, &a.v, &a.w, &a.beta, &a.alpha, &a.dt_b, &a.a, &a.r, &a.s };
+    for (int i = 0; i < 10; i++) {
+        *in[i] = (const float *) dst->src[i]->data;
+    }
+    a.T     = (int32_t) dst->src[0]->ne[1];
+    a.y     = (float *) dst->data;
+    a.r_out = a.y + (int64_t) a.T*GDP_H*GDP_V;
+    a.s_out = a.r_out + 3*GDP_C;
+    memcpy(&a.g_min, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(float));
+    ggml_cuda_pool_alloc<char> mem(ctx.pool(), ggml_cuda_gdp_plan(a, nullptr));
+    ggml_cuda_gdp_plan(a, mem.get());
+    ggml_cuda_gdp_run(a, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(ctx, dst);
+#endif
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -678,6 +722,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
 #endif
+    { "ggml_internal_gdp",          ggml_cuda_internal_gdp_supported,          ggml_cuda_internal_gdp          },
     { "ggml_internal_mtp_sign_build",      ggml_cuda_internal_mtp_sign_build_supported,      ggml_cuda_internal_mtp_sign_build      },
     { "ggml_internal_mtp_sign_shortlist",  ggml_cuda_internal_mtp_sign_shortlist_supported,  ggml_cuda_internal_mtp_sign_shortlist  },
     { "ggml_internal_mtp_gather_gemv",     ggml_cuda_internal_mtp_gather_gemv_supported,     ggml_cuda_internal_mtp_gather_gemv     },
