@@ -2,6 +2,8 @@
 #include <mutex>
 #include "gcn-gemm.cuh"
 #include "repack-gcn.cuh"
+#include "gcn-mx.cuh"
+#include <thread>
 #include "convert.cuh"
 #include "quantize.cuh"
 
@@ -74,6 +76,7 @@ static inline size_t repack_gcn_nbytes(const ggml_type type_in, const int64_t ne
         case GGML_TYPE_Q6_K: nbytes = (size_t) ne1 * (nsp * 26 + n_blocks * 2); break;
         case GGML_TYPE_Q8_0: nbytes = (size_t) ne1 * nsp * 34; break;
         case GGML_TYPE_Q5_1: nbytes = (size_t) ne1 * nsp * 24; break;
+        case GGML_TYPE_MXFP4: nbytes = ggml_cuda_mx_nbytes(ne0, ne1); break;
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
@@ -143,6 +146,11 @@ bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t) {
             // opt-in while being validated; K only needs to be a multiple of 32 (qwen4exp ffn_down_exps has K=640)
             static const bool q51 = repack_env_enabled("GGML_CUDA_REPACK_Q5_1", false);
             return q51 && t->ne[0] % 32 == 0;
+        }
+        case GGML_TYPE_MXFP4: {
+            // expert stacks of nemochonk only (gcn-mx.cu)
+            static const bool mx = repack_env_enabled("GGML_CUDA_REPACK_MXFP4", true);
+            return mx && ggml_cuda_mx_shape(t) && t->ne[2] == MX_NEXP;
         }
         case GGML_TYPE_Q4_0: {
             // 2D weights only (no expert kernels yet); GGML_CUDA_REPACK_Q4_0=0 opts out
@@ -6706,7 +6714,21 @@ static void ggml_backend_cuda_repack_buffer_set_tensor(
     const size_t src_stride = ggml_nbytes(tensor) / ne2;
     const size_t dst_stride = repack_gcn_nbytes(tensor->type, ne0, ne1);
     std::vector<uint8_t> staged(dst_stride * ne2);
-    for (int64_t e = 0; e < ne2; e++) {
+    if (tensor->type == GGML_TYPE_MXFP4) {
+        std::vector<std::thread> workers;
+        const int n = 16;
+        for (int k = 0; k < n; k++) {
+            workers.emplace_back([&, k] {
+                for (int64_t e = k; e < ne2; e += n) {
+                    ggml_cuda_mx_repack((const block_mxfp4 *) ((const uint8_t *) data + e * src_stride), staged.data() + e * dst_stride, ne0, ne1);
+                }
+            });
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+    }
+    for (int64_t e = 0; e < ne2 && tensor->type != GGML_TYPE_MXFP4; e++) {
         const uint8_t * src_e = (const uint8_t *) data + e * src_stride;
         uint8_t       * dst_e = staged.data() + e * dst_stride;
         switch (tensor->type) {
@@ -6781,6 +6803,7 @@ void ggml_cuda_repack_host_for_test(ggml_type type, const void * src, void * dst
         case GGML_TYPE_Q6_K:   repack_q6k_host   ((const block_q6_K   *) src, d, ne0, ne1); break;
         case GGML_TYPE_Q8_0:   repack_q8_0_host  ((const block_q8_0   *) src, d, ne0, ne1); break;
         case GGML_TYPE_Q5_1:   repack_q5_1_host  ((const block_q5_1   *) src, d, ne0, ne1); break;
+        case GGML_TYPE_MXFP4:  ggml_cuda_mx_repack((const block_mxfp4 *) src, d, ne0, ne1); break;
         case GGML_TYPE_Q4_0:   repack_q4_0_host  ((const block_q4_0   *) src, d, ne0, ne1); break;
         case GGML_TYPE_IQ4_NL: repack_iq4_nl_host((const block_iq4_nl *) src, d, ne0, ne1); break;
         case GGML_TYPE_IQ4_XS: repack_iq4_xs_host((const block_iq4_xs *) src, d, ne0, ne1); break;

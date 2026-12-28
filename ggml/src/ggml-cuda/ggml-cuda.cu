@@ -24,6 +24,7 @@
 #include "ggml-cuda/convert.cuh"
 #include "ggml-cuda/count-equal.cuh"
 #include "ggml-cuda/repack-gcn.cuh"
+#include "ggml-cuda/gcn-mx.cuh"
 #include "ggml-cuda/cpy.cuh"
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
@@ -3600,8 +3601,90 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
 }
 
+// Products with a matrix of up to 3x3 over very many columns (streams of the nemochonk hyper-connections): four columns per lane.
+template <int K, int M>
+static __global__ void __launch_bounds__(256) gcn_mix_f32(const float * __restrict__ x, float * __restrict__ y, const int64_t n4,
+        const float * __restrict__ a, const bool bf16) {
+    typedef float f4 __attribute__((ext_vector_type(4)));
+    float w[M][K];
+#pragma unroll
+    for (int m = 0; m < M; m++) {
+#pragma unroll
+        for (int k = 0; k < K; k++) {
+            const int i = m*K + k;
+            if (bf16) {
+                const uint32_t v = (uint32_t) ((const uint16_t *) a)[i] << 16;
+                w[m][k] = *(const float *) &v;
+            } else {
+                w[m][k] = a[i];
+            }
+        }
+    }
+    for (int64_t i = (int64_t) blockIdx.x*256 + threadIdx.x; i < n4; i += (int64_t) gridDim.x*256) {
+        const f4 * p = (const f4 *) (x + i*4*K);
+        f4 *       q = (f4 *) (y + i*4*M);
+        float v[4*K], r[4*M];
+#pragma unroll
+        for (int k = 0; k < K; k++) {
+            const f4 t = p[k];
+            v[4*k] = t.x; v[4*k + 1] = t.y; v[4*k + 2] = t.z; v[4*k + 3] = t.w;
+        }
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+#pragma unroll
+            for (int m = 0; m < M; m++) {
+                float o = w[m][0]*v[c*K];
+#pragma unroll
+                for (int k = 1; k < K; k++) {
+                    o = fmaf(w[m][k], v[c*K + k], o);
+                }
+                r[c*M + m] = o;
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; m++) {
+            q[m] = f4{ r[4*m], r[4*m + 1], r[4*m + 2], r[4*m + 3] };
+        }
+    }
+}
+
+static bool ggml_cuda_try_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * x, ggml_tensor * y) {
+#if defined(GGML_USE_HIP)
+    static const bool off = getenv("GGML_CUDA_NO_MIX") != nullptr;
+    const int64_t K = a->ne[0], M = a->ne[1], n = ggml_nelements(x)/std::max<int64_t>(K, 1);
+    if (off || (K != 1 && K != 3) || (M != 1 && M != 3) || a->ne[2] != 1 || a->ne[3] != 1 || n % 4 != 0 || n < 1024 ||
+            (a->type != GGML_TYPE_F32 && a->type != GGML_TYPE_BF16) || x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(a) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y) || ((uintptr_t) x->data | (uintptr_t) y->data) % 16 != 0) {
+        return false;
+    }
+    const float * w = (const float *) a->data;
+    const bool    b = a->type == GGML_TYPE_BF16;
+    const int     g = (int) std::min<int64_t>((n/4 + 255)/256, 480);
+    const float * xd = (const float *) x->data;
+    float *       yd = (float *) y->data;
+    if (K == 3 && M == 3) {
+        gcn_mix_f32<3, 3><<<g, 256, 0, ctx.stream()>>>(xd, yd, n/4, w, b);
+    } else if (K == 3) {
+        gcn_mix_f32<3, 1><<<g, 256, 0, ctx.stream()>>>(xd, yd, n/4, w, b);
+    } else if (M == 3) {
+        gcn_mix_f32<1, 3><<<g, 256, 0, ctx.stream()>>>(xd, yd, n/4, w, b);
+    } else {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(a); GGML_UNUSED(x); GGML_UNUSED(y);
+    return false;
+#endif
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (ggml_cuda_try_mix(ctx, src0, src1, dst)) {
+        return;
+    }
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return;
@@ -7969,6 +8052,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 #endif // defined(GGML_USE_HIP)
+
+    // experts in MXFP4: the only kernels that know their layout
+    if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_MXFP4) {
+        const int n = ggml_cuda_try_mx_ffn(*cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n - 1;
+        }
+    }
 
     // gate, up, SiLU and down of an expert FFN in a prompt batch
     if (no_concurrent && node->op == GGML_OP_MUL_MAT_ID) {

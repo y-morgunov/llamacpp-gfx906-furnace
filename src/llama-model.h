@@ -681,6 +681,7 @@ struct llama_layer {
     struct ggml_tensor * hc_attn_read        = nullptr;
     struct ggml_tensor * hc_attn_write       = nullptr;
     struct ggml_tensor * hc_ffn_mix          = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr;
     struct ggml_tensor * hc_ffn_read         = nullptr;
     struct ggml_tensor * hc_ffn_write        = nullptr;
     struct ggml_tensor * attn_pass_lora_down = nullptr;
@@ -914,6 +915,7 @@ struct llama_model {
     struct ggml_tensor * hc_head_fn    = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
 
     // classifier
     struct ggml_tensor * cls       = nullptr;
