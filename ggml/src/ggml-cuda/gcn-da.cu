@@ -96,55 +96,70 @@ static __device__ __forceinline__ float da_reduce(float x) {
 }
 #endif
 
-// Four waves read the same 128 keys of a token, two per lane, each for its 16 heads. The keys come in lines of 64 bytes, a quarter from every wave, and
-// change their order in LDS. Weights relative to the largest of the 128 go to p, that score and their sum to s
-static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(256) da_score(const ggml_cuda_da_args) {
+// A wave has 128 keys of a token, two per lane, and 16 heads. The keys come in lines of 64 bytes, a line for four lanes, and change their order in LDS.
+// Weights relative to the largest of the 128 go to p, that score and their sum to s
+static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(256) da_score(const ggml_cuda_da_args) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const da_kargs ka = (da_kargs) __builtin_amdgcn_kernarg_segment_ptr();
-    __shared__ __align__(16) int kl[2][2][8*132]; // [slot][64 keys][step][key][2], four words apart so that the lanes of a write hit different banks
-    const uint32_t lane = threadIdx.x & 63, wave = DA_U(threadIdx.x >> 6), nk = DA_ARG(nk), P = nk >> 7, U = DA_ARG(T)*P;
+    typedef __attribute__((address_space(3))) moe_i2 * lptr;
+    __shared__ __align__(16) char lds[4][8192]; // [2 x 64 keys][8 steps][64 keys][2 words], a step is turned by 16 bytes against the last one: no bank conflicts
+    const uint32_t lane = threadIdx.x & 63, wave = DA_U(threadIdx.x >> 6), nhg = DA_ARG(nh) >> 4, nk = DA_ARG(nk), P = nk >> 7, U = DA_ARG(T)*nhg*P;
+    auto place = [&](const uint32_t key, const uint32_t st) MOE_INL { return (lptr) (uintptr_t) ((uint32_t) (uintptr_t) (__attribute__((address_space(3))) char *) &lds[0][0] + wave*8192 + st*512 + ((key*8 + st*16) & 511)); };
+    lptr wr[4][2], rd[8];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        wr[i][0] = place(i*16 + (lane >> 2), (lane & 3)*2);
+        wr[i][1] = place(i*16 + (lane >> 2), (lane & 3)*2 + 1);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        rd[i] = place(lane, i);
+    }
 #pragma unroll 1
-    for (uint32_t u = blockIdx.x; u < U; u += gridDim.x) {
-        const uint32_t t = DA_U(u/P), pr = u - t*P;
-        moe_gptr a[2]; // lines of 32 keys, four lanes to a line
+    for (uint32_t u = blockIdx.x*4 + wave; u < U; u += gridDim.x*4) {
+        const uint32_t th = DA_U(u/P), pr = u - th*P, t = DA_U(th/nhg);
+        moe_gptr a[8]; // lines of 16 keys, four lanes to a line
         bool     ok[2];
         {
             const moe_gptr ip = (moe_gptr) DA_ARG(idx) + (size_t) (t*nk + pr*128)*4, kb = (moe_gptr) DA_ARG(k);
 #pragma unroll
             for (int m = 0; m < 2; m++) {
                 ok[m] = moe_gload<int>(ip + m*256 + lane*4) != DA_NONE;
-                const int i = moe_gload<int>(ip + (wave*32 + m*16 + (lane >> 2))*4);
-                a[m] = kb + (int64_t) (i != DA_NONE ? i : 0)*64 + (lane & 3)*16;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int r = moe_gload<int>(ip + (i*16 + (lane >> 2))*4);
+                a[i] = kb + (int64_t) (r != DA_NONE ? r : 0)*64 + (lane & 3)*16;
             }
         }
-        moe_sptr qp = (moe_sptr) (uintptr_t) DA_ARG(q) + (size_t) (t*4 + wave)*16384;
+        moe_sptr qp = (moe_sptr) (uintptr_t) DA_ARG(q) + (size_t) th*16384;
         float acc[2][16];
 #pragma unroll
         for (int h = 0; h < 16; h++) {
             acc[0][h] = acc[1][h] = 0.0f;
         }
-        moe_i4 l0 = moe_gload<moe_i4>(a[0]), l1 = moe_gload<moe_i4>(a[1]);
+        moe_i4 l[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            l[i] = moe_gload<moe_i4>(a[i]);
+        }
         da_i8  x0 = moe_sload_now<da_i8>(qp), x1 = moe_sload_now<da_i8>(qp + 32), x2 = moe_sload_now<da_i8>(qp + 64), x3 = moe_sload_now<da_i8>(qp + 96);
 #pragma unroll 1
         for (int c = 0; c < 16; c++) {
-            const int sl = c & 1;
-            {
-                const uint32_t key = wave*32 + (lane >> 2), st = (lane & 3)*2;
-                auto put = [&](const uint32_t k, const moe_i4 & v) MOE_INL {
-                    int * d = &kl[sl][0][0] + (k >> 6)*1056 + st*132 + (k & 63)*2;
-                    *(__attribute__((address_space(3))) moe_i2 *) d         = v.xy;
-                    *(__attribute__((address_space(3))) moe_i2 *) (d + 132) = v.zw;
-                };
-                put(key, l0);
-                put(key + 16, l1);
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                *(lptr) ((__attribute__((address_space(3))) char *) wr[i & 3][0] + (i >> 2)*4096) = l[i].xy;
+                *(lptr) ((__attribute__((address_space(3))) char *) wr[i & 3][1] + (i >> 2)*4096) = l[i].zw;
             }
             const int off = c < 15 ? 64 : 0;
-            a[0] += off; a[1] += off;
-            l0 = moe_gload<moe_i4>(a[0]);
-            l1 = moe_gload<moe_i4>(a[1]);
-            __syncthreads();
-            const __attribute__((address_space(3))) moe_i2 * kp = (const __attribute__((address_space(3))) moe_i2 *) (&kl[sl][0][0] + lane*2);
-            moe_i2 k0 = kp[0], k1 = kp[528];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                a[i] += off;
+                l[i] = moe_gload<moe_i4>(a[i]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            auto key = [&](const int st, const int m) MOE_INL { return *(const lptr) ((__attribute__((address_space(3))) char *) rd[st] + m*4096); };
+            moe_i2 k0 = key(0, 0), k1 = key(0, 1);
 #pragma unroll
             for (int s = 0; s < 8; s++) {
                 MOE_AFTER(qp, x0, x1, x2);
@@ -152,7 +167,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
                 // the products of these four values run while the next ones load
                 const da_i8 y0 = moe_sload_now<da_i8>(qp + (s + 1)*128),      y1 = moe_sload_now<da_i8>(qp + (s + 1)*128 + 32),
                             y2 = moe_sload_now<da_i8>(qp + (s + 1)*128 + 64), y3 = moe_sload_now<da_i8>(qp + (s + 1)*128 + 96);
-                const moe_i2 n0 = kp[min(s + 1, 7)*66], n1 = kp[528 + min(s + 1, 7)*66];
+                const moe_i2 n0 = key(min(s + 1, 7), 0), n1 = key(min(s + 1, 7), 1);
                 __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
                 for (int e = 0; e < 2; e++) {
@@ -170,7 +185,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
         }
         const float scale = DA_ARG(scale)*1.44269504f; // exponents of 2 from here
         uint32_t w[2][16];
-        char * so = (char *) DA_ARG(s) + (size_t) ((t*4 + wave)*P + pr)*128;
+        char * so = (char *) DA_ARG(s) + (size_t) u*128;
 #pragma unroll
         for (int h = 0; h < 16; h++) {
             const float s0 = ok[0] ? acc[0][h]*scale : -1e30f, s1 = ok[1] ? acc[1][h]*scale : -1e30f;
@@ -186,7 +201,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
                 w[g][h] = da_half2(__int_as_float(lane & 1 ? n : x), __int_as_float(lane & 1 ? x : n));
             }
         }
-        char * po = DA_ARG(p) + (size_t) ((t*4 + wave)*(nk >> 1) + pr*64 + (lane >> 1))*64 + (lane & 1)*32;
+        char * po = DA_ARG(p) + (size_t) (u*64 + (lane >> 1))*64 + (lane & 1)*32;
 #pragma unroll
         for (int g = 0; g < 2; g++) {
 #pragma unroll
@@ -200,7 +215,6 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
                 *(__attribute__((address_space(1))) moe_i4 *) (po + g*2048 + j*16) = v;
             }
         }
-        __syncthreads();
     }
 #else
     NO_DEVICE_CODE;
@@ -330,6 +344,310 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
 #endif
 }
 
+// ---- other keys of a token: 512 with the best scores of 32 small queries
+
+#if defined(GGML_USE_HIP) && defined(GCN)
+typedef const __attribute__((address_space(4))) ggml_cuda_di_args * di_kargs;
+#define DI_ARG(f) (*(const volatile __attribute__((address_space(4))) decltype(ggml_cuda_di_args::f) *) &ka->f)
+
+static __device__ __forceinline__ int da_order(const float x) { // integers in the order of the floats
+    const int i = __float_as_int(x);
+    return i ^ ((i >> 31) & 0x7fffffff);
+}
+static __device__ __forceinline__ uint32_t da_mbcnt(const uint64_t m) {
+    return __builtin_amdgcn_mbcnt_hi((uint32_t) (m >> 32), __builtin_amdgcn_mbcnt_lo((uint32_t) m, 0));
+}
+static __device__ __forceinline__ uint32_t da_count(const bool c) {
+    return __builtin_popcountll(__builtin_amdgcn_ballot_w64(c));
+}
+#endif
+
+// queries: rope of the last 64 of 128 values, fp16, weights of the heads behind them. A wave has a token
+static __global__ void __launch_bounds__(256) da_index_query(const ggml_cuda_di_args) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const di_kargs ka = (di_kargs) __builtin_amdgcn_kernarg_segment_ptr();
+    typedef float f4 __attribute__((ext_vector_type(4)));
+    const uint32_t lane = threadIdx.x & 63, l = lane & 15;
+    for (uint32_t t = blockIdx.x*4 + DA_U(threadIdx.x >> 6); t < (uint32_t) DI_ARG(T); t += gridDim.x*4) {
+        const moe_gptr c = (moe_gptr) DI_ARG(cs) + (size_t) t*256 + max((int) l - 8, 0)*32;
+        const f4 r[2] = { moe_gload<f4>(c), moe_gload<f4>(c + 16) };
+        char * o = DI_ARG(q) + (size_t) t*DI_Q;
+#pragma unroll 1
+        for (int i = 0; i < 8; i++) {
+            const moe_gptr y = (moe_gptr) DI_ARG(y) + ((size_t) t*16384 + i*2048 + lane*32);
+            f4 v[2] = { moe_gload<f4>(y), moe_gload<f4>(y + 16) };
+            moe_i4 w;
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const f4 x = v[j];
+                if (l >= 8) {
+                    v[j] = (f4) { x.x*r[j].x - x.y*r[j].y, x.x*r[j].y + x.y*r[j].x, x.z*r[j].z - x.w*r[j].w, x.z*r[j].w + x.w*r[j].z };
+                }
+                w[j*2]     = da_half2(v[j].x, v[j].y);
+                w[j*2 + 1] = da_half2(v[j].z, v[j].w);
+            }
+            *(__attribute__((address_space(1))) moe_i4 *) (o + i*1024 + lane*16) = w;
+        }
+        if (lane < 32) {
+            *(__attribute__((address_space(1))) float *) (o + 8192 + lane*4) = moe_gload<float>((moe_gptr) DI_ARG(w) + ((size_t) t*32 + lane)*4);
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Scores of 64 keys per wave. The pairs of 256 keys and a token are cut into equal parts for the workgroups. Its waves read the same query,
+// each starts with another head: what misses the scalar cache is a hit for the other three
+template <bool CAND>
+static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(256) da_index_score(const ggml_cuda_di_args) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const di_kargs ka = (di_kargs) __builtin_amdgcn_kernarg_segment_ptr();
+    const uint32_t lane = threadIdx.x & 63, wave = DA_U(threadIdx.x >> 6), T = DI_ARG(T), n = DI_ARG(n), ns = (n + 255) & ~255u, total = (ns >> 8)*T;
+    const uint32_t end = (uint64_t) total*(blockIdx.x + 1)/gridDim.x;
+    uint32_t at = (uint64_t) total*blockIdx.x/gridDim.x;
+#pragma unroll 1
+    while (at < end) {
+        const uint32_t tile = DA_U(at/T), t0 = at - tile*T, nt = min(T - t0, end - at);
+        at += nt;
+        const uint32_t i = tile*256 + wave*64 + lane;
+        uint32_t k[64];
+        {
+            const moe_gptr kb = (moe_gptr) DI_ARG(k) + (size_t) min(i, n - 1)*DI_ARG(row);
+#pragma unroll
+            for (int b = 0; b < 16; b++) {
+                const moe_i4 r = moe_gload<moe_i4>(kb + b*16);
+                k[b*4] = r.x; k[b*4 + 1] = r.y; k[b*4 + 2] = r.z; k[b*4 + 3] = r.w;
+            }
+        }
+        __attribute__((address_space(1))) int * o = (__attribute__((address_space(1))) int *) DI_ARG(s) + (size_t) t0*ns + i;
+        moe_sptr qp = (moe_sptr) (uintptr_t) DI_ARG(q) + (size_t) t0*DI_Q, vp = (moe_sptr) (uintptr_t) DI_ARG(vis) + (size_t) t0*4;
+        moe_sptr cp = (moe_sptr) (uintptr_t) DI_ARG(cand) + (CAND ? (size_t) t0*DI_ARG(nb) + ((tile*4 + wave) & ~3u) : 0);
+        uint32_t off = wave*2048;
+        moe_i16  x0 = moe_sload_now<moe_i16>(qp + off), x1 = moe_sload_now<moe_i16>(qp + off + 64);
+        float    w  = moe_sload_now<float>(qp + 8192 + (off >> 6));
+#pragma unroll 1
+        for (uint32_t c = 0; c < nt; c++) {
+            float s = 0.0f;
+#pragma unroll 1
+            for (int h = 0; h < 32; h++) {
+                float a = 0.0f, wn = 0.0f;
+#pragma unroll
+                for (int g = 0; g < 2; g++) {
+                    asm volatile("" : "+s"(qp), "+s"(off) : "s"(x0), "s"(x1), "s"(w));
+                    if (g == 1) {
+                        off = (off + 256) & 8191;
+                        qp += (size_t) (h == 31 ? DI_Q : 0);
+                        wn = moe_sload_now<float>(qp + 8192 + (off >> 6));
+                    }
+                    const uint32_t lo = off + (g == 0 ? 128 : 0);
+                    const moe_i16 y0 = moe_sload_now<moe_i16>(qp + lo), y1 = moe_sload_now<moe_i16>(qp + lo + 64);
+                    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                    for (int d = 0; d < 32; d++) {
+                        a = da_dot2(k[g*32 + d], d < 16 ? x0[d & 15] : x1[d & 15], a);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                    x0 = y0;
+                    x1 = y1;
+                }
+                s += fmaxf(a, 0.0f)*w;
+                w = wn;
+            }
+            bool seen = i < (uint32_t) moe_sload<int>(vp + (size_t) c*4);
+            if (CAND) {
+                const uint32_t bits = moe_sload<uint32_t>(cp + (size_t) c*DI_ARG(nb)) >> ((tile*4 + wave) % 4*8);
+                seen = seen && ((bits >> (lane >> 3)) & 1);
+            }
+            *o = seen ? da_order(s) : INT32_MIN;
+            o += (size_t) ns;
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+// The best keys of a token, in ascending order. From the scores of up to 4096 keys a value is found with a few more keys above it than needed
+static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(64) da_index_select(const ggml_cuda_di_args) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const di_kargs ka = (di_kargs) __builtin_amdgcn_kernarg_segment_ptr();
+    __shared__ int ids[4096];
+    const uint32_t lane = threadIdx.x & 63, ns = (DI_ARG(n) + 255) & ~255u;
+#pragma unroll 1
+    for (uint32_t t = blockIdx.x; t < (uint32_t) DI_ARG(T); t += gridDim.x) {
+        const uint32_t n = DA_U(moe_gload<int>((moe_gptr) DI_ARG(vis) + (size_t) t*4)), want = min(n, (uint32_t) DA_TOP);
+        const moe_gptr sb = (moe_gptr) DI_ARG(s) + (size_t) t*ns*4;
+        __attribute__((address_space(1))) int * out = (__attribute__((address_space(1))) int *) DI_ARG(top) + (size_t) t*DA_TOP;
+        // 4096 scores, a load for each register without branches
+        auto fetch = [&](int (&s)[64], const uint32_t m, auto place) MOE_INL {
+#pragma unroll
+            for (int i = 0; i < 64; i++) {
+                const uint32_t j = i*64 + lane;
+                const int      v = moe_gload<int>(sb + place(min(j, m - 1))*4);
+                s[i] = j < m ? v : INT32_MIN;
+                if (i % 8 == 7) {
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+        };
+        // largest value with at least r of the scores not below it
+        auto rank = [&](const int (&s)[64], const uint32_t r) MOE_INL {
+            int lo = INT32_MIN;
+            uint32_t step = 1u << 31;
+#pragma unroll 1
+            while (step) {
+                const int mid = (int) ((uint32_t) lo + step);
+                uint32_t c = 0;
+#pragma unroll
+                for (int i = 0; i < 64; i++) {
+                    c += da_count(s[i] >= mid);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                lo = c >= r ? mid : lo;
+                step >>= 1;
+            }
+            return lo;
+        };
+        uint32_t N = n;
+        const bool some = n > want, big = n > 4096;
+        if (big) {
+            const uint32_t stride = DA_U((n + 4095)/4096), n_smp = DA_U(n/stride);
+            const float    e = (float) want/stride;
+            int lo;
+            {
+                int s[64];
+                fetch(s, n_smp, [&](const uint32_t j) MOE_INL { return j*stride + __umulhi(j*0x9E3779B1u, stride); }); // equal steps would hit one memory channel
+                lo = rank(s, (uint32_t) (e + 6.0f*sqrtf(e) + 1.0f));
+            }
+            int64_t top = INT32_MAX, low = INT32_MIN;
+#pragma unroll 1
+            while (true) { // once as a rule
+                N = 0;
+#pragma unroll 1
+                for (uint32_t r = 0; r < n; r += 512) {
+                    int v[8];
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        v[i] = moe_gload<int>(sb + min(r + i*64 + lane, ns - 1)*4);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        const uint32_t p = r + i*64 + lane;
+                        const bool     k = p < n && v[i] >= lo;
+                        const uint64_t m = __builtin_amdgcn_ballot_w64(k);
+                        const uint32_t a = N + da_mbcnt(m);
+                        if (k && a < 4096) {
+                            ids[a] = p;
+                        }
+                        N += __builtin_popcountll(m);
+                    }
+                }
+                if (N >= want && N <= 4096) {
+                    break;
+                }
+                if (N < want) { top = lo; } else { low = lo; }
+                if (top - low <= 1) { // more than 4096 equal scores: the first ones do
+                    N = min(N, 4096u);
+                    break;
+                }
+                lo = (int) ((low + top) >> 1);
+            }
+            __scoped_atomic_thread_fence(__ATOMIC_SEQ_CST, __MEMORY_SCOPE_WRKGRP);
+        }
+        uint32_t at = 0;
+        if (some) {
+            int s[64];
+            fetch(s, N, [&](const uint32_t j) MOE_INL { const uint32_t x = ids[j]; return big ? x : j; });
+            const int lo = rank(s, want);
+            uint32_t eq = want;
+#pragma unroll
+            for (int i = 0; i < 64; i++) {
+                eq -= da_count(s[i] > lo);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#pragma unroll
+            for (int i = 0; i < 64; i++) { // of the scores equal to lo the first ones
+                const uint64_t e = __builtin_amdgcn_ballot_w64(s[i] == lo);
+                const bool     k = s[i] > lo || (s[i] == lo && da_mbcnt(e) < eq);
+                const uint64_t m = __builtin_amdgcn_ballot_w64(k);
+                eq -= min(eq, (uint32_t) __builtin_popcountll(e));
+                const uint32_t j = i*64 + lane, x = ids[j];
+                if (k) {
+                    out[at + da_mbcnt(m)] = big ? x : j;
+                }
+                at += __builtin_popcountll(m);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        } else {
+#pragma unroll 1
+            for (uint32_t j = lane; j < want; j += 64) {
+                out[j] = j;
+            }
+            at = want;
+        }
+#pragma unroll 1
+        for (uint32_t j = at + lane; j < DA_TOP; j += 64) {
+            out[j] = -1;
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Blocks of 8 keys with the 2048 best keys on top, and the newest block. A bit for each
+static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(256) da_index_blocks(const ggml_cuda_di_args) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const di_kargs ka = (di_kargs) __builtin_amdgcn_kernarg_segment_ptr();
+    const uint32_t lane = threadIdx.x & 63, ns = (DI_ARG(n) + 255) & ~255u, nb = DI_ARG(nb);
+#pragma unroll 1
+    for (uint32_t t = blockIdx.x*4 + DA_U(threadIdx.x >> 6); t < (uint32_t) DI_ARG(T); t += gridDim.x*4) {
+        const uint32_t n = DA_U(moe_gload<int>((moe_gptr) DI_ARG(vis) + (size_t) t*4)), blocks = (n + 7) >> 3, rows = (blocks + 63) >> 6;
+        __attribute__((address_space(1))) int * s = (__attribute__((address_space(1))) int *) DI_ARG(s) + (size_t) t*ns;
+        __attribute__((address_space(1))) uint64_t * out = (__attribute__((address_space(1))) uint64_t *) (DI_ARG(cand_out) + (size_t) t*nb);
+        int lo = INT32_MIN;
+        if (blocks > DI_BLOCKS) {
+            int hi = INT32_MAX;
+            auto best = [&](const uint32_t b) MOE_INL {
+                const moe_i4 x = moe_gload<moe_i4>((moe_gptr) s + (size_t) min(b, blocks - 1)*32), y = moe_gload<moe_i4>((moe_gptr) s + (size_t) min(b, blocks - 1)*32 + 16);
+                return max(max(max(x.x, x.y), max(x.z, x.w)), max(max(y.x, y.y), max(y.z, y.w)));
+            };
+#pragma unroll 1
+            while (hi - (int64_t) lo > 1) {
+                const int mid = (int) (((int64_t) lo + hi) >> 1);
+                uint32_t c = 0;
+#pragma unroll 4
+                for (uint32_t r = 0; r < rows; r++) {
+                    const uint32_t b = r*64 + lane;
+                    c += da_count(b < blocks && best(b) >= mid);
+                }
+                if (c >= DI_BLOCKS) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+#pragma unroll 1
+            for (uint32_t r = 0; r < nb/8; r++) {
+                const uint32_t b = r*64 + lane;
+                const uint64_t m = r < rows ? __builtin_amdgcn_ballot_w64(b < blocks && (best(b) >= lo || b == blocks - 1)) : 0;
+                if (lane == 0) {
+                    out[r] = m;
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (uint32_t r = lane; r < nb/8; r += 64) {
+                out[r] = ~0ull;
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
 #if defined(GGML_USE_HIP)
 size_t ggml_cuda_da_plan(ggml_cuda_da_args & a, char * mem) {
     size_t n = 0;
@@ -347,15 +665,40 @@ size_t ggml_cuda_da_plan(ggml_cuda_da_args & a, char * mem) {
 }
 
 void ggml_cuda_da_run(const ggml_cuda_da_args & a, const ggml_cuda_da_keys & k, const ggml_cuda_da_rope & r, cudaStream_t stream) {
-    GGML_ASSERT(a.nh == 64 && (a.nk == DA_WIN || a.nk == DA_WIN + DA_TOP));
+    GGML_ASSERT(a.nh % 16 == 0 && (a.nk == DA_WIN || a.nk == DA_WIN + DA_TOP));
     auto groups = [](const int64_t waves, const int most) { return (int) std::min<int64_t>((waves + 3)/4, most); }; // a launch of many more waves ends late
     const int64_t T = a.T, nhg = a.nh/16;
     da_rope <<<groups(T*32/64 + 1, 60), 256, 0, stream>>>(r, a.cs, a.T);
     da_keys <<<groups(T*a.nk/64, 120), 256, 0, stream>>>(k, a.idx, a.T, a.nk);
     da_query<<<groups(T*a.nh, 240), 256, 0, stream>>>(a);
-    da_score<<<groups(T*nhg*(a.nk/128), 180), 256, 0, stream>>>(a);
+    da_score<<<groups(T*nhg*(a.nk/128), 120), 256, 0, stream>>>(a);
     da_soft <<<groups(T*nhg, 240), 256, 0, stream>>>(a);
     da_mix<<<groups(T*nhg*2, 180), 256, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+size_t ggml_cuda_di_plan(ggml_cuda_di_args & a, char * mem) {
+    const size_t nq = GGML_PAD((size_t) (a.T + 1)*DI_Q, 4096);
+    a.q = mem;
+    a.s = (int32_t *) (mem + nq);
+    return nq + (size_t) a.T*GGML_PAD(a.n, 256)*4;
+}
+
+void ggml_cuda_di_run(const ggml_cuda_di_args & a, cudaStream_t stream) {
+    const int T = a.T, waves = (T + 3)/4;
+    if (a.n > DA_TOP) {
+        da_index_query<<<std::min(waves, 240), 256, 0, stream>>>(a);
+        const int64_t parts = std::min<int64_t>((a.n + 255)/256*(int64_t) T, 180);
+        if (a.cand) {
+            da_index_score<true><<<parts, 256, 0, stream>>>(a);
+        } else {
+            da_index_score<false><<<parts, 256, 0, stream>>>(a);
+        }
+    }
+    da_index_select<<<std::min(T, 480), 64, 0, stream>>>(a);
+    if (a.cand_out) {
+        da_index_blocks<<<std::min(waves, 180), 256, 0, stream>>>(a);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 #endif
