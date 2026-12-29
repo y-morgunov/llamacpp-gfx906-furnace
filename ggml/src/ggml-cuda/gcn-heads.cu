@@ -627,7 +627,12 @@ bool ggml_cuda_heads_get_view(const int k, const int il, ggml_cuda_heads_view & 
     v.i_b    = c.w[il][HEADS_I_B];
     v.sinks  = c.sinks + (size_t) il*HD_NH;
     v.rows   = H.layers[il].src >= 0 ? c.rows[H.layers[il].src] : nullptr;
+    v.layer  = &H.layers[il];
     return true;
+}
+
+size_t ggml_cuda_heads_blocks() {
+    return H.nb;
 }
 
 void ggml_cuda_heads_fill(const int home, const int src, const char * comp, const int64_t n, const int64_t valid) {

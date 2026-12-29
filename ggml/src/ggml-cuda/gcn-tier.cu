@@ -130,12 +130,12 @@ static __global__ void __launch_bounds__(256) tier_gq(const char * __restrict__ 
 
 static __global__ void __launch_bounds__(256) tier_act(float * __restrict__ g, const float * __restrict__ u, const int64_t n, const float limit) {
     for (int64_t i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x) {
-        const float x = g[i];
-        g[i] = fminf(x/(1.0f + expf(-x)), limit)*fmaxf(-limit, fminf(u[i], limit));
+        const float x = fminf(g[i], limit);
+        g[i] = x/(1.0f + expf(-x))*fmaxf(-limit, fminf(u[i], limit));
     }
 }
 
-static constexpr int TIER_TABS = 1024, TIER_PARTS = 32;
+static constexpr int TIER_TABS = 1024, TIER_PARTS = 32, TIER_LANES = 4; // of tokens
 
 struct tier_part { // experts that go to a part of the ring together, their shares of a side
     int il, side;
@@ -157,7 +157,7 @@ struct tier_card {
     uint32_t *     cnt = nullptr;
     int32_t *      tabs = nullptr; // [TIER_TABS][n_expert] places for the kernels, in host memory
     // the ring
-    tier_event     filled[TIER_PARTS], used[TIER_PARTS];
+    tier_event     filled[TIER_PARTS], used[TIER_PARTS][TIER_LANES];
     int64_t        n_up = 0, n_use = 0; // parts since the start: uploaded, used. Part i is at i % n_parts
     std::vector<tier_part> plan;        // the missing experts of all layers in order, for blind batches
     std::vector<int32_t>   first;       // [n_layer + 1] in plan
@@ -361,7 +361,9 @@ static int64_t tier_upload(tier_card & c, const tier_part & p, const int32_t hel
     const ggml_moe_tier_layer & l = T.layers[p.il].l;
     int32_t * tab = c.tabs + (size_t) (i % TIER_TABS)*IQ_NEXP;
     std::fill(tab, tab + IQ_NEXP, -1);
-    c.used[at].wait(c.up);
+    for (const tier_event & e : c.used[at]) {
+        e.wait(c.up);
+    }
     tier_log log = {};
     if (tier_logs()) {
         static double t0 = 0;
@@ -441,13 +443,94 @@ static void tier_shared(tier_card & c, const ggml_moe_tier_layer & l, const int 
     CUDA_CHECK(cudaGetLastError());
 }
 
-static void tier_run(tier_card & c, const tier_layer & x, const ggml_cuda_iq_args & args, const int32_t * places, const int side, bool & first, cudaStream_t s) {
+static void tier_run(tier_card & c, const tier_layer & x, const ggml_cuda_iq_args & args, const int32_t * places, const int side, bool & first, cudaStream_t s, void * scratch) {
     ggml_cuda_iq_args a = args;
     a.slot_of = places;
     a.side    = side;
     a.base    = c.base;
-    ggml_cuda_iq_pass(a, x.t_gu, x.t_d, c.scratch, first, s);
+    ggml_cuda_iq_pass(a, x.t_gu, x.t_d, scratch, first, s);
     first = false;
+}
+
+// what these tokens need
+static void tier_need(const int il, const int32_t * v, const int64_t n, std::vector<tier_part> (&parts)[MOE_TIER_CARDS], bool (&stay)[MOE_TIER_CARDS]) {
+    const tier_layer & L = T.layers[il];
+    std::vector<int32_t> count(IQ_NEXP, 0);
+    for (int64_t i = 0; i < n; i++) {
+        count[v[i]]++;
+    }
+    std::vector<int16_t> miss;
+    std::fill(stay, stay + MOE_TIER_CARDS, false);
+    for (int e = 0; e < IQ_NEXP; e++) {
+        if (count[e] == 0) {
+            continue;
+        }
+        if (L.l.card[e] >= 0) {
+            stay[L.l.card[e]] = true;
+            T.hit += count[e];
+        } else {
+            miss.push_back(e);
+            T.miss += count[e];
+        }
+    }
+    tier_share(il, miss, parts);
+}
+
+static void tier_start(tier_card & c, const int il, const int n_parts) {
+    // the ring goes on where the last layer has left it, or it starts here
+    if (n_parts > 0 && (c.n_up == c.n_use || c.held[c.n_use % c.n_parts] != c.first[il])) {
+        c.n_use = c.n_up;
+        c.next  = c.first[il];
+    }
+    tier_ahead(c);
+}
+
+static struct {
+    std::vector<tier_part> parts[MOE_TIER_CARDS];
+    bool stay[MOE_TIER_CARDS];
+    bool blind;
+} N;
+
+void ggml_cuda_tier_plan(const int il, const int32_t * ids, const int64_t n) {
+    N.blind = ids == nullptr;
+    for (int k = 0; k < T.s.n_cards; k++) {
+        N.parts[k].clear();
+        N.stay[k] = T.layers[il].here[k] != nullptr;
+    }
+    if (!N.blind) {
+        tier_need(il, ids, n, N.parts, N.stay);
+    }
+}
+
+void ggml_cuda_tier_card(const int k, const int il, ggml_cuda_tier_work * w, const int lanes) {
+    const tier_layer & L = T.layers[il];
+    tier_card & c = T.card[k];
+    const int n_parts = N.blind ? c.first[il + 1] - c.first[il] : (int) N.parts[k].size();
+    for (int i = 0; i < lanes; i++) {
+        w[i].a.limit = L.l.limit > 0.0f ? L.l.limit : INFINITY;
+    }
+    if (N.blind) {
+        tier_start(c, il, n_parts);
+    }
+    for (int i = 0; i < lanes && N.stay[k]; i++) {
+        tier_run(c, L, w[i].a, L.here[k], -1, w[i].first, w[i].stream, w[i].scratch);
+    }
+    for (int p = 0; p < n_parts; p++) {
+        if (!N.blind) {
+            c.n_use = tier_upload(c, N.parts[k][p], -1);
+        }
+        const int at = (int) (c.n_use % c.n_parts), side = N.blind ? c.plan[c.first[il] + p].side : N.parts[k][p].side;
+        GGML_ASSERT(!N.blind || c.held[at] == c.first[il] + p);
+        for (int i = 0; i < lanes; i++) {
+            c.filled[at].wait(w[i].stream);
+            tier_run(c, L, w[i].a, c.tabs + (size_t) (c.n_use % TIER_TABS)*IQ_NEXP, side, w[i].first, w[i].stream, w[i].scratch);
+            c.used[at][i].record(w[i].stream);
+        }
+        c.n_use++;
+        if (N.blind) {
+            tier_ahead(c);
+        }
+    }
 }
 
 static void tier_batch(tier_card & h, const int kh, const int il, const float * x, const int64_t s1, const int32_t * ids, const int64_t si1, const float * w, const int n, float * dst) {
@@ -481,26 +564,7 @@ static void tier_batch(tier_card & h, const int kh, const int il, const float * 
     }
     if (!blind) {
         r.sent[kh].sync();
-        const int32_t * v = (const int32_t *) (r.in + oi);
-        std::vector<int32_t> count(IQ_NEXP, 0);
-        for (int64_t i = 0; i < (int64_t) n*IQ_USED; i++) {
-            count[v[i]]++;
-        }
-        std::vector<int16_t> miss;
-        std::fill(stay, stay + K, false);
-        for (int e = 0; e < IQ_NEXP; e++) {
-            if (count[e] == 0) {
-                continue;
-            }
-            if (L.l.card[e] >= 0) {
-                stay[L.l.card[e]] = true;
-                T.hit += count[e];
-            } else {
-                miss.push_back(e);
-                T.miss += count[e];
-            }
-        }
-        tier_share(il, miss, parts);
+        tier_need(il, (const int32_t *) (r.in + oi), (int64_t) n*IQ_USED, parts, stay);
     }
 
     std::vector<int> others;
@@ -537,15 +601,10 @@ static void tier_batch(tier_card & h, const int kh, const int il, const float * 
             first = false;
         }
         if (blind) {
-            // the ring goes on where the last layer has left it, or it starts here
-            if (n_parts > 0 && (c.n_up == c.n_use || c.held[c.n_use % c.n_parts] != c.first[il])) {
-                c.n_use = c.n_up;
-                c.next  = c.first[il];
-            }
-            tier_ahead(c);
+            tier_start(c, il, n_parts);
         }
         if (stay[k]) {
-            tier_run(c, L, a, L.here[k], -1, first, s);
+            tier_run(c, L, a, L.here[k], -1, first, s, c.scratch);
         }
         for (int p = 0; p < n_parts; p++) {
             if (!blind) {
@@ -554,8 +613,8 @@ static void tier_batch(tier_card & h, const int kh, const int il, const float * 
             const int at = (int) (c.n_use % c.n_parts), side = blind ? c.plan[c.first[il] + p].side : parts[k][p].side;
             GGML_ASSERT(!blind || c.held[at] == c.first[il] + p);
             c.filled[at].wait(s);
-            tier_run(c, L, a, c.tabs + (size_t) (c.n_use % TIER_TABS)*IQ_NEXP, side, first, s);
-            c.used[at].record(s);
+            tier_run(c, L, a, c.tabs + (size_t) (c.n_use % TIER_TABS)*IQ_NEXP, side, first, s, c.scratch);
+            c.used[at][0].record(s);
             c.n_use++;
             if (blind) {
                 tier_ahead(c);

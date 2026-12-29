@@ -55,6 +55,21 @@ enum : uint32_t { // exchange area
     DS_X_SIZE = DS_X_FC + 60*16,
 };
 
+struct ggml_ds1_batch;
+struct ggml_ds1_layer;
+struct ds_layer;
+struct ggml_cuda_ds1_shared { // for gcn-db.cu
+    int              n_layer;
+    int              device[DS_CARDS];
+    const ds_layer * L[DS_CARDS];
+    const float *    norms[DS_CARDS]; // norm weights [2*layers + 1][1280]
+    const char *     wout[DS_CARDS];
+    const ggml_ds1_layer * layers;
+};
+bool ggml_cuda_ds1_get_shared(ggml_cuda_ds1_shared & s);
+bool ggml_cuda_ds1_begin(const ggml_ds1_batch & b); // the copies of the caches are those before the batch
+void ggml_cuda_ds1_end(int last);                   // position of the last token
+
 struct ds_layer { // addresses are on the card itself
     // residual
     uint64_t hcw[2];                        // weights of the mixes for the dimensions of every block [60][24][4 streams][24]

@@ -14,6 +14,7 @@ struct llama_rows {
 
     void ahead(const int32_t * rows, size_t n);          // start reading, returns at once
     void get(const int32_t * rows, size_t n, float * out); // waits for the rows; out: [n_embd, n]
+    void get_raw(const int32_t * rows, size_t n, void * out); // the same without conversion
 
     size_t capacity() const; // rows in memory
 

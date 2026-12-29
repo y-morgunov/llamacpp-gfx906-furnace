@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "gcn-tier.h"
+#include "gcn-iq.cuh"
 
 bool ggml_cuda_tier_supported(const ggml_tensor * op);
 void ggml_cuda_tier(ggml_backend_cuda_context & ctx, ggml_tensor * dst); // [NE, T] = experts(x, ids, weights)
@@ -17,3 +18,13 @@ struct ggml_cuda_tier_view { // what card k has for a layer
     const uint8_t * host[MOE_TIER_SIDES][MOE_TIER_EXPERTS]; // nullptr: only on its card
 };
 bool ggml_cuda_tier_get_view(int k, int il, ggml_cuda_tier_view & v);
+
+// A layer for gcn-db.cu: every card has the inputs of all tokens and adds up what its experts give, tokens may come in two lanes
+struct ggml_cuda_tier_work {
+    ggml_cuda_iq_args a;       // without places, limit and base
+    void *            scratch;
+    cudaStream_t      stream;
+    bool              first;   // nothing is in y
+};
+void ggml_cuda_tier_plan(int il, const int32_t * ids, int64_t n); // the experts in host memory, nullptr: all are needed
+void ggml_cuda_tier_card(int k, int il, ggml_cuda_tier_work * w, int lanes);

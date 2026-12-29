@@ -21,7 +21,7 @@ struct ds1_card {
     cudaStream_t stream = nullptr;
     std::vector<ds_layer> L;
     ds_layer *   prog = nullptr;
-    float *      norms = nullptr;
+    float *      norms = nullptr, * flat = nullptr; // for single tokens by blocks, for batches as they are
     char *       wout = nullptr, * win = nullptr, * far = nullptr;
     uint32_t *   fin = nullptr;
     uint32_t     n_fin = 0;
@@ -69,6 +69,7 @@ static size_t ds1_layout(int k, char * base) {
     c.L.assign(nl, ds_layer {});
     c.prog  = (ds_layer *) place(nl*sizeof(ds_layer));
     c.norms = (float *) place((size_t) (2*nl + 1)*Q4_NB*96);
+    c.flat  = (float *) place((size_t) (2*nl + 1)*1280*4);
     c.win   = (char *) place((size_t) nl*DS1_WIN*1024);
     c.wout  = (char *) place(ggml_cuda_repack_q8_0_size(5120, DS_VOCAB/4));
     c.fin   = (uint32_t *) place(64);
@@ -202,6 +203,7 @@ static void ds1_put(int il, int which, const ggml_tensor * t, const void * data)
                 memcpy(&n[b*24], f + k*1280 + u0*4, (u1 - u0)*16);
             }
             ds1_to(c.norms + (size_t) row*Q4_NB*24, n.data(), n.size()*4);
+            ds1_to(c.flat + (size_t) row*1280, f + k*1280, 1280*4);
         };
         auto mixes = [&](uint64_t dst) {
             GGML_ASSERT(K == 4*5120 && R == 24);
@@ -413,10 +415,10 @@ static bool ds1_tables() {
     return true;
 }
 
-// the copies of the caches after a batch or a restored state
-static void ds1_refill(const ggml_ds1_token & t) {
+// the copies of the caches after a batch or a restored state. cells: of the window that ends with the token at pos
+static void ds1_refill(const int pos, const int32_t * cells, const int32_t * srow_prev) {
     for (int j = 0; j < DS1_WIN; j++) {
-        D.cells[(t.pos - (DS1_WIN - 1) + j) & (DS1_WIN - 1)] = t.cells[j];
+        D.cells[(pos - (DS1_WIN - 1) + j) & (DS1_WIN - 1)] = cells[j];
     }
     for (int il = 0; il < D.s.n_layer; il++) {
         ds1_card & c = D.card[D.layers[il].home];
@@ -427,11 +429,11 @@ static void ds1_refill(const ggml_ds1_token & t) {
     std::vector<float> st;
     for (int il = 0; il < D.s.n_layer; il++) {
         const ggml_ds1_layer & l = D.layers[il];
-        if (l.fresh && l.ratio == 2 && t.srow_prev[l.src] >= 0) {
+        if (l.fresh && l.ratio == 2 && srow_prev[l.src] >= 0) {
             st.resize(1024);
             ggml_cuda_set_device(D.card[l.home].device);
-            CUDA_CHECK(cudaMemcpy(st.data(),       (const float *) l.state_kv    + (size_t) t.srow_prev[l.src]*512, 2048, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(st.data() + 512, (const float *) l.state_score + (size_t) t.srow_prev[l.src]*512, 2048, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(st.data(),       (const float *) l.state_kv    + (size_t) srow_prev[l.src]*512, 2048, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(st.data() + 512, (const float *) l.state_score + (size_t) srow_prev[l.src]*512, 2048, cudaMemcpyDeviceToHost));
             for (ds1_card & c : D.card) {
                 ggml_cuda_set_device(c.device);
                 ds1_to((void *) c.L[il].cst, st.data(), 4096);
@@ -452,13 +454,55 @@ static void ds1_refill(const ggml_ds1_token & t) {
     }
 }
 
-static bool ds1_run(const ggml_ds1_token * t) {
+static bool ds1_ready() {
     if (D.dirty) {
         if (!ds1_tables()) {
             return false;
         }
         D.dirty = false;
         D.last  = -1;
+    }
+    return true;
+}
+
+bool ggml_cuda_ds1_get_shared(ggml_cuda_ds1_shared & s) {
+    if (D.s.n_layer == 0) {
+        return false;
+    }
+    s.n_layer = D.s.n_layer;
+    s.layers  = D.layers.data();
+    for (int k = 0; k < DS_CARDS; k++) {
+        const ds1_card & c = D.card[k];
+        s.device[k] = c.device;
+        s.L[k]      = c.L.data();
+        s.norms[k]  = c.flat;
+        s.wout[k]   = c.wout;
+    }
+    return true;
+}
+
+bool ggml_cuda_ds1_begin(const ggml_ds1_batch & b) {
+    if (!ds1_ready()) {
+        return false;
+    }
+    for (int il = 0; il < D.s.n_layer; il++) {
+        const ggml_ds1_layer & l = D.layers[il];
+        if (l.fresh) {
+            ggml_cuda_heads_fill(l.home, l.src, (const char *) l.rows, b.pos/l.ratio, (b.pos + b.n_tokens)/l.ratio);
+        }
+    }
+    if (D.last < 0 || D.last + 1 != b.pos) {
+        ds1_refill(b.pos, b.cells, b.srow_prev);
+    }
+    D.last = -1;
+    return true;
+}
+
+void ggml_cuda_ds1_end(const int last) { D.last = last; }
+
+static bool ds1_run(const ggml_ds1_token * t) {
+    if (!ds1_ready()) {
+        return false;
     }
     for (int il = 0; il < D.s.n_layer; il++) {
         const ggml_ds1_layer & l = D.layers[il];
@@ -468,7 +512,7 @@ static bool ds1_run(const ggml_ds1_token * t) {
         }
     }
     if (D.last < 0 || D.last + 1 != t->pos) {
-        ds1_refill(*t);
+        ds1_refill(t->pos, t->cells, t->srow_prev);
     }
     D.last = -1;
     float * in = D.in;

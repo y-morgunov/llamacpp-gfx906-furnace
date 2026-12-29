@@ -386,6 +386,10 @@ private:
     std::unique_ptr<llama_moe_tier> moe_tier;
     std::unique_ptr<llama_heads>    heads;
     std::unique_ptr<llama_step>     step;
+    uint32_t                        n_ubatch_graph = 0; // tokens of a graph if step takes longer batches, 0: n_ubatch
+
+    uint32_t graph_ubatch() const { return n_ubatch_graph > 0 ? n_ubatch_graph : cparams.n_ubatch; }
+    bool     step_ready(bool has_samplers) const; // nothing in the context needs a graph
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

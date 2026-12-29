@@ -669,14 +669,23 @@ llama_context::llama_context(
                     cards.push_back(backend);
                 }
             }
+            if (llama_heads::wanted() && llama_moe_tier::wanted() && llama_step::wanted() && llama_step::batches_wanted() && cparams.n_rs_seq == 0) {
+                const char * v = getenv("LLAMA_STEP_GRAPH"); // tokens of a graph: what is left are images, several sequences and the like
+                n_ubatch_graph = std::min<uint32_t>(cparams.n_ubatch, v ? std::max(32, atoi(v)) : 512);
+            }
             if (llama_heads::wanted()) {
-                heads = std::make_unique<llama_heads>(model, cparams, cards);
+                llama_cparams cp = cparams;
+                cp.n_ubatch = graph_ubatch();
+                heads = std::make_unique<llama_heads>(model, cp, cards);
             }
             if (llama_moe_tier::wanted()) {
-                moe_tier = std::make_unique<llama_moe_tier>(model, cards, cparams.n_ubatch);
+                moe_tier = std::make_unique<llama_moe_tier>(model, cards, graph_ubatch());
             }
             if (heads && moe_tier && llama_step::wanted()) {
                 step = std::make_unique<llama_step>(model, cparams, cards, *heads);
+                if (n_ubatch_graph > 0 && !step->batches()) {
+                    throw std::runtime_error("LLAMA_STEP: this model cannot do batches, set LLAMA_STEP_BATCH=0");
+                }
             }
         }
 
@@ -705,6 +714,11 @@ llama_context::llama_context(
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
     }
+}
+
+bool llama_context::step_ready(bool has_samplers) const {
+    return !has_samplers && !cparams.embeddings && !cparams.embeddings_nextn && !cparams.cb_eval && loras->empty() &&
+        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
 }
 
 llama_context::~llama_context() {
@@ -896,7 +910,7 @@ void llama_context::sched_restore_worst_case() {
     }
 
     const uint32_t n_seqs        = cparams.n_seq_max;
-    const uint32_t n_tokens      = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens      = std::min(cparams.n_ctx, graph_ubatch());
     const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
     if (!graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get())) {
@@ -1010,7 +1024,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens = std::min(cparams.n_ctx, graph_ubatch());
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -1297,7 +1311,7 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = std::min(cparams.n_ctx, graph_ubatch());
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -2753,7 +2767,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (draft_rows_new && n_tokens_all <= n_single) {
         draft_import();
     }
-    uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : cparams.n_ubatch;
+    const bool by_step = step && step_ready(has_samplers) && step->takes(balloc->get_batch());
+    uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : by_step ? cparams.n_ubatch : graph_ubatch();
 
     // LLAMA_UBATCH_TARGET: equal parts of about this size. A last part of another size makes the scheduler allocate its graph anew, which
     // drains the pipeline of the devices, and they are busy all the time when the uploads for a part take as long as its kernels
@@ -2892,19 +2907,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        if (step && !has_samplers && !cparams.embeddings && !cparams.embeddings_nextn && !cparams.cb_eval && loras->empty() &&
-                std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) {
+        if (step && step_ready(has_samplers)) {
             const auto & mc = static_cast<const llama_kv_cache_dsv4_context &>(*mctx);
             if (step->takes(ubatch, mc)) {
                 ggml_backend_sched_synchronize(sched.get());
                 if (!mctx->apply()) {
                     return -3;
                 }
+                if (ubatch.n_tokens > 1) { // the experts and rows of the next one can be on their way
+                    moe_tier->more((int64_t) n_tokens_all - n_tokens_prev - ubatch.n_tokens);
+                    if (model.embd_rows && ubatch.n_tokens < n_tokens_all) {
+                        const int64_t window = 2*cparams.n_ubatch, end = n_tokens_prev + ubatch.n_tokens;
+                        model.batch_ahead(balloc->get_batch(), n_tokens_prev == 0 ? end : n_tokens_prev + window, std::min<int64_t>(end + window, n_tokens_all));
+                    }
+                }
                 step->run(ubatch, mc, logits.data && n_outputs > 0 ? logits.data + n_outputs_prev*n_vocab : nullptr);
                 n_outputs_prev += n_outputs;
-                n_tokens_prev  += 1;
+                n_tokens_prev  += ubatch.n_tokens;
                 continue;
             }
+            GGML_ASSERT(ubatch.n_tokens <= graph_ubatch());
         }
 
         turboprefill.stage_for_ubatch(ubatch.n_tokens, cparams.n_ubatch);

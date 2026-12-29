@@ -25,8 +25,14 @@ bool llama_step::wanted() {
     return v != nullptr && *v != '\0' && strcmp(v, "0") != 0;
 }
 
+bool llama_step::batches_wanted() {
+    const char * v = getenv("LLAMA_STEP_BATCH");
+    return v == nullptr || strcmp(v, "0") != 0;
+}
+
 struct llama_step::impl {
     const ggml_ds1_iface *         f = nullptr;
+    const ggml_ds1_batch_iface *   fb = nullptr;
     const llama_model_deepseek41 & model;
     const llama_cparams &          cparams;
     const llama_heads &            heads;
@@ -38,15 +44,23 @@ struct llama_step::impl {
     std::vector<int32_t>           dump_ids;
     void *                         bound_at = nullptr;
     int64_t                        n_run = 0, t_run = 0, t_host = 0;
+    int64_t                        nb_run = 0, tb_run = 0, tb_host = 0; // tokens of batches
 
     ~impl() {
         if (n_run > 0) {
             LLAMA_LOG_INFO("llama_step: %lld tokens, %.3f ms each, %.3f ms before the launch\n", (long long) n_run, t_run/1e3/n_run, t_host/1e3/n_run);
         }
+        if (nb_run > 0) {
+            LLAMA_LOG_INFO("llama_step: %lld tokens in batches, %.1f per second, %.1f ms on the host\n", (long long) nb_run, nb_run/(tb_run/1e6), tb_host/1e3);
+        }
+        if (fb != nullptr) {
+            fb->free();
+        }
         if (f != nullptr) {
             f->free();
         }
     }
+
 
     void put(int il, int which, const ggml_tensor * t) {
         if (t == nullptr) {
@@ -182,6 +196,17 @@ struct llama_step::impl {
             e.resize(6144);
         }
         LLAMA_LOG_INFO("%s: single tokens without a graph, %.0f MiB of each card, ready in %.1f s\n", __func__, s.size/1024.0/1024.0, (ggml_time_us() - t0)/1e6);
+
+        auto get_batch = (const ggml_ds1_batch_iface * (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ds1_batch");
+        if (llama_step::batches_wanted() && cp.n_rs_seq == 0 && get_batch && model.tok_embd->type == GGML_TYPE_Q8_0 && (hp.ple_n_heads == 0 || model.per_layer_tok_embd->type == GGML_TYPE_Q5_K)) {
+            const char * e = getenv("LLAMA_STEP_LANES");
+            const int lanes = e ? atoi(e) : std::min(4u, std::max(1u, cp.n_ubatch/1536)), n = GGML_PAD((cp.n_ubatch + lanes - 1)/lanes, 32);
+            fb = get_batch();
+            if (!fb->init(n, lanes)) {
+                throw std::runtime_error("LLAMA_STEP_BATCH: no memory on the cards");
+            }
+            LLAMA_LOG_INFO("%s: batches without a graph, %d x %d tokens, %.0f MiB of each card\n", __func__, lanes, n, fb->size()/1024.0/1024.0);
+        }
     }
 
     void bind(const llama_kv_cache_dsv4_context & mctx) {
@@ -239,11 +264,27 @@ llama_step::llama_step(const llama_model & model, const llama_cparams & cparams,
 
 llama_step::~llama_step() = default;
 
-bool llama_step::takes(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx) const {
-    if (ubatch.n_tokens != 1 || ubatch.token == nullptr || ubatch.embd != nullptr || ubatch.pos == nullptr || ubatch.n_seq_id[0] != 1 || !pimpl->heads.takes(ubatch)) {
+bool llama_step::batches() const {
+    return pimpl->fb != nullptr;
+}
+
+bool llama_step::takes(const llama_batch & batch) const {
+    if (pimpl->fb == nullptr || batch.token == nullptr || batch.embd != nullptr || batch.pos == nullptr || batch.n_seq_id == nullptr) {
         return false;
     }
-    if (pimpl->cand >= 0 && (ubatch.pos[0] + 1)/pimpl->ratio[pimpl->cand] > 16384) {
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0] || batch.pos[i] != batch.pos[0] + i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_step::takes(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx) const {
+    if ((ubatch.n_tokens != 1 && pimpl->fb == nullptr) || ubatch.token == nullptr || ubatch.embd != nullptr || ubatch.pos == nullptr || ubatch.n_seq_id[0] != 1 || !pimpl->heads.takes(ubatch)) {
+        return false;
+    }
+    if (pimpl->cand >= 0 && ubatch.n_tokens == 1 && (ubatch.pos[0] + 1)/pimpl->ratio[pimpl->cand] > 16384) {
         return false;
     }
     for (const auto * p : { &mctx.get_csa_plan(), &mctx.get_hca_plan() }) {
@@ -254,8 +295,81 @@ bool llama_step::takes(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_co
     return true;
 }
 
+void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits) {
+    impl & d = *pimpl;
+    const int64_t t0 = ggml_time_us();
+    const auto & model = d.model;
+    d.bind(mctx);
+    ggml_ds1_batch b = {};
+    b.n_tokens = (int32_t) ubatch.n_tokens;
+    b.pos      = ubatch.pos[0];
+    b.token    = ubatch.token;
+    b.embd     = model.tok_embd->data;
+    GGML_ASSERT(ggml_backend_buffer_is_host(model.tok_embd->buffer));
+    std::vector<int32_t> cells, out;
+    mctx.get_raw()->get_cells(ubatch.seq_id[0][0], b.pos - (DS1_WIN - 1), DS1_WIN - 1 + b.n_tokens, cells);
+    b.cells    = cells.data();
+    b.n_state  = 1;
+    for (int i = 0; i < DS1_SRC; ++i) {
+        b.srow_prev[i] = -1;
+        if (i < (int) d.ratio.size() && d.ratio[i] == 2) {
+            b.n_state      = mctx.get_csa_state()->get_state_size();
+            b.srow_prev[i] = b.pos % 2 ? (b.pos - 1) % b.n_state : -1;
+        }
+    }
+    for (int i = 0; i < b.n_tokens; ++i) {
+        GGML_ASSERT(cells[DS1_WIN - 1 + i] >= 0);
+        if (logits && ubatch.output[i]) {
+            out.push_back(i);
+        }
+    }
+    b.n_out   = (int32_t) out.size();
+    b.out     = out.data();
+    b.logits  = logits;
+    b.n_blind = 1024;
+    if (model.hparams.ple_n_heads > 0) {
+        std::vector<llama_token> prev;
+        mctx.get_raw()->get_prev_tokens(ubatch, model.hparams.ple_ngram_size - 1, prev);
+        std::vector<int32_t> ids[DS1_ENG];
+        for (int i = 0; i < DS1_ENG; ++i) {
+            if (std::any_of(d.layers.begin(), d.layers.end(), [&](const ggml_ds1_layer & l) { return l.engram == i; })) {
+                model.engram_hash(i, ubatch, prev, ids[i]);
+                if (model.embd_rows) {
+                    model.embd_rows->ahead(ids[i].data(), ids[i].size());
+                }
+            }
+        }
+        for (int i = 0; i < DS1_ENG; ++i) {
+            if (ids[i].empty()) {
+                continue;
+            }
+            uint8_t * dst = (uint8_t *) d.fb->rows(i);
+            if (model.embd_rows) {
+                model.embd_rows->get_raw(ids[i].data(), ids[i].size(), dst);
+            } else {
+                const ggml_tensor * w = model.per_layer_tok_embd;
+                GGML_ASSERT(ggml_backend_buffer_is_host(w->buffer));
+                for (size_t j = 0; j < ids[i].size(); ++j) {
+                    memcpy(dst + j*w->nb[1], (const uint8_t *) w->data + (size_t) ids[i][j]*w->nb[1], w->nb[1]);
+                }
+            }
+        }
+    }
+    const int64_t t1 = ggml_time_us();
+    if (!d.fb->batch(&b)) {
+        GGML_ABORT("LLAMA_STEP: the experts and the heads are not on the cards");
+    }
+    d.nb_run  += b.n_tokens;
+    d.tb_host += t1 - t0;
+    d.tb_run  += ggml_time_us() - t0;
+}
+
 void llama_step::run(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits) {
     impl & d = *pimpl;
+    if (ubatch.n_tokens > 1) {
+        run_batch(ubatch, mctx, logits);
+        return;
+    }
     const int64_t t0 = ggml_time_us();
     const auto & model = d.model;
     d.bind(mctx);

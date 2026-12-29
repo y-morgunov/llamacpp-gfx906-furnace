@@ -48,6 +48,28 @@ struct ggml_ds1_token {
     float *       logits;          // nullptr: not needed
 };
 
+// Prompts, see gcn-db.cu. The batch may be longer than the graphs of llama.cpp allow
+struct ggml_ds1_batch {
+    int32_t         n_tokens, pos;
+    const int32_t * token;
+    const int32_t * cells;               // [127 + n_tokens] of the window cache for the positions pos - 127 .., -1: none
+    const void *    embd;                // Q8_0 [vocab][5120]
+    int32_t         n_state;             // rows of the compressor state
+    int32_t         srow_prev[DS1_SRC];  // of the state: the token before the batch, if it has started a pair, or -1
+    int32_t         n_out;
+    const int32_t * out;                 // tokens with an output, ascending
+    float *         logits;              // [n_out][vocab], nullptr: not needed
+    int32_t         n_blind;             // a batch of fewer tokens looks up its experts before they are fetched
+};
+
+struct ggml_ds1_batch_iface {
+    bool   (*init)(int n_tokens, int lanes); // tokens of a lane; after ggml_ds1_iface::init() and the other modules
+    size_t (*size)();                        // bytes of a card
+    void * (*rows)(int e);                   // host memory for the rows of n-gram table e, Q5_K [tokens][24][256], to be filled before batch()
+    bool   (*batch)(const ggml_ds1_batch * b); // returns when all is done; false: nothing has been computed
+    void   (*free)();
+};
+
 struct ggml_ds1_iface {
     bool (*init)(ggml_ds1_setup * s);
     void (*put)(int il, int which, const ggml_tensor * t, const void * data); // a whole matrix; nullptr: Q8_0 that is on a card

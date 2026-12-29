@@ -290,7 +290,7 @@ struct llama_rows::impl {
         return at == slots.size();
     }
 
-    void get(const int32_t * rows, size_t n, float * out) {
+    void get(const int32_t * rows, size_t n, float * out, bool raw = false) {
         now++;
         st.n_get += n;
         want(rows, n, true);
@@ -314,14 +314,14 @@ struct llama_rows::impl {
             waiting = false;
         }
         st.t_wait += ggml_time_us() - t0;
-        const auto to_float = ggml_get_type_traits(type)->to_float;
+        const auto to_float = raw ? nullptr : ggml_get_type_traits(type)->to_float;
         const auto convert = [&](size_t a, size_t b) {
             for (size_t i = a; i < b; ++i) {
                 const uint8_t * p = mem + slots[i]*row;
                 if (to_float) {
                     to_float(p, out + i*n_embd, n_embd);
                 } else {
-                    memcpy(out + i*n_embd, p, row);
+                    memcpy((uint8_t *) out + i*row, p, row);
                 }
             }
         };
@@ -425,7 +425,7 @@ struct llama_rows::impl {
     stats  st;
     impl(int, size_t, ggml_type, int64_t, int64_t) { throw std::runtime_error("reading rows from a file needs Linux"); }
     void want(const int32_t *, size_t, bool) {}
-    void get(const int32_t *, size_t, float *) {}
+    void get(const int32_t *, size_t, float *, bool = false) {}
 };
 #endif
 
@@ -439,6 +439,10 @@ void llama_rows::ahead(const int32_t * rows, size_t n) {
 
 void llama_rows::get(const int32_t * rows, size_t n, float * out) {
     pimpl->get(rows, n, out);
+}
+
+void llama_rows::get_raw(const int32_t * rows, size_t n, void * out) {
+    pimpl->get(rows, n, (float *) out, true);
 }
 
 size_t llama_rows::capacity() const {
