@@ -792,19 +792,52 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
 // ADD -> UNARY -> MUL in one launch: op(a + b) * g, the arithmetic of the three ops (the GDN gate
 // softplus(alpha + dt_bias) * ssm_a runs once per recurrent layer per token)
 // b and g may be one row broadcast over the tokens (nb, ng = their element counts)
+// a and sx are rows of n0 values, sa and ss apart: views of one product for several tokens
 template <float (*op)(float)>
 static __global__ void add_unary_mul_kernel(const float * a, const float * b, const float * g, float * dst, const int64_t k,
-        const float * sx, float * sy, const int64_t nb, const int64_t ng) {
+        const float * sx, float * sy, const int64_t nb, const int64_t ng, const uint32_t n0, const int64_t sa, const int64_t ss) {
     const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
     if (i >= k) {
         return;
     }
     const uint32_t ib = nb == k ? (uint32_t) i : (uint32_t) i % (uint32_t) nb;
     const uint32_t ig = ng == k ? (uint32_t) i : (uint32_t) i % (uint32_t) ng;
-    dst[i] = op(a[i] + b[ib]) * g[ig];
+    const uint32_t row = (uint32_t) i / n0, col = (uint32_t) i - row*n0;
+    dst[i] = op(a[row*sa + col] + b[ib]) * g[ig];
     if (sx != nullptr) {
-        sy[i] = op_sigmoid(sx[i]); // an independent SIGMOID of the same size, folded into the launch
+        sy[i] = op_sigmoid(sx[row*ss + col]); // an independent SIGMOID of the same size, folded into the launch
     }
+}
+
+// t is rows of n0 contiguous values, returns their distance or 0
+static int64_t unary_row_stride(const ggml_tensor * t, const int64_t n0) {
+    if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    int     d = 0;
+    int64_t n = 1;
+    while (d < GGML_MAX_DIMS && n < n0) {
+        if (t->ne[d] != 1 && t->nb[d] != n*sizeof(float)) {
+            return 0;
+        }
+        n *= t->ne[d++];
+    }
+    if (n != n0) {
+        return 0;
+    }
+    int64_t stride = n0, rows = 1;
+    for (; d < GGML_MAX_DIMS; d++) {
+        if (t->ne[d] == 1) {
+            continue;
+        }
+        if (rows == 1) {
+            stride = t->nb[d]/sizeof(float);
+        } else if (t->nb[d] != rows*stride*sizeof(float)) {
+            return 0;
+        }
+        rows *= t->ne[d];
+    }
+    return stride;
 }
 
 bool ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * unary_node, ggml_tensor * mul_node,
@@ -816,14 +849,18 @@ bool ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * a
     for (const ggml_tensor * t : ts) {
         // b and g: the full shape, or one contiguous row repeated over the other dims (several tokens)
         const bool row_bcast = (t == b || t == g) && t->ne[0] == mul_node->ne[0] && ggml_nelements(t) == t->ne[0];
-        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !(ggml_are_same_shape(t, mul_node) || row_bcast)) {
+        if (t->type != GGML_TYPE_F32 || (t != a && !ggml_is_contiguous(t)) || !(ggml_are_same_shape(t, mul_node) || row_bcast)) {
             return false;
         }
     }
     if (unary_node->src[0] != add) {
         return false;
     }
-    const int64_t k = ggml_nelements(mul_node);
+    const int64_t k = ggml_nelements(mul_node), n0 = mul_node->ne[0], sa = unary_row_stride(a, n0);
+    int64_t       ss = n0;
+    if (sa == 0) {
+        return false;
+    }
     if (k > (int64_t) UINT32_MAX) {
         return false; // the kernel indexes the broadcast rows with 32 bits
     }
@@ -834,7 +871,7 @@ bool ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * a
     };
     const int64_t nbb = ggml_nelements(b), ngg = ggml_nelements(g);
     // mul_node may alias an exact-same-shape contiguous input (same index i), never a broadcast input or partial overlap
-    if (ovl(mul_node, a) && mul_node->data != a->data) {
+    if (ovl(mul_node, a) && (mul_node->data != a->data || sa != n0)) {
         return false;
     }
     if (ovl(mul_node, b) && (nbb != k || mul_node->data != b->data)) {
@@ -855,11 +892,12 @@ bool ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * a
             }
         }
         // independent of the gate: its input is not derived from mul_node, outputs don't overlap each other or cross-inputs
-        if (s0->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || !ggml_is_contiguous(s0) || !ggml_is_contiguous(sig) ||
+        ss = unary_row_stride(s0, n0);
+        if (ss == 0 || sig->type != GGML_TYPE_F32 || !ggml_is_contiguous(sig) ||
                 ggml_nelements(s0) != k || ggml_nelements(sig) != k || derived_from_mul ||
                 ovl(mul_node, sig) || ovl(mul_node, s0) ||
                 ovl(sig, a) || ovl(sig, b) || ovl(sig, g) ||
-                (ovl(sig, s0) && sig->data != s0->data)) {
+                (ovl(sig, s0) && (sig->data != s0->data || ss != n0))) {
             return false;
         }
         sx = (const float *) s0->data;
@@ -870,9 +908,9 @@ bool ggml_cuda_op_add_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * a
     const float * ad = (const float *) a->data; const float * bd = (const float *) b->data;
     const float * gd = (const float *) g->data; float * dd = (float *) mul_node->data;
     switch (ggml_get_unary_op(unary_node)) {
-        case GGML_UNARY_OP_SOFTPLUS: add_unary_mul_kernel<op_softplus><<<nb, 256, 0, stream>>>(ad, bd, gd, dd, k, sx, sy, nbb, ngg); CUDA_CHECK(cudaGetLastError()); return true;
-        case GGML_UNARY_OP_SILU:     add_unary_mul_kernel<op_silu>    <<<nb, 256, 0, stream>>>(ad, bd, gd, dd, k, sx, sy, nbb, ngg); CUDA_CHECK(cudaGetLastError()); return true;
-        case GGML_UNARY_OP_SIGMOID:  add_unary_mul_kernel<op_sigmoid> <<<nb, 256, 0, stream>>>(ad, bd, gd, dd, k, sx, sy, nbb, ngg); CUDA_CHECK(cudaGetLastError()); return true;
+        case GGML_UNARY_OP_SOFTPLUS: add_unary_mul_kernel<op_softplus><<<nb, 256, 0, stream>>>(ad, bd, gd, dd, k, sx, sy, nbb, ngg, n0, sa, ss); CUDA_CHECK(cudaGetLastError()); return true;
+        case GGML_UNARY_OP_SILU:     add_unary_mul_kernel<op_silu>    <<<nb, 256, 0, stream>>>(ad, bd, gd, dd, k, sx, sy, nbb, ngg, n0, sa, ss); CUDA_CHECK(cudaGetLastError()); return true;
+        case GGML_UNARY_OP_SIGMOID:  add_unary_mul_kernel<op_sigmoid> <<<nb, 256, 0, stream>>>(ad, bd, gd, dd, k, sx, sy, nbb, ngg, n0, sa, ss); CUDA_CHECK(cudaGetLastError()); return true;
         default: return false;
     }
 }
