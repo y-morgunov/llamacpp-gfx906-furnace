@@ -615,6 +615,30 @@ void ggml_cuda_heads(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #endif
 }
 
+bool ggml_cuda_heads_get_view(const int k, const int il, ggml_cuda_heads_view & v) {
+    if (H.s.n_cards == 0 || il >= H.s.n_layer) {
+        return false;
+    }
+    const hd_card & c = H.card[k];
+    v.q_b    = c.w[il][HEADS_Q_B];
+    v.o_a[0] = c.w[il][HEADS_O_A];
+    v.o_a[1] = c.w[il][HEADS_O_A] + ggml_cuda_repack_q8_0_size(HD_A, HD_R);
+    v.o_b    = c.w[il][HEADS_O_B];
+    v.i_b    = c.w[il][HEADS_I_B];
+    v.sinks  = c.sinks + (size_t) il*HD_NH;
+    v.rows   = H.layers[il].src >= 0 ? c.rows[H.layers[il].src] : nullptr;
+    return true;
+}
+
+void ggml_cuda_heads_fill(const int home, const int src, const char * comp, const int64_t n, const int64_t valid) {
+#if defined(GGML_USE_HIP)
+    if (H.valid[src] < n) {
+        hd_refill(H.card[home], src, comp, H.valid[src], n);
+    }
+    H.valid[src] = valid;
+#endif
+}
+
 static void heads_free() {
     for (int k = 0; k < H.s.n_cards; k++) {
         hd_card & c = H.card[k];

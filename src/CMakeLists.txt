@@ -31,7 +31,8 @@ set(LLAMA_CORE_SOURCES
     llama-moe-cache.cpp
     llama-moe-host.cpp
     llama-moe-tier.cpp
-    llama-heads.cpp
+                llama-heads.cpp
+            llama-step.cpp
     llama-rows.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp

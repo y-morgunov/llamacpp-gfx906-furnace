@@ -674,6 +674,25 @@ bool ggml_cuda_tier_link(const int from, const int to, const void * src, void * 
     return true;
 }
 
+bool ggml_cuda_tier_get_view(const int k, const int il, ggml_cuda_tier_view & v) {
+    if (T.s.n_cards != MOE_TIER_CARDS || il >= (int) T.layers.size() || T.layers[il].t_gu < 0 || T.layers[il].l.shared[k] == 0) {
+        return false;
+    }
+    const tier_layer & x = T.layers[il];
+    v.base         = T.card[k].base;
+    v.shared       = T.card[k].base + x.l.shared[k];
+    v.shared_up    = GGML_PAD(ggml_cuda_repack_q8_0_size(IQ_NE, TS_F), 256);
+    v.limit        = x.l.limit > 0.0f ? x.l.limit : INFINITY;
+    v.shared_limit = x.l.shared_limit > 0.0f ? x.l.shared_limit : INFINITY;
+    v.gate_up      = x.t_gu;
+    v.down         = x.t_d;
+    for (int e = 0; e < MOE_TIER_EXPERTS; e++) {
+        v.place[e] = (int32_t) (x.l.at[e]/256);
+        v.where[e] = x.l.card[e] >= 0 ? x.l.card[e] : (int8_t) (4 + std::max<int>(0, x.l.node[e]));
+    }
+    return true;
+}
+
 const ggml_moe_tier_iface * ggml_cuda_tier_get() {
     static const ggml_moe_tier_iface f = {
         tier_init, tier_put, tier_set_layer, tier_shared_size, tier_shared_put, tier_ready, [](int n) { T.more = n; },

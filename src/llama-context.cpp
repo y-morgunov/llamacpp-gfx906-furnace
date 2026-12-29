@@ -13,6 +13,8 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-tier.h"
 #include "llama-heads.h"
+#include "llama-step.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -673,6 +675,9 @@ llama_context::llama_context(
             if (llama_moe_tier::wanted()) {
                 moe_tier = std::make_unique<llama_moe_tier>(model, cards, cparams.n_ubatch);
             }
+            if (heads && moe_tier && llama_step::wanted()) {
+                step = std::make_unique<llama_step>(model, cparams, cards, *heads);
+            }
         }
 
         mtp_sign_table_init();
@@ -714,6 +719,7 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+    step.reset();
     moe_tier.reset();
     heads.reset();
 
@@ -2885,6 +2891,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         ggml_status status;
+
+        if (step && !has_samplers && !cparams.embeddings && !cparams.embeddings_nextn && !cparams.cb_eval && loras->empty() &&
+                std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) {
+            const auto & mc = static_cast<const llama_kv_cache_dsv4_context &>(*mctx);
+            if (step->takes(ubatch, mc)) {
+                ggml_backend_sched_synchronize(sched.get());
+                if (!mctx->apply()) {
+                    return -3;
+                }
+                step->run(ubatch, mc, logits.data && n_outputs > 0 ? logits.data + n_outputs_prev*n_vocab : nullptr);
+                n_outputs_prev += n_outputs;
+                n_tokens_prev  += 1;
+                continue;
+            }
+        }
 
         turboprefill.stage_for_ubatch(ubatch.n_tokens, cparams.n_ubatch);
 
@@ -5106,6 +5127,12 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
             heads->reset();
 
+            if (step) {
+
+                step->reset();
+
+            }
+
         }
     }
 
@@ -5130,6 +5157,9 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         memory->state_read(io, seq_id, flags);
         if (heads) {
             heads->reset();
+            if (step) {
+                step->reset();
+            }
         }
     }
 
