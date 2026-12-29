@@ -7,7 +7,8 @@
 #define GQ_WAVES 16  // waves of a group, each with its own tokens. One group fills a CU: a SIMD serves its oldest wave first,
                      // and of two groups the younger one would lag behind and finish alone with all its latencies exposed
 #define GQ_XS    576 // bytes of a stripe per step: [half of the step][token] blocks of 32 values, then their fp16 scales
-#define GQ_SLOTS 3   // steps of weights in LDS
+#define GQ_AHEAD 2   // steps a wave can be ahead of the others: it brings its share of the weights that early
+#define GQ_SLOTS (2*GQ_AHEAD + 1) // steps of weights in LDS
 #define GQ_E     2048 // embedding, for the kernels of the hyper-connections
 #define GQ_CUS   60  // of the card
 #define GQ_MAX_PARTS(n, ng, rem) ((n)*(ng)/(rem) + 2) // of a tile that is cut, n units of work in it
@@ -16,6 +17,8 @@
 enum gq_out {
     GQ_FLOAT,
     GQ_SILU,  // rows 0 .. 255: q8_1(silu(scale*v)) for the next product; the rows after them: scale*v
+    GQ_GLU,   // rows of two matrices, 64 of each in a tile: q8_1(silu(v)*v2) for the next product
+    GQ_ADD,   // add + sigmoid(g)*v
     GQ_MIX,   // rows [4 streams][GQ_E]: scale*sum over the streams of (normalized stream)*sigmoid(v), as floats and quantized
 };
 
@@ -261,69 +264,152 @@ typedef const __attribute__((address_space(4))) ggml_cuda_gq_args * gq_kargs;
 // the arguments are read where they are needed: SGPRs are scarce in the inner loop
 #define GQ_ARG(f) (*(const volatile __attribute__((address_space(4))) decltype(ggml_cuda_gq_args::f) *) &ka->f)
 
-// A wave has its part of a tile that was cut between groups. The last wave to come adds up all parts in the order of the
-// groups, so the result does not depend on who was last: true for that wave, acc has the sums. UT units of work in a tile.
+#define GQ_NB(OUT) ((OUT) == GQ_MIX ? 1 : 2) // sums of a lane and a token
+
+// token stripe and row group of a tile. Token tiles vary fastest, so that groups running together share weight rows; with the
+// streams it is the row group, or all of them would read the same few channels of the memory
+template <int OUT>
+static __device__ __forceinline__ void gq_place(const gq_kargs ka, const uint32_t tile, uint32_t & rg, uint32_t & st, uint32_t & nst) {
+    const uint32_t nt = GQ_ARG(nt), ns = GQ_ARG(ns);
+    const uint32_t n0 = OUT == GQ_MIX ? GQ_ARG(nr) : nt, q = GQ_U(tile/n0), r = tile - q*n0, tt = OUT == GQ_MIX ? q : r;
+    rg  = OUT == GQ_MIX ? r : q;
+    st  = GQ_U(tt*ns/nt);
+    nst = GQ_U((tt + 1)*ns/nt) - st;
+}
+
+// Tiles that were cut between groups, UT units of work in each: the tiles, the first group and the number of the parts
+struct gq_cut {
+    uint32_t q, rem, g0, parts;
+    __device__ __forceinline__ gq_cut(const gq_kargs ka, const uint32_t u, const uint32_t UT) {
+        const uint32_t NT = GQ_ARG(nt)*GQ_ARG(nr), ng = GQ_ARG(ng);
+        q   = GQ_U(NT/ng);
+        rem = (NT - q*ng)*UT;
+        // group g starts at rem*g/ng: g0 has the first unit of this tile. With less units than groups some have none, the others one
+        g0    = GQ_U(((u*UT + 1)*ng + rem - 1)/rem) - 1;
+        parts = rem < ng ? UT : GQ_U(((u + 1)*UT*ng + rem - 1)/rem) - g0;
+    }
+};
+typedef __attribute__((address_space(1))) gq_f4 * gq_part;
+// [tile][wave][part][row of the wave][token]: the parts to add are neighbours, a page apart each would miss the TLB
 template <int NB>
-static __device__ __forceinline__ bool gq_join(const gq_kargs ka, float (&acc)[NB][GQ_WT], const uint32_t tile, const uint32_t UT,
+static __device__ __forceinline__ gq_part gq_parts(const gq_kargs ka, const gq_cut & c, const uint32_t u, const uint32_t UT, const uint32_t wave, const int lane) {
+    return (gq_part) (GQ_ARG(part) + (size_t) ((u*GQ_WAVES + wave)*GQ_MAX_PARTS(UT, GQ_ARG(ng), c.rem))*(NB*64*GQ_WT)) + lane*(GQ_WT/4);
+}
+#define GQ_PART_AT(i) (((i)*4/GQ_WT)*(64*GQ_WT/4) + (i)%(GQ_WT/4))
+
+// the sums of a wave are its part of a tile
+template <int NB>
+static __device__ __forceinline__ void gq_put_part(const gq_kargs ka, const float (&acc)[NB][GQ_WT], const uint32_t tile, const uint32_t UT,
         const int wave, const int lane) {
-    constexpr int NV = NB*GQ_WT/4; // vectors of a lane
-    const uint32_t NT = GQ_ARG(nt)*GQ_ARG(nr), ng = GQ_ARG(ng);
-    const uint32_t q = GQ_U(NT/ng), rem = (NT - q*ng)*UT, u = tile - q*ng;
-    // group g starts at rem*g/ng: g0 has the first unit of this tile. With less units than groups some have none, the others one
-    const uint32_t g0    = GQ_U(((u*UT + 1)*ng + rem - 1)/rem) - 1;
-    const uint32_t parts = rem < ng ? UT : GQ_U(((u + 1)*UT*ng + rem - 1)/rem) - g0;
-    // [tile][wave][part][row of the wave][token]: the parts to add are neighbours, a page apart each would miss the TLB
-    __attribute__((address_space(1))) gq_f4 * const buf = (__attribute__((address_space(1))) gq_f4 *) (GQ_ARG(part) +
-        (size_t) ((u*GQ_WAVES + wave)*GQ_MAX_PARTS(UT, ng, rem))*(NB*64*GQ_WT)) + lane*(GQ_WT/4);
-    auto at = [](const int i) MOE_INL { return (i*4/GQ_WT)*(64*GQ_WT/4) + i%(GQ_WT/4); };
-    {
-        const uint32_t k = rem < ng ? GQ_U(rem*blockIdx.x/ng) - u*UT : blockIdx.x - g0;
-        __attribute__((address_space(1))) gq_f4 * o = buf + (size_t) k*(NB*64*GQ_WT/4);
+    const uint32_t ng = GQ_ARG(ng), u = tile - GQ_U(GQ_ARG(nt)*GQ_ARG(nr)/ng)*ng;
+    const gq_cut c(ka, u, UT);
+    const uint32_t k = c.rem < ng ? GQ_U(c.rem*blockIdx.x/ng) - u*UT : blockIdx.x - c.g0;
+    const gq_part  o = gq_parts<NB>(ka, c, u, UT, wave, lane) + (size_t) k*(NB*64*GQ_WT/4);
 #pragma unroll
-        for (int i = 0; i < NV; i++) {
-            const float * v = &acc[0][0] + i*4;
-            const gq_f4 x = { v[0], v[1], v[2], v[3] };
-            o[at(i)] = x;
-        }
+    for (int i = 0; i < NB*GQ_WT/4; i++) {
+        const float * v = &acc[0][0] + i*4;
+        const gq_f4 x = { v[0], v[1], v[2], v[3] };
+        o[GQ_PART_AT(i)] = x;
     }
-    uint32_t * cnt = GQ_ARG(cnt) + u*GQ_WAVES + wave;
-    uint32_t c = 0;
-    if (lane == 0) {
-        c = __hip_atomic_fetch_add(cnt, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-    }
-    if (GQ_U(c) + 1 != parts) {
-        return false;
-    }
-#pragma unroll
-    for (int j = 0; j < NB*GQ_WT; j++) {
-        (&acc[0][0])[j] = 0.0f;
-    }
-    // the next part loads while this one is added
-    auto load = [&](gq_f4 (&v)[NV], const uint32_t k) MOE_INL {
-#pragma unroll
-        for (int i = 0; i < NV; i++) {
-            v[i] = buf[k*(NB*64*GQ_WT/4) + at(i)];
+}
+
+// what becomes of the sums of the tokens of a stripe
+template <int OUT, bool PACK, int NB>
+static __device__ __forceinline__ void gq_emit(const gq_kargs ka, float (&acc)[NB][GQ_WT], const uint32_t rg, const uint32_t stripe, const int lane) {
+    constexpr bool MIX = OUT == GQ_MIX;
+    const uint32_t R    = MIX ? GQ_E : GQ_ARG(R);
+    const uint32_t row0 = rg*(MIX ? 64 : GQ_RN);
+    const uint32_t t0   = stripe*GQ_WT;
+    const uint32_t nj   = min((uint32_t) GQ_WT, GQ_ARG(T) - t0);
+    const uint32_t vr   = lane*4;
+    __attribute__((address_space(1))) char * o = (__attribute__((address_space(1))) char *) (GQ_ARG(y) + (size_t) t0*R + row0);
+    // [rows, tokens] of the matrix
+    auto flush = [&](const int r, const float (&v)[GQ_WT]) MOE_INL {
+        if (row0 + 64*r + lane < R) {
+            __attribute__((address_space(1))) char * q = o + (size_t) (256*r);
+            auto one = [&](auto J) MOE_INL {
+                constexpr int j = decltype(J)::value;
+                MOE_OPAQUE(q);
+                *(__attribute__((address_space(1))) float *) (q + vr) = v[j];
+                q += (size_t) R*4;
+            };
+            moe_for<0, GQ_WT>(nj, one);
         }
     };
-    gq_f4 v[NV], x[NV];
-    load(x, 0);
-    for (uint32_t k = 1; k <= parts; k++) {
+    // [stripe][64 rows]: the tokens of a wave are a stripe
+    auto pack = [&](const uint32_t step, const uint32_t steps, const float (&v)[GQ_WT]) MOE_INL {
+        char * q = GQ_ARG(yq) + (size_t) (stripe*steps + step)*GQ_XS;
+        auto one = [&](auto J) MOE_INL {
+            gq_put(q, decltype(J)::value, v[decltype(J)::value]);
+        };
+        moe_for<0, GQ_WT>(GQ_WT, one);
+    };
+    if constexpr (OUT == GQ_FLOAT) {
+        flush(0, acc[0]);
+        flush(1, acc[1]);
+    } else if constexpr (OUT == GQ_ADD) {
+        const moe_gptr ab = (moe_gptr) (GQ_ARG(add) + (size_t) t0*R + row0);
+        const moe_sptr gb = (moe_sptr) (uintptr_t) (GQ_ARG(g) + t0);
 #pragma unroll
-        for (int i = 0; i < NV; i++) {
-            v[i] = x[i];
+        for (int r = 0; r < 2; r++) {
+            float v[GQ_WT] = {};
+            auto load = [&](auto J) MOE_INL {
+                constexpr int j = decltype(J)::value;
+                v[j] = moe_gload<float>(ab + (size_t) (j*R*4 + r*256) + lane*4);
+            };
+            moe_for<0, GQ_WT>(nj, load);
+            __builtin_amdgcn_sched_barrier(0);
+            auto sum = [&](auto J) MOE_INL {
+                constexpr int j = decltype(J)::value;
+                v[j] = fmaf(acc[r][j], gq_sigmoid(__int_as_float(moe_sload<int>(gb + j*4))), v[j]);
+            };
+            moe_for<0, GQ_WT>(nj, sum);
+            flush(r, v);
+            __builtin_amdgcn_sched_barrier(0);
         }
-        if (k < parts) {
-            load(x, k);
-        }
+    } else if constexpr (OUT == GQ_GLU) {
 #pragma unroll
-        for (int j = 0; j < NB*GQ_WT; j++) {
-            (&acc[0][0])[j] += v[j >> 2][j & 3];
+        for (int j = 0; j < GQ_WT; j++) {
+            acc[0][j] *= gq_sigmoid(acc[0][j])*acc[1][j];
+        }
+        pack(rg, R/64, acc[0]);
+    } else {
+        const float scale = GQ_ARG(scale);
+        auto act = [&](float (&v)[GQ_WT], const bool silu) MOE_INL {
+#pragma unroll
+            for (int j = 0; j < GQ_WT; j++) {
+                v[j] *= scale;
+                if (silu) {
+                    v[j] *= gq_sigmoid(v[j]);
+                }
+            }
+        };
+        if constexpr (MIX) {
+            act(acc[0], false);
+            flush(0, acc[0]);
+            if constexpr (PACK) {
+                pack(rg, GQ_E/64, acc[0]);
+            }
+        } else {
+            const bool lo = row0 < 256;
+            act(acc[0], lo);
+            act(acc[1], lo);
+            if (lo) {
+                pack(rg*2, 4, acc[0]);
+                pack(rg*2 + 1, 4, acc[1]);
+            } else {
+                flush(0, acc[0]);
+                flush(1, acc[1]);
+                const uint32_t k = row0 + lane - 256;
+                if (k < 4) {
+                    float * w = GQ_ARG(w4) + (size_t) t0*4 + k;
+                    for (uint32_t j = 0; j < nj; j++) {
+                        w[j*4] = acc[0][j];
+                    }
+                }
+            }
         }
     }
-    if (lane == 0) {
-        *cnt = 0; // for the next launch
-    }
-    return true;
 }
 #endif // defined(GGML_USE_HIP) && defined(GCN)
 
@@ -333,18 +419,18 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
     const gq_kargs ka = (gq_kargs) __builtin_amdgcn_kernarg_segment_ptr();
     __shared__ moe_i4   lw[GQ_SLOTS][4][GQ_RN]; // [step][quarter of 64 weights][row]
     __shared__ uint32_t ld[GQ_SLOTS][GQ_RN];    // pairs of fp16 scales
-    __shared__ uint32_t lc;                     // steps committed to LDS by all waves together
+    __shared__ uint32_t lc[GQ_SLOTS];           // how many times a wave brought its share of a step
 
     const int lane = threadIdx.x & 63;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     const int part = wave >> 1; // each thread brings an eighth of a row
     const int row  = lane + (wave & 1)*64;
-    const gq_lptr cnt = (gq_lptr) &lc;
+    const gq_lptr cnt = (gq_lptr) lc;
     constexpr bool MIX = OUT == GQ_MIX; // a tile is 64 columns of all streams: two passes over the activations with two streams each
     constexpr int  NP  = MIX ? 2 : 1;
 
-    if (wave == 0 && lane == 0) {
-        *cnt = 0;
+    if (wave == 0 && lane < GQ_SLOTS) {
+        cnt[lane] = 0;
     }
     __syncthreads();
 
@@ -363,16 +449,6 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
         return;
     }
 
-    // token stripe and row group of a tile. Token tiles vary fastest, so that groups running together share weight rows; with the
-    // streams it is the row group, or all of them would read the same few channels of the memory
-    auto place = [&](const uint32_t tile, uint32_t & rg, uint32_t & st, uint32_t & nst) MOE_INL {
-        const uint32_t nt = GQ_ARG(nt), ns = GQ_ARG(ns);
-        const uint32_t n0 = MIX ? GQ_ARG(nr) : nt, q = GQ_U(tile/n0), r = tile - q*n0, tt = MIX ? q : r;
-        rg  = MIX ? r : q;
-        st  = GQ_U(tt*ns/nt);
-        nst = GQ_U((tt + 1)*ns/nt) - st;
-    };
-
     // loads of step p: a quarter of the weights, the scales, and the activations to L2
     uint32_t lt = n1 ? blockIdx.x : tr, ls = n1 ? 0 : sr;
     moe_gptr wb, db, xb;
@@ -380,17 +456,18 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
     const uint32_t vx = (uint32_t) min(lane, 8)*64;
     auto locate = [&]() MOE_INL {
         uint32_t rg, st, nst;
-        place(lt, rg, st, nst);
+        gq_place<OUT>(ka, lt, rg, st, nst);
         const uint32_t KP = GQ_ARG(K)/64, R = GQ_ARG(R), nsub = 2*KP, nsp = ggml_cuda_repack_nsp(nsub);
         const uint32_t pass = MIX && ls >= KP ? 1 : 0, lk = ls - pass*KP;
-        const uint32_t r = MIX ? (2*pass + (row >> 6))*GQ_E + rg*64 + lane : min(rg*GQ_RN + row, R - 1);
+        const uint32_t r = MIX ? (2*pass + (row >> 6))*GQ_E + rg*64 + lane : OUT == GQ_GLU ? rg*64 + lane : min(rg*GQ_RN + row, R - 1);
+        const moe_gptr w = (moe_gptr) (OUT == GQ_GLU && (wave & 1) ? GQ_ARG(w2) : GQ_ARG(w));
         vq = r*(nsp*32) + part*8;
         vd = r*(nsp*2);
-        wb = (moe_gptr) GQ_ARG(w) + (size_t) (lk*64);
-        db = (moe_gptr) GQ_ARG(w) + (size_t) R*nsp*32 + (size_t) (lk*4);
+        wb = w + (size_t) (lk*64);
+        db = w + (size_t) R*nsp*32 + (size_t) (lk*4);
         xb = (moe_gptr) GQ_ARG(x) + (size_t) ((st + min((uint32_t) wave, nst - 1))*KP + lk)*GQ_XS;
     };
-    gq_i2    v;
+    gq_i2    v = {};
     uint32_t dv = 0;
     int      pf = 0;
     auto issue = [&](const uint32_t p) MOE_INL {
@@ -416,29 +493,35 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
             locate();
         }
     };
-    auto commit = [&](const uint32_t p, const uint32_t sl) MOE_INL {
+    auto commit = [&](const uint32_t p) MOE_INL {
+        const uint32_t sl = p%GQ_SLOTS;
         ((__attribute__((address_space(3))) gq_i2 *) &lw[sl][part >> 1][row])[part & 1] = v;
         if (part == (int) (p & 7)) {
             ld[sl][row] = dv;
         }
         asm volatile("" ::: "memory");
         if (lane == 0) {
-            __atomic_fetch_add(cnt, 1, __ATOMIC_RELAXED); // LDS keeps the order of a wave
+            __atomic_fetch_add(cnt + sl, 1, __ATOMIC_RELAXED); // LDS keeps the order of a wave
         }
     };
     locate();
-    issue(0);
-    commit(0, 0);
-    if (n > 1) {
-        issue(1);
+#pragma unroll
+    for (uint32_t p = 0; p <= GQ_AHEAD; p++) {
+        if (p < n) {
+            issue(p);
+            if (p < GQ_AHEAD) {
+                commit(p);
+            }
+        }
     }
 
     float acc[2][GQ_WT], mix[1][GQ_WT];
+    int   ps = 0;
 #pragma unroll
     for (int j = 0; j < GQ_WT; j++) {
         mix[0][j] = 0.0f;
     }
-    uint32_t ct = n1 ? blockIdx.x : tr, cs = n1 ? 0 : sr, sl = 0, rg = 0, st = 0, nst = 0;
+    uint32_t ct = n1 ? blockIdx.x : tr, cs = n1 ? 0 : sr, sl = 0, full = GQ_WAVES, rg = 0, st = 0, nst = 0;
     bool fresh = true;
     gq_stream x;
     int bias = __float_as_int(GQ_BIAS);
@@ -449,36 +532,42 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
         for (int i = 0; i < 1 << 20; i++) { // bounded: a wrong result is better than a hung card
             uint32_t c = 0;
             if (lane == 0) {
-                c = *(const volatile __attribute__((address_space(3))) uint32_t *) cnt;
+                c = *(const volatile __attribute__((address_space(3))) uint32_t *) (cnt + sl);
             }
             seen = __builtin_amdgcn_readfirstlane((int) c);
-            if (seen >= (p + 1)*GQ_WAVES) {
+            if (seen >= full) {
                 break;
             }
             __builtin_amdgcn_s_sleep(1);
         }
         asm volatile("" ::: "memory");
         // the later a wave enters the step, the higher its priority
-        seen -= (p + 1)*GQ_WAVES;
-        if (seen < GQ_WAVES/4) {
-            asm volatile("s_setprio 0");
-        } else if (seen < GQ_WAVES/2) {
-            asm volatile("s_setprio 1");
-        } else if (seen < 3*GQ_WAVES/4) {
-            asm volatile("s_setprio 2");
-        } else {
-            asm volatile("s_setprio 3");
+        if (p + GQ_AHEAD < n) {
+            uint32_t c = 0;
+            if (lane == 0) {
+                c = *(const volatile __attribute__((address_space(3))) uint32_t *) (cnt + (p + GQ_AHEAD)%GQ_SLOTS);
+            }
+            const uint32_t late = __builtin_amdgcn_readfirstlane((int) c)%GQ_WAVES;
+            if (late < GQ_WAVES/4) {
+                asm volatile("s_setprio 0");
+            } else if (late < GQ_WAVES/2) {
+                asm volatile("s_setprio 1");
+            } else if (late < 3*GQ_WAVES/4) {
+                asm volatile("s_setprio 2");
+            } else {
+                asm volatile("s_setprio 3");
+            }
         }
-        const uint32_t sn = sl == GQ_SLOTS - 1 ? 0 : sl + 1;
-        if (p + 1 < n) {
-            commit(p + 1, sn);
+        // All waves have brought step p, so none is behind step p - GQ_AHEAD, and the place of step p + GQ_AHEAD - GQ_SLOTS is free
+        if (p + GQ_AHEAD < n) {
+            commit(p + GQ_AHEAD);
         }
-        if (p + 2 < n) {
-            issue(p + 2);
+        if (p + GQ_AHEAD + 1 < n) {
+            issue(p + GQ_AHEAD + 1);
         }
 
         if (fresh) {
-            place(ct, rg, st, nst);
+            gq_place<OUT>(ka, ct, rg, st, nst);
 #pragma unroll
             for (int j = 0; j < GQ_WT; j++) {
                 acc[0][j] = 0.0f;
@@ -487,6 +576,16 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
             const uint32_t KP = GQ_ARG(K)/64, ck = MIX && cs >= KP ? cs - KP : cs;
             x.start((moe_sptr) (uintptr_t) GQ_ARG(x) + (size_t) ((st + min((uint32_t) wave, nst - 1))*KP + ck)*GQ_XS);
             fresh = false;
+            if constexpr (OUT == GQ_ADD) { // the same for what is added
+                const uint32_t t = min((st + min((uint32_t) wave, nst - 1))*GQ_WT + (lane >> 3), GQ_ARG(T) - 1);
+                asm volatile("" :: "v"(ps));
+                ps = moe_gload<int>((moe_gptr) (GQ_ARG(add) + (size_t) t*GQ_ARG(R) + rg*GQ_RN) + (size_t) ((lane & 7)*64));
+            }
+            if constexpr (MIX) { // the streams for the end of this pass to L2: a line per lane
+                const uint32_t t = min((st + min((uint32_t) wave, nst - 1))*GQ_WT + (lane >> 3), GQ_ARG(T) - 1);
+                asm volatile("" :: "v"(ps));
+                ps = moe_gload<int>((moe_gptr) (GQ_ARG(p) + ((size_t) t*4 + (cs >= KP ? 2 : 0) + ((lane >> 2) & 1))*GQ_E) + (size_t) (rg*256) + (lane & 3)*64);
+            }
         }
         if (wave < (int) nst) {
             const uint32_t dw[2] = { ld[sl][lane], ld[sl][lane + 64] };
@@ -507,110 +606,59 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
                 asm volatile("" : "+v"(acc[0][j]), "+v"(acc[1][j]));
             }
         }
-        sl = sn;
+        sl++;
+        if (sl == GQ_SLOTS) {
+            sl = 0;
+            full += GQ_WAVES;
+        }
         cs++;
 
         const uint32_t KP = GQ_ARG(K)/64;
         if (MIX && (cs == KP || cs == 2*KP)) {
             if (wave < (int) nst) {
-                const uint32_t t0 = (st + wave)*GQ_WT, s0 = cs == KP ? 0 : 2, col = rg*64 + lane;
+                const uint32_t t0 = (st + wave)*GQ_WT, s0 = cs == KP ? 0 : 2;
                 const int      nj = min((uint32_t) GQ_WT, GQ_ARG(T) - t0);
-                float v[2][GQ_WT] = {}, ga[2];
-                auto load = [&](auto J) MOE_INL {
-                    constexpr int j = decltype(J)::value;
-#pragma unroll
-                    for (int r = 0; r < 2; r++) {
-                        v[r][j] = moe_gload<float>((moe_gptr) (GQ_ARG(p) + ((size_t) (t0 + j)*4 + s0 + r)*GQ_E) + (size_t) (rg*256) + lane*4);
-                    }
-                };
-                moe_for<0, GQ_WT>(nj, load);
-                ga[0] = moe_gload<float>((moe_gptr) (GQ_ARG(gamma) + (size_t) s0*GQ_E + col));
-                ga[1] = moe_gload<float>((moe_gptr) (GQ_ARG(gamma) + (size_t) (s0 + 1)*GQ_E + col));
+                uint32_t       vr = lane*4;
+                asm volatile("" : "+v"(vr));
                 const moe_sptr nf = (moe_sptr) (uintptr_t) (GQ_ARG(nf) + (size_t) t0*4 + s0);
-                auto fold = [&](auto J) MOE_INL {
-                    constexpr int j = decltype(J)::value;
-                    const moe_i2 f = moe_sload<moe_i2>(nf + j*16);
-                    mix[0][j] = fmaf(v[0][j]*__int_as_float(f.x)*ga[0], gq_sigmoid(acc[0][j]), mix[0][j]);
-                    mix[0][j] = fmaf(v[1][j]*__int_as_float(f.y)*ga[1], gq_sigmoid(acc[1][j]), mix[0][j]);
-                };
-                moe_for<0, GQ_WT>(nj, fold);
+#pragma unroll
+                for (int r = 0; r < 2; r++) { // one stream after the other: registers are scarce
+                    float v[GQ_WT] = {};
+                    moe_gptr pb = (moe_gptr) (GQ_ARG(p) + ((size_t) t0*4 + s0 + r)*GQ_E + rg*64), gb = (moe_gptr) (GQ_ARG(gamma) + (size_t) (s0 + r)*GQ_E + rg*64);
+                    auto load = [&](auto J) MOE_INL {
+                        MOE_OPAQUE(pb);
+                        v[decltype(J)::value] = moe_gload<float>(pb + vr);
+                        pb += (size_t) (4*GQ_E*4);
+                    };
+                    moe_for<0, GQ_WT>(nj, load);
+                    MOE_OPAQUE(gb);
+                    const float ga = moe_gload<float>(gb + vr);
+                    __builtin_amdgcn_sched_barrier(0);
+                    auto fold = [&](auto J) MOE_INL {
+                        constexpr int j = decltype(J)::value;
+                        const float f = __int_as_float(moe_sload<int>(nf + j*16 + r*4));
+                        mix[0][j] = fmaf(v[j]*f*ga, gq_sigmoid(acc[r][j]), mix[0][j]);
+                    };
+                    moe_for<0, GQ_WT>(nj, fold);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
             }
             fresh = true;
         }
         if (cs == NP*KP || p + 1 == n) {
             const bool whole = p < n1;
-            auto join = [&]() MOE_INL {
+            float (&sum)[GQ_NB(OUT)][GQ_WT] = [&]() MOE_INL -> auto & {
                 if constexpr (MIX) {
-                    return gq_join<1>(ka, mix, ct, 2, wave, lane);
+                    return mix;
                 } else {
-                    return gq_join<2>(ka, acc, ct, KP, wave, lane);
+                    return acc;
                 }
-            };
-            if (wave < (int) nst && (whole || join())) {
-                const uint32_t R    = MIX ? GQ_E : GQ_ARG(R);
-                const uint32_t row0 = rg*(MIX ? 64 : GQ_RN);
-                const uint32_t t0   = (st + wave)*GQ_WT;
-                const uint32_t nj   = min((uint32_t) GQ_WT, GQ_ARG(T) - t0);
-                const uint32_t vr   = lane*4;
-                __attribute__((address_space(1))) char * o = (__attribute__((address_space(1))) char *) (GQ_ARG(y) + (size_t) t0*R + row0);
-                // [rows, tokens] of the matrix
-                auto flush = [&](const int r, const float (&v)[GQ_WT]) MOE_INL {
-                    if (row0 + 64*r + lane < R) {
-                        __attribute__((address_space(1))) char * q = o + (size_t) (256*r);
-                        auto one = [&](auto J) MOE_INL {
-                            constexpr int j = decltype(J)::value;
-                            MOE_OPAQUE(q);
-                            *(__attribute__((address_space(1))) float *) (q + vr) = v[j];
-                            q += (size_t) R*4;
-                        };
-                        moe_for<0, GQ_WT>(nj, one);
-                    }
-                };
-                // [stripe][64 rows]: the tokens of a wave are a stripe
-                auto pack = [&](const uint32_t step, const uint32_t steps, const float (&v)[GQ_WT]) MOE_INL {
-                    char * q = GQ_ARG(yq) + (size_t) ((st + wave)*steps + step)*GQ_XS;
-                    auto one = [&](auto J) MOE_INL {
-                        gq_put(q, decltype(J)::value, v[decltype(J)::value]);
-                    };
-                    moe_for<0, GQ_WT>(GQ_WT, one);
-                };
-                if constexpr (OUT == GQ_FLOAT) {
-                    flush(0, acc[0]);
-                    flush(1, acc[1]);
+            }();
+            if (wave < (int) nst) {
+                if (whole) {
+                    gq_emit<OUT, !MIX>(ka, sum, rg, st + wave, lane); // gq_reduce packs the mixed streams, a lane there has four neighbours
                 } else {
-                    const float scale = GQ_ARG(scale);
-                    auto act = [&](float (&v)[GQ_WT], const bool silu) MOE_INL {
-#pragma unroll
-                        for (int j = 0; j < GQ_WT; j++) {
-                            v[j] *= scale;
-                            if (silu) {
-                                v[j] *= gq_sigmoid(v[j]);
-                            }
-                        }
-                    };
-                    if constexpr (MIX) {
-                        act(mix[0], false);
-                        flush(0, mix[0]);
-                        pack(rg, GQ_E/64, mix[0]);
-                    } else {
-                        const bool lo = row0 < 256;
-                        act(acc[0], lo);
-                        act(acc[1], lo);
-                        if (lo) {
-                            pack(rg*2, 4, acc[0]);
-                            pack(rg*2 + 1, 4, acc[1]);
-                        } else {
-                            flush(0, acc[0]);
-                            flush(1, acc[1]);
-                            const uint32_t k = row0 + lane - 256;
-                            if (k < 4) {
-                                float * w = GQ_ARG(w4) + (size_t) t0*4 + k;
-                                for (uint32_t j = 0; j < nj; j++) {
-                                    w[j*4] = acc[0][j];
-                                }
-                            }
-                        }
-                    }
+                    gq_put_part(ka, sum, ct, MIX ? 2 : KP, wave, lane);
                 }
             }
 #pragma unroll
@@ -627,8 +675,95 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
 #endif
 }
 
+// Adds the parts of the tiles that were cut, in the order of the groups. The last group of gq_gemm could do it, but then one CU
+// would work while the others wait. A wave takes the tokens of one wave of a tile
+template <int OUT>
+static __global__ void __launch_bounds__(64) gq_reduce(const ggml_cuda_gq_args) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const gq_kargs ka = (gq_kargs) __builtin_amdgcn_kernarg_segment_ptr();
+    constexpr int NB = GQ_NB(OUT), NV = NB*GQ_WT/4;
+    const int lane = threadIdx.x & 63;
+    const uint32_t ng = GQ_ARG(ng), NT = GQ_ARG(nt)*GQ_ARG(nr), q = GQ_U(NT/ng), UT = OUT == GQ_MIX ? 2 : GQ_ARG(K)/64;
+    const uint32_t cut = (NT - q*ng)*GQ_WAVES, all = cut + (OUT == GQ_MIX && q > 0 ? GQ_ARG(nt)*GQ_WAVES*(GQ_E/256) : 0);
+#pragma unroll 1
+    for (uint32_t i = blockIdx.x; i < all; i += gridDim.x) {
+        uint32_t rg, st, nst;
+        if (OUT == GQ_MIX && i >= cut) { // 256 values of a stripe from the whole tiles
+            const uint32_t k = i - cut, wave = k%GQ_WAVES, c = (k/GQ_WAVES)%(GQ_E/256), tile = k/GQ_WAVES/(GQ_E/256)*GQ_ARG(nr) + c*4;
+            gq_place<OUT>(ka, tile, rg, st, nst);
+            if (wave >= nst || tile >= q*ng) {
+                continue;
+            }
+            const uint32_t t0 = (st + wave)*GQ_WT, T = GQ_ARG(T);
+            const moe_gptr y = (moe_gptr) (GQ_ARG(y) + (size_t) t0*GQ_E + c*256);
+            char * const   o = GQ_ARG(yq) + (size_t) ((st + wave)*(GQ_E/64))*GQ_XS;
+            gq_f4 v[GQ_WT] = {};
+            auto load = [&](auto J) MOE_INL {
+                constexpr int j = decltype(J)::value;
+                v[j] = moe_gload<gq_f4>(y + (size_t) (j*GQ_E*4) + lane*16);
+            };
+            moe_for<0, GQ_WT>(min((uint32_t) GQ_WT, T - t0), load);
+            const bool mine = tile + (lane >> 4) < q*ng;
+#pragma unroll
+            for (int j = 0; j < GQ_WT; j++) {
+                float d;
+                const uint32_t w = gq_pack4(v[j], d);
+                if (mine) {
+                    gq_put4(o, c*8 + (lane >> 3), j, w, d);
+                }
+            }
+            continue;
+        }
+        const uint32_t u = i/GQ_WAVES, wave = i%GQ_WAVES;
+        gq_place<OUT>(ka, q*ng + u, rg, st, nst);
+        if (wave >= nst) {
+            continue;
+        }
+        const gq_cut  c(ka, u, UT);
+        const gq_part b = gq_parts<NB>(ka, c, u, UT, wave, lane);
+        float acc[NB][GQ_WT] = {};
+#pragma unroll 1
+        for (uint32_t k = 0; k < c.parts; k += 4) {
+            gq_f4 v[4][NV] = {};
+            const int n = min(c.parts - k, 4u);
+            auto load = [&](auto P) MOE_INL {
+                constexpr int p = decltype(P)::value;
+#pragma unroll
+                for (int j = 0; j < NV; j++) {
+                    v[p][j] = b[(size_t) ((k + p)*(NB*64*GQ_WT/4) + GQ_PART_AT(j))];
+                }
+            };
+            moe_for<0, 4>(n, load);
+            __builtin_amdgcn_sched_barrier(0);
+            auto add = [&](auto P) MOE_INL {
+                constexpr int p = decltype(P)::value;
+#pragma unroll
+                for (int j = 0; j < NB*GQ_WT; j++) {
+                    (&acc[0][0])[j] += v[p][j >> 2][j & 3];
+                }
+            };
+            moe_for<0, 4>(n, add);
+        }
+        gq_emit<OUT, true>(ka, acc, rg, st + wave, lane);
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int OUT>
+static void gq_launch(const ggml_cuda_gq_args & a, cudaStream_t stream) {
+    gq_gemm<OUT><<<a.ng, 64*GQ_WAVES, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+    const int units = a.nt*a.nr%a.ng*GQ_WAVES + (OUT == GQ_MIX && a.nt*a.nr >= a.ng ? a.nt*GQ_WAVES*(GQ_E/256) : 0);
+    if (units > 0) {
+        gq_reduce<OUT><<<std::min(units, 24*GQ_CUS), 64, 0, stream>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 // Hyper-connections: streams after a block = streams before it + weight of the stream * output of the block, then their RMS
-// norm times gamma, quantized. A wave takes a token. BLOCK: false if the streams are given as they are.
+// norm times gamma, quantized. A wave takes two streams of a token. BLOCK: false if the streams are given as they are.
 template <bool BLOCK>
 static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(64) gq_streams(const ggml_cuda_gq_streams_args a) {
 #if defined(GGML_USE_HIP) && defined(GCN)
@@ -637,8 +772,8 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(64
     // offsets of a lane: every address is a uniform base plus one of them
     uint32_t vf = lane*16, vw = (lane >> 4)*GQ_XS + ((lane >> 3) & 1)*256 + (lane & 7)*4, vd = (lane >> 4)*GQ_XS + 512 + ((lane >> 3) & 1)*16;
     asm volatile("" : "+v"(vf), "+v"(vw), "+v"(vd));
-    for (uint32_t t = blockIdx.x; t < TP; t += gridDim.x) {
-        const uint32_t tok = t%GQ_WT;
+    for (uint32_t u = blockIdx.x; u < 2*TP; u += gridDim.x) {
+        const uint32_t t = u >> 1, half = u & 1, tok = t%GQ_WT;
         gptr q = (gptr) a.q + (size_t) (t/GQ_WT)*(4*GQ_E/64*GQ_XS);
         auto put = [&](const uint32_t c, const uint32_t w, const float d) MOE_INL { // 256 values
             gptr p = q + (size_t) (c*4*GQ_XS);
@@ -649,8 +784,8 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(64
         };
         if (t >= (uint32_t) a.T) {
 #pragma unroll 1
-            for (uint32_t c = 0; c < 4*GQ_E/256; c++) {
-                put(c, 0, 0.0f);
+            for (uint32_t c = 0; c < 2*GQ_E/256; c++) {
+                put(half*(2*GQ_E/256) + c, 0, 0.0f);
             }
             continue;
         }
@@ -664,7 +799,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(64
             wg = moe_sload<moe_i4>((moe_sptr) (uintptr_t) (a.w + t*a.sw));
         }
 #pragma unroll 1
-        for (int s = 0; s < 4; s++) {
+        for (uint32_t s = half*2; s < half*2 + 2; s++) {
             gq_f4 p[8];
             {
                 const moe_gptr r = (moe_gptr) (a.r + t*a.sr2 + s*a.sr1);
@@ -705,6 +840,63 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(64
     GGML_UNUSED(a);
     NO_DEVICE_CODE;
 #endif
+}
+
+// A wave takes 1024 values of a token, a pair of heads at a time
+static __global__ void __launch_bounds__(64) gq_norm_gate(const ggml_cuda_gq_norm_gate_args a) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const uint32_t lane = threadIdx.x & 63, parts = a.K/1024, U = (a.T + GQ_WT - 1)/GQ_WT*GQ_WT*parts;
+    uint32_t vf = lane*16;
+    asm volatile("" : "+v"(vf));
+    const gq_f4 g = moe_gload<gq_f4>((moe_gptr) a.gamma + (lane & 31)*16);
+    for (uint32_t u = blockIdx.x; u < U; u += gridDim.x) {
+        const uint32_t t = GQ_U(u/parts), p = u - t*parts;
+        char * q = a.q + (size_t) (t/GQ_WT*(a.K/64))*GQ_XS;
+        if (t >= (uint32_t) a.T) {
+#pragma unroll
+            for (uint32_t i = 0; i < 4 && a.q; i++) {
+                gq_put4(q, (p*4 + i)*8 + (lane >> 3), t%GQ_WT, 0, 0.0f);
+            }
+            continue;
+        }
+        const moe_gptr yb = (moe_gptr) (a.y + t*a.sy + p*1024), zb = (moe_gptr) (a.z + t*a.sz + p*1024);
+        gq_f4 y[4], z[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            y[i] = moe_gload<gq_f4>(yb + i*1024 + vf);
+            z[i] = moe_gload<gq_f4>(zb + i*1024 + vf);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float s = fmaf(y[i].x, y[i].x, fmaf(y[i].y, y[i].y, fmaf(y[i].z, y[i].z, y[i].w*y[i].w)));
+            s += gq_dpp<GQ_DPP_1>(s);
+            s += gq_dpp<GQ_DPP_2>(s);
+            s += gq_dpp<GQ_DPP_4>(s);
+            s += gq_dpp<GQ_DPP_8>(s);
+            auto at = [&](const int l) MOE_INL { return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(s), l)); };
+            const float s0 = at(0) + at(16), s1 = at(32) + at(48);
+            const float n = rsqrtf((lane < 32 ? s0 : s1)*(1.0f/128) + a.eps);
+            const gq_f4 v = y[i]*n*g*(gq_f4) { gq_sigmoid(z[i].x), gq_sigmoid(z[i].y), gq_sigmoid(z[i].z), gq_sigmoid(z[i].w) };
+            if (a.q) {
+                float d;
+                const uint32_t w = gq_pack4(v, d);
+                gq_put4(q, (p*4 + i)*8 + (lane >> 3), t%GQ_WT, w, d);
+            }
+            if (a.o) {
+                *(__attribute__((address_space(1))) gq_f4 *) ((__attribute__((address_space(1))) char *) (a.o + (size_t) t*a.K + p*1024) + i*1024 + vf) = v;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_gq_norm_gate(const ggml_cuda_gq_norm_gate_args & a, cudaStream_t stream) {
+    const int units = (a.T + GQ_WT - 1)/GQ_WT*GQ_WT*(a.K/1024), rounds = (units + 1439)/1440;
+    gq_norm_gate<<<(units + rounds - 1)/rounds, 64, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // A group takes a token, each of its waves 3 of the 12 parts of 256 values
@@ -876,10 +1068,6 @@ size_t ggml_cuda_gq_part_size(const int64_t K, const int64_t R, const int64_t T)
     return gq_part_size(gq_plan(K, R, T), GQ_FLOAT);
 }
 
-size_t ggml_cuda_gq_cnt_size() {
-    return GQ_CUS*GQ_WAVES*sizeof(uint32_t);
-}
-
 void ggml_cuda_gq_quantize(const float * v, const int64_t s1, char * x, const int64_t K, const int64_t T, cudaStream_t stream) {
     ggml_cuda_gq_args a = gq_plan(K, 1, T);
     a.x = x;
@@ -896,16 +1084,44 @@ void ggml_cuda_gq_from_blocks(const block_q8_1 * b, const int64_t bs, char * x, 
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_gq_gemm(const uint8_t * w, const char * x, float * y, float * part, uint32_t * cnt,
+void ggml_cuda_gq_gemm(const uint8_t * w, const char * x, float * y, float * part,
         const int64_t K, const int64_t R, const int64_t T, cudaStream_t stream) {
     ggml_cuda_gq_args a = gq_plan(K, R, T);
     a.x    = x;
     a.w    = w;
     a.y    = y;
     a.part = part;
-    a.cnt  = cnt;
-    gq_gemm<GQ_FLOAT><<<a.ng, 64*GQ_WAVES, 0, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
+    gq_launch<GQ_FLOAT>(a, stream);
+}
+
+// both matrices of a gated FFN: R stays the number of rows of one
+static ggml_cuda_gq_args gq_plan_glu(const int64_t K, const int64_t F, const int64_t T) {
+    ggml_cuda_gq_args a = gq_plan(K, 2*F, T);
+    a.R = F;
+    return a;
+}
+
+size_t ggml_cuda_gq_ffn_size(const int64_t K, const int64_t F, const int64_t T) {
+    return GGML_PAD(ggml_cuda_gq_x_size(F, T), 4096) + std::max(gq_part_size(gq_plan_glu(K, F, T), GQ_GLU), gq_part_size(gq_plan(F, K, T), GQ_ADD));
+}
+
+void ggml_cuda_gq_ffn(const uint8_t * gate, const uint8_t * up, const uint8_t * down, const char * x, const float * add, const float * g, float * y,
+        char * scratch, const int64_t K, const int64_t F, const int64_t T, cudaStream_t stream) {
+    ggml_cuda_gq_args a = gq_plan_glu(K, F, T);
+    a.x    = x;
+    a.w    = gate;
+    a.w2   = up;
+    a.yq   = scratch;
+    a.part = (float *) (scratch + GGML_PAD(ggml_cuda_gq_x_size(F, T), 4096));
+    gq_launch<GQ_GLU>(a, stream);
+    ggml_cuda_gq_args b = gq_plan(F, K, T);
+    b.x    = scratch;
+    b.w    = down;
+    b.y    = y;
+    b.add  = add;
+    b.g    = g;
+    b.part = a.part;
+    gq_launch<GQ_ADD>(b, stream);
 }
 
 // scratch of ggml_cuda_gq_hc: norm factors, activations of the two products, parts of tiles
@@ -925,13 +1141,13 @@ size_t ggml_cuda_gq_hc_size(const int64_t T) {
 }
 
 void ggml_cuda_gq_hc(ggml_cuda_gq_streams_args s, const uint8_t * down, float * lo, float * inject, const uint8_t * up, float * mixed, char * mixed_q,
-        const float scale, char * scratch, uint32_t * cnt, cudaStream_t stream) {
+        const float scale, char * scratch, cudaStream_t stream) {
     const int64_t T = s.T;
     size_t off[5];
     gq_hc_layout(T, off);
     s.nf = (float *) (scratch + off[0]);
     s.q  = scratch + off[1];
-    const int groups = std::min<int64_t>(GGML_PAD(T, GQ_WT), 12*GQ_CUS);
+    const int units = 2*GGML_PAD(T, GQ_WT), rounds = (units + 24*GQ_CUS - 1)/(24*GQ_CUS), groups = (units + rounds - 1)/rounds;
     if (s.x != nullptr) {
         gq_streams<true><<<groups, 64, 0, stream>>>(s);
     } else {
@@ -947,9 +1163,7 @@ void ggml_cuda_gq_hc(ggml_cuda_gq_streams_args s, const uint8_t * down, float * 
     a.w4    = inject;
     a.scale = scale;
     a.part  = (float *) (scratch + off[3]);
-    a.cnt   = cnt;
-    gq_gemm<GQ_SILU><<<a.ng, 64*GQ_WAVES, 0, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
+    gq_launch<GQ_SILU>(a, stream);
 
     ggml_cuda_gq_args b = gq_plan(256, 4*GQ_E, T, GQ_MIX);
     b.x     = a.yq;
@@ -961,7 +1175,5 @@ void ggml_cuda_gq_hc(ggml_cuda_gq_streams_args s, const uint8_t * down, float * 
     b.nf    = s.nf;
     b.gamma = s.gamma;
     b.part  = a.part;
-    b.cnt   = cnt;
-    gq_gemm<GQ_MIX><<<b.ng, 64*GQ_WAVES, 0, stream>>>(b);
-    CUDA_CHECK(cudaGetLastError());
+    gq_launch<GQ_MIX>(b, stream);
 }

@@ -120,7 +120,6 @@ struct hd_card {
     char *         xq, * xi, * win, * iw, * xg[2], * xf, * half, * xa, * part, * scratch, * bits;
     int32_t *      lists, * top;
     float *        cs[2], * y, * oa, * yo, * iq;
-    uint32_t *     cnt;
     int64_t        batch = -1;                     // whose lists are here
     tier_event     mark, x_free, top_free, xg_free, half_free; // the last copy to the host has left the buffer
 };
@@ -192,7 +191,6 @@ static size_t hd_layout(hd_card & c, char * base) {
     place(c.yo,    T*HD_ROWS*4);
     place(c.half,  T*HD_ROWS*2 + 4096);
     place(c.part,  HD_PART);
-    place(c.cnt,   ggml_cuda_gq_cnt_size());
     // the heads and the index share their memory
     const size_t shared = at;
     place(c.y,     (size_t) HD_CHUNK*HD_NH*DA_HD*4);
@@ -235,7 +233,6 @@ static bool heads_init(ggml_heads_setup * s) {
             return false;
         }
         hd_layout(c, c.base);
-        CUDA_CHECK(cudaMemset(c.cnt, 0, ggml_cuda_gq_cnt_size()));
         std::vector<float> sinks;
         for (const ggml_heads_layer & l : H.layers) {
             sinks.insert(sinks.end(), l.sinks + k*HD_NH, l.sinks + (k + 1)*HD_NH);
@@ -401,7 +398,7 @@ static void hd_heads(hd_card & c, const ggml_heads_layer & L, const int k, const
     }
     for (int t = 0; t < T; t += HD_CHUNK) {
         const int n = std::min(T - t, HD_CHUNK);
-        ggml_cuda_gq_gemm(c.w[il][HEADS_Q_B], c.xq + (size_t) (t/8)*(HD_Q/64)*HD_XS, c.y, (float *) c.part, c.cnt, HD_Q, HD_NH*DA_HD, n, s);
+        ggml_cuda_gq_gemm(c.w[il][HEADS_Q_B], c.xq + (size_t) (t/8)*(HD_Q/64)*HD_XS, c.y, (float *) c.part, HD_Q, HD_NH*DA_HD, n, s);
         ggml_cuda_da_args a = {};
         a.T     = n;
         a.nh    = HD_NH;
@@ -426,7 +423,7 @@ static void hd_heads(hd_card & c, const ggml_heads_layer & L, const int k, const
         const size_t at = (size_t) (t/8)*(HD_R/64)*HD_XS, size = (size_t) ((n + 7)/8)*(HD_R/64)*HD_XS;
         for (int g = 0; g < 2; g++) {
             ggml_cuda_gq_quantize(c.y + g*HD_A, HD_A*2, c.xa, HD_A, n, s);
-            ggml_cuda_gq_gemm(c.w[il][HEADS_O_A] + g*oa_size, c.xa, c.oa, (float *) c.part, c.cnt, HD_A, HD_R, n, s);
+            ggml_cuda_gq_gemm(c.w[il][HEADS_O_A] + g*oa_size, c.xa, c.oa, (float *) c.part, HD_A, HD_R, n, s);
             ggml_cuda_gq_quantize(c.oa, HD_R, c.xg[g] + at, HD_R, n, s);
         }
         c.mark.record(s);
@@ -562,7 +559,7 @@ static void heads_run(const int kh, const int il, const float * qr, const int64_
         hd_spread<<<std::min(120, (stripes*HEADS_CARDS*2*9 + 15)/16), 256, 0, s>>>(g, c.xf, stripes);
         CUDA_CHECK(cudaGetLastError());
         r.xg_got[k].record(s);
-        ggml_cuda_gq_gemm(c.w[il][HEADS_O_B], c.xf, c.yo, (float *) c.part, c.cnt, HD_R*HEADS_CARDS*2, HD_ROWS, T, s);
+        ggml_cuda_gq_gemm(c.w[il][HEADS_O_B], c.xf, c.yo, (float *) c.part, HD_R*HEADS_CARDS*2, HD_ROWS, T, s);
         const int blocks = std::min(480, (T*(HD_ROWS/8) + 255)/256);
         if (k == kh) {
             hd_join<false><<<blocks, 256, 0, s>>>((const char *) c.yo, out + k*HD_ROWS, T);

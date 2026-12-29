@@ -112,3 +112,5 @@ void   ggml_cuda_repack_host_for_test(ggml_type type, const void * src, void * d
 bool   ggml_cuda_gq_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst);
 char * ggml_cuda_gq_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, const ggml_tensor * producer);
 int    ggml_cuda_try_gq_hc(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+int    ggml_cuda_try_gq_norm_gate(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+int    ggml_cuda_try_gq_shexp(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

@@ -8156,13 +8156,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // hyper-connections between two blocks of a prompt batch
     if (no_concurrent && (node->op == GGML_OP_RMS_NORM || (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID))) {
-        const int n = ggml_cuda_try_gq_hc(*cuda_ctx, cgraph, i);
+        int n = ggml_cuda_try_gq_hc(*cuda_ctx, cgraph, i);
+        if (n == 0 && node->op == GGML_OP_RMS_NORM) {
+            n = ggml_cuda_try_gq_norm_gate(*cuda_ctx, cgraph, i);
+        }
         if (n > 0) {
             return n;
         }
     }
 
 #if defined(GGML_USE_HIP)
+    if (no_concurrent && node->op == GGML_OP_MUL_MAT) {
+        const int n = ggml_cuda_try_gq_shexp(*cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+
     // choice of the pools and attention over them in a prompt batch
     if (no_concurrent && node->op == GGML_OP_LIGHTNING_INDEXER) {
         int n = ggml_cuda_try_qsa(*cuda_ctx, cgraph, i);

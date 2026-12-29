@@ -155,7 +155,6 @@ struct tier_card {
     float *        y = nullptr;
     char *         xg = nullptr, * hg = nullptr; // shared expert: activations, hidden units
     float *        gate = nullptr, * up_h = nullptr, * part_g = nullptr;
-    uint32_t *     cnt = nullptr;
     tier_piece *   list = nullptr; // [TIER_LIST] pieces of the parts, a ring in host memory
     size_t         listed = 0;
     int32_t *      tabs = nullptr; // [TIER_TABS][n_expert] places for the kernels, in host memory
@@ -220,8 +219,6 @@ static bool tier_init(ggml_moe_tier_setup * s) {
         c.gate    = (float *) place((size_t) TS_CHUNK*TS_F*4);
         c.up_h    = (float *) place((size_t) TS_CHUNK*TS_F*4);
         c.part_g  = (float *) place(std::max(ggml_cuda_gq_part_size(IQ_NE, TS_F, TS_CHUNK), ggml_cuda_gq_part_size(TS_F, IQ_NE, TS_CHUNK)));
-        c.cnt     = (uint32_t *) place(ggml_cuda_gq_cnt_size());
-        CUDA_CHECK(cudaMemset(c.cnt, 0, ggml_cuda_gq_cnt_size()));
         c.part    = s->part & ~(size_t) 4095;
         c.n_parts = (int) (s->ring/c.part);
         c.ring    = (uint8_t *) place(c.n_parts*c.part) - c.base;
@@ -509,11 +506,11 @@ static void tier_shared(tier_card & c, const ggml_moe_tier_layer & l, const int 
     for (int t = 0; t < n; t += TS_CHUNK) {
         const int    m = std::min(n - t, TS_CHUNK);
         const char * x = c.xg + (size_t) (t/8)*IQ_XK*TS_XS;
-        ggml_cuda_gq_gemm(w,     x, c.gate, c.part_g, c.cnt, IQ_NE, TS_F, m, s);
-        ggml_cuda_gq_gemm(w + a, x, c.up_h, c.part_g, c.cnt, IQ_NE, TS_F, m, s);
+        ggml_cuda_gq_gemm(w,     x, c.gate, c.part_g, IQ_NE, TS_F, m, s);
+        ggml_cuda_gq_gemm(w + a, x, c.up_h, c.part_g, IQ_NE, TS_F, m, s);
         tier_act<<<std::min(480, (m*TS_F + 255)/256), 256, 0, s>>>(c.gate, c.up_h, (int64_t) m*TS_F, l.shared_limit > 0.0f ? l.shared_limit : INFINITY);
         ggml_cuda_gq_quantize(c.gate, TS_F, c.hg, TS_F, m, s);
-        ggml_cuda_gq_gemm(w + 2*a, c.hg, y + (size_t) t*IQ_NE, c.part_g, c.cnt, TS_F, IQ_NE, m, s);
+        ggml_cuda_gq_gemm(w + 2*a, c.hg, y + (size_t) t*IQ_NE, c.part_g, TS_F, IQ_NE, m, s);
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -50,7 +50,7 @@ struct db_card { // of a lane
     float *    H, * M, * y, * ps, * w, * cs[4];
     char *     x, * r, * g, * e, * sum, * n;  // slices to send
     char *     q, * xg, * xq, * win;
-    uint32_t * qs, * cnt;
+    uint32_t * qs;
     int32_t *  top, * lists, * ids;
     char *     bits;                      // blocks of compressed rows for the own tokens
     char *     tmp;
@@ -125,7 +125,6 @@ static size_t db_layout(const int k, char * base) {
         place(c.bits, (T/DS_CARDS + 128)*B.nb);
         place(c.lists, B.stride*DL_N*4);
         place(c.ids,  T*DS_USED*4);
-        place(c.cnt,  ggml_cuda_gq_cnt_size());
         place(c.part, DB_PART);
         place(c.tmp,  B.tmp);
         for (int j = 0; j < DX_KINDS; j++) {
@@ -160,7 +159,6 @@ static bool db_init(const int n_tokens, const int n_lanes) {
         for (int i = 0; i < n_lanes; i++) {
             db_lane & l = B.lane[i];
             db_card & c = l.card[k];
-            CUDA_CHECK(cudaMemset(c.cnt, 0, ggml_cuda_gq_cnt_size()));
             // queues of their own, streams without a mask would share a few
             const uint32_t all[2] = { 0xFFFFFFFFu, 0x0FFFFFFFu }, d[2] = { 0xFu << (8*i), 0 }, u[2] = { 0xF0u << (8*i), 0 };
             static const char * pr = getenv("DB_PRIO"); // -1 high, 0, 1 low; for both lanes
@@ -275,7 +273,7 @@ static void db_used(db_lane & l, const int kind, const int k) {
 
 static void db_gemm(db_card & c, const void * w, const char * x, float * y, const int64_t K, const int64_t R, const int64_t T) {
     GGML_ASSERT(ggml_cuda_gq_part_size(K, R, T) <= DB_PART);
-    ggml_cuda_gq_gemm((const uint8_t *) w, x, y, c.part, c.cnt, K, R, T, c.s);
+    ggml_cuda_gq_gemm((const uint8_t *) w, x, y, c.part, K, R, T, c.s);
 }
 
 // the streams take the output of half layer h, then input h + 1 goes out. h = -1: only the input

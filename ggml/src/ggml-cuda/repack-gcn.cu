@@ -2,6 +2,7 @@
 #include <atomic>
 #include <mutex>
 #include "gcn-gemm.cuh"
+#include "gcn-f32.cuh"
 #include "repack-gcn.cuh"
 #include "gcn-mx.cuh"
 #include <thread>
@@ -5265,8 +5266,6 @@ char * ggml_cuda_gq_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
 // what the kernels of gcn-gemm.cu keep between launches
 struct repack_gq_state {
-    uint32_t * cnt = nullptr; // counters of the cut tiles, zero between launches
-
     // weights of the streams for the next DSV4_HC_POST: the graph may have given their place away by then
     float *             inject     = nullptr;
     size_t              inject_cap = 0;
@@ -5274,9 +5273,6 @@ struct repack_gq_state {
     uint64_t            inject_gen = 0;
 
     ~repack_gq_state() {
-        if (cnt != nullptr) {
-            CUDA_CHECK(cudaFree(cnt));
-        }
         if (inject != nullptr) {
             CUDA_CHECK(cudaFree(inject));
         }
@@ -5288,17 +5284,16 @@ static repack_gq_state & repack_gq(ggml_backend_cuda_context & ctx) {
     if (p == nullptr) {
         auto s = std::make_shared<repack_gq_state>();
         ggml_cuda_set_device(ctx.device);
-        CUDA_CHECK(cudaMalloc((void **) &s->cnt, ggml_cuda_gq_cnt_size()));
-        CUDA_CHECK(cudaMemsetAsync(s->cnt, 0, ggml_cuda_gq_cnt_size(), ctx.stream()));
         p = s;
     }
     return *static_cast<repack_gq_state *>(p.get());
 }
 
-static bool repack_gq_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+// the activations src1 in the format of the kernel, nullptr if it cannot be used now
+static const char * repack_gq_input(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
     ggml_cuda_repack_route_cache & rc = ctx.repack_rc;
     cudaStream_t stream = ctx.stream();
-    const int64_t K = src0->ne[0], R = src0->ne[1], T = src1->ne[1]*src1->ne[2]*src1->ne[3];
+    const int64_t K = src1->ne[0], T = src1->ne[1]*src1->ne[2]*src1->ne[3];
     const char * x = nullptr;
     for (auto & e : rc.gqc) {
         if (e.gen == ctx.graph_gen && e.data == src1->data && e.k == K && e.cols == T && (T == 1 || e.stride == src1->nb[1])) {
@@ -5307,12 +5302,12 @@ static bool repack_gq_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     bool capturing = false;
     if (!repack_route_cache_usable(ctx, stream, &capturing) || capturing) {
-        return false;
+        return nullptr;
     }
     if (x == nullptr) {
         char * o = ggml_cuda_gq_reserve(ctx, src1, nullptr);
         if (o == nullptr) {
-            return false;
+            return nullptr;
         }
         // the producer may have left q8_1 blocks
         const block_q8_1 * b = nullptr;
@@ -5328,8 +5323,18 @@ static bool repack_gq_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
         x = o;
     }
+    return x;
+}
+
+static bool repack_gq_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    cudaStream_t stream = ctx.stream();
+    const int64_t K = src0->ne[0], R = src0->ne[1], T = src1->ne[1]*src1->ne[2]*src1->ne[3];
+    const char * x = repack_gq_input(ctx, src1);
+    if (x == nullptr) {
+        return false;
+    }
     ggml_cuda_pool_alloc<char> part(ctx.pool(), std::max<size_t>(ggml_cuda_gq_part_size(K, R, T), 256));
-    ggml_cuda_gq_gemm((const uint8_t *) src0->data, x, (float *) dst->data, (float *) part.get(), repack_gq(ctx).cnt, K, R, T, stream);
+    ggml_cuda_gq_gemm((const uint8_t *) src0->data, x, (float *) dst->data, (float *) part.get(), K, R, T, stream);
     return true;
 }
 
@@ -5549,8 +5554,141 @@ int ggml_cuda_try_gq_hc(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
     gq.inject_of  = sc;
     gq.inject_gen = ctx.graph_gen;
     ggml_cuda_gq_hc(a, (const uint8_t *) down->src[0]->data, (float *) sc->data, gq.inject, (const uint8_t *) up->src[0]->data, (float *) pre->data, mixed_q,
-            scale_of(sc), (char *) GGML_PAD((uintptr_t) sp, 4096), gq.cnt, ctx.stream());
+            scale_of(sc), (char *) GGML_PAD((uintptr_t) sp, 4096), ctx.stream());
     return idx - i0;
+}
+
+// The next n nodes that compute something, from i0 on; false if there are fewer or one is not computed
+static bool repack_next_nodes(const ggml_cgraph * cgraph, int i, int * at, const int n) {
+    for (int k = 0; k < n; k++, i++) {
+        while (i < cgraph->n_nodes && (ggml_is_empty(cgraph->nodes[i]) || cgraph->nodes[i]->op == GGML_OP_NONE ||
+                cgraph->nodes[i]->op == GGML_OP_RESHAPE || cgraph->nodes[i]->op == GGML_OP_VIEW)) {
+            i++;
+        }
+        if (i >= cgraph->n_nodes || !(cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            return false;
+        }
+        at[k] = i;
+    }
+    return true;
+}
+
+// The shared expert of a prompt batch: MUL_MAT up, MUL_MAT gate, GLU, MUL_MAT down, MUL_MAT of the F32 row, SIGMOID, MUL, ADD.
+// Returns the number of nodes to skip
+int ggml_cuda_try_gq_shexp(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i0) {
+    static const bool off = getenv("GGML_CUDA_NO_GQ_SHEXP") != nullptr;
+    int at[8];
+    if (off || cgraph->nodes[i0]->src[0]->type != GGML_TYPE_Q8_0 || !ggml_cuda_gq_takes(ctx, cgraph->nodes[i0]) || !repack_next_nodes(cgraph, i0, at, 8)) {
+        return 0;
+    }
+    const ggml_tensor * n[8];
+    for (int k = 0; k < 8; k++) {
+        n[k] = cgraph->nodes[at[k]];
+        if (k < 7 && (ggml_node_get_use_count(cgraph, at[k]) != 1 || (n[k]->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            return 0;
+        }
+    }
+    const ggml_tensor * glu = n[2], * down = n[3], * row = n[4], * sig = n[5], * mul = n[6], * add = n[7];
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || glu->src[1] == nullptr) {
+        return 0;
+    }
+    const ggml_tensor * gate = glu->src[0], * up = glu->src[1], * x = gate->src[1];
+    if (!((gate == n[0] && up == n[1]) || (gate == n[1] && up == n[0])) || gate->op != GGML_OP_MUL_MAT || up->op != GGML_OP_MUL_MAT || up->src[1] != x ||
+            down->op != GGML_OP_MUL_MAT || down->src[1] != glu || row->op != GGML_OP_MUL_MAT || row->src[1] != x ||
+            sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != row ||
+            mul->op != GGML_OP_MUL || mul->src[0] != down || mul->src[1] != sig || add->op != GGML_OP_ADD || add->src[1] != mul) {
+        return 0;
+    }
+    const ggml_tensor * prev = add->src[0];
+    const int64_t K = x->ne[0], F = glu->ne[0], T = x->ne[1];
+    auto flat = [&](const ggml_tensor * t, const int64_t rows) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == rows && t->ne[1] == T && t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+    };
+    if (T < 48 || F % 256 != 0 || K % 256 != 0 || !flat(x, K) || !flat(glu, F) || !flat(row, 1) || !flat(prev, K) || !flat(add, K) || !flat(down, K) ||
+            !ggml_cuda_gq_takes(ctx, gate) || !ggml_cuda_gq_takes(ctx, up) || !ggml_cuda_gq_takes(ctx, down) || row->src[0]->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    // the output may only share the place of what is added
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    if ((overlap(add, prev) && add->data != prev->data) || overlap(row, x) || overlap(row, prev) || overlap(add, row)) {
+        return 0;
+    }
+    const char * xq = repack_gq_input(ctx, x);
+    if (xq == nullptr || !ggml_cuda_gcn_f32_dot((const float *) row->src[0]->data, (const float *) x->data, (float *) row->data, T, K, K, 1, ctx.stream())) {
+        return 0;
+    }
+    ggml_cuda_pool_alloc<char> scratch(ctx.pool());
+    char * sp = scratch.alloc(ggml_cuda_gq_ffn_size(K, F, T) + 4096);
+    ggml_cuda_gq_ffn((const uint8_t *) gate->src[0]->data, (const uint8_t *) up->src[0]->data, (const uint8_t *) down->src[0]->data, xq,
+        (const float *) prev->data, (const float *) row->data, (float *) add->data, (char *) GGML_PAD((uintptr_t) sp, 4096), K, F, T, ctx.stream());
+    return at[7] - i0;
+}
+
+// The end of a gated delta net in a prompt batch: RMS_NORM, MUL, SIGMOID, MUL and, if a product is the only reader of the
+// result, only the quantized values for it. Returns the number of nodes to skip
+int ggml_cuda_try_gq_norm_gate(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i0) {
+    static const bool off = getenv("GGML_CUDA_NO_GQ_NORM_GATE") != nullptr;
+    if (off || ggml_cuda_info().devices[ctx.device].warp_size != 64) {
+        return 0;
+    }
+    int at[5];
+    if (!repack_next_nodes(cgraph, i0, at, 5)) {
+        return 0;
+    }
+    const ggml_tensor * norm = cgraph->nodes[at[0]], * mul = cgraph->nodes[at[1]], * sig = cgraph->nodes[at[2]];
+    const ggml_tensor * out = cgraph->nodes[at[3]], * mm = cgraph->nodes[at[4]];
+    auto inner = [&](const int k) {
+        return ggml_node_get_use_count(cgraph, k) == 1 && !(cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT);
+    };
+    const int64_t D = 128, H = norm->ne[1], T = norm->ne[2], K = D*H;
+    auto shape = [&](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == D && t->ne[1] == H && t->ne[2] == T && t->ne[3] == 1 && t->nb[0] == sizeof(float) &&
+            t->nb[1] == D*sizeof(float) && t->nb[2] % 16 == 0 && (uintptr_t) t->data % 16 == 0;
+    };
+    if (norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            out->op != GGML_OP_MUL || mul->src[0] != norm || out->src[0] != mul || out->src[1] != sig || !inner(at[0]) || !inner(at[1]) || !inner(at[2])) {
+        return 0;
+    }
+    const ggml_tensor * y = norm->src[0], * z = sig->src[0], * g = mul->src[1];
+    if (T < GQ_MIN_T || K % 1024 != 0 || !shape(y) || !shape(z) || !shape(norm) || !shape(out) || !ggml_is_contiguous(out) ||
+            g->type != GGML_TYPE_F32 || g->ne[0] != D || ggml_nelements(g) != D || !ggml_is_contiguous(g) || (uintptr_t) g->data % 16 != 0) {
+        return 0;
+    }
+    ggml_cuda_gq_norm_gate_args a = {};
+    a.y  = (const float *) y->data;
+    a.z  = (const float *) z->data;
+    a.sy = y->nb[2]/sizeof(float);
+    a.sz = z->nb[2]/sizeof(float);
+    a.gamma = (const float *) g->data;
+    a.K  = K;
+    a.T  = T;
+    memcpy(&a.eps, norm->op_params, sizeof(float));
+
+    ggml_tensor flat = *out; // as the product reads it
+    flat.ne[0] = K; flat.ne[1] = T; flat.ne[2] = flat.ne[3] = 1;
+    flat.nb[1] = K*sizeof(float); flat.nb[2] = flat.nb[3] = T*flat.nb[1];
+    const bool product = mm->op == GGML_OP_MUL_MAT && mm->src[1]->data == out->data && mm->src[1]->ne[0] == K && mm->src[1]->ne[1] == T &&
+        ggml_cuda_gq_takes(ctx, mm);
+    if (product) {
+        a.q = ggml_cuda_gq_reserve(ctx, &flat, out);
+    }
+    const bool only = a.q != nullptr && inner(at[3]) && (mm->src[1] == out || (mm->src[1]->src[0] == out && repack_tensor_uses(cgraph, mm->src[1]) == 1));
+    if (!only) {
+        a.o = (float *) out->data;
+        // a wave reads all of its values before it writes them
+        auto apart = [&](const ggml_tensor * t) {
+            const char * o0 = (const char *) out->data, * t0 = (const char *) t->data;
+            return o0 >= t0 + ggml_nbytes(t) || t0 >= o0 + ggml_nbytes(out) || (t0 == o0 && t->nb[2] == out->nb[2]);
+        };
+        if (!apart(y) || !apart(z)) {
+            return 0;
+        }
+    }
+    ggml_cuda_gq_norm_gate(a, ctx.stream());
+    return at[3] - i0;
 }
 
 void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,

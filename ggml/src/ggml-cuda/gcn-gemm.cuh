@@ -3,14 +3,13 @@
 
 // Dense Q8_0 products of prompt batches for gfx906. The work is a list of tiles (128 tokens x 128 rows), each of K/64 steps.
 // Every group gets the same number of whole tiles, and the steps of the tiles left over are cut into equal parts, so all
-// CUs work from start to end whatever the shape of the matrix. The parts of a tile are added up by the group that ends last.
+// CUs work from start to end whatever the shape of the matrix. A second launch adds up the parts of a tile.
 struct ggml_cuda_gq_args {
     const char *    x;      // quantized activations, see gq_quant
     int32_t         K, R, T;
     const uint8_t * w;      // repacked Q8_0
     float *         y;      // [R, T]
     float *         part;   // partial tiles
-    uint32_t *      cnt;    // [tiles that are cut, waves], parts that are ready; zero before and after a launch
     int32_t         ng;     // groups
     int32_t         ns;     // stripes of 8 tokens
     int32_t         nt, nr; // token tiles, row groups
@@ -21,6 +20,10 @@ struct ggml_cuda_gq_args {
     const float *   p;      // streams [2048, 4, T]
     const float *   nf;     // their norm factors [4, T]
     const float *   gamma;  // [2048, 4]
+    // gated FFN
+    const uint8_t * w2;     // second matrix, of the values that are not activated
+    const float *   add;    // [R, T], added to the output
+    const float *   g;      // [T], the output is multiplied by sigmoid(g)
 };
 
 struct ggml_cuda_gq_streams_args {
@@ -38,19 +41,35 @@ struct ggml_cuda_gq_streams_args {
     int32_t       T;
 };
 
+// rms_norm(y)*gamma*sigmoid(z) over heads of 128 values, K of them in a token
+struct ggml_cuda_gq_norm_gate_args {
+    const float * y, * z;   // [K, T]
+    int64_t       sy, sz;   // strides in floats
+    const float * gamma;    // [128]
+    float *       o;        // [K, T] or nullptr
+    char *        q;        // the same quantized, or nullptr
+    float         eps;
+    int32_t       K, T;
+};
+void ggml_cuda_gq_norm_gate(const ggml_cuda_gq_norm_gate_args & a, cudaStream_t stream);
+
 size_t ggml_cuda_gq_x_size(int64_t K, int64_t T);
 size_t ggml_cuda_gq_part_size(int64_t K, int64_t R, int64_t T);
-size_t ggml_cuda_gq_cnt_size();
 void   ggml_cuda_gq_quantize(const float * v, int64_t s1, char * x, int64_t K, int64_t T, cudaStream_t stream);
 void   ggml_cuda_gq_from_blocks(const block_q8_1 * b, int64_t bs, char * x, int64_t K, int64_t T, cudaStream_t stream);
-void   ggml_cuda_gq_gemm(const uint8_t * w, const char * x, float * y, float * part, uint32_t * cnt,
+void   ggml_cuda_gq_gemm(const uint8_t * w, const char * x, float * y, float * part,
         int64_t K, int64_t R, int64_t T, cudaStream_t stream);
+
+// y = add + sigmoid(g)*(down*(silu(gate*x)*(up*x))) with F hidden values, x from ggml_cuda_gq_quantize
+size_t ggml_cuda_gq_ffn_size(int64_t K, int64_t F, int64_t T);
+void   ggml_cuda_gq_ffn(const uint8_t * gate, const uint8_t * up, const uint8_t * down, const char * x, const float * add, const float * g, float * y,
+        char * scratch, int64_t K, int64_t F, int64_t T, cudaStream_t stream);
 
 // Hyper-connections between two blocks: streams += block, mixed = scale*sum over the streams of xn*sigmoid(up*silu(scale*down*xn)),
 // xn = gamma*rms_norm(streams). down has 256 + 4 rows, the last four of scale*down*xn go to lo [260, T] and to inject [4, T].
 size_t ggml_cuda_gq_hc_size(int64_t T);
 void   ggml_cuda_gq_hc(ggml_cuda_gq_streams_args s, const uint8_t * down, float * lo, float * inject, const uint8_t * up, float * mixed,
-        char * mixed_q, float scale, char * scratch, uint32_t * cnt, cudaStream_t stream);
+        char * mixed_q, float scale, char * scratch, cudaStream_t stream);
 
 // Hyper-connections of nemochonk between two blocks: streams' = mix*streams + weight x update, then up to two inputs of the next
 // blocks: gamma*rms_norm(sum of the streams times read weights), as floats and quantized. Streams are [3072, 3, T].
