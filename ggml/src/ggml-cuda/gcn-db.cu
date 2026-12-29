@@ -758,18 +758,19 @@ static void db_begin(db_lane & l, const ggml_ds1_batch & b) {
     }
 }
 
-// DB_DUMP=<file>: streams of every 64th token behind each half layer, [half layers][tokens of the batch / 64][4][5120]
+// DB_DUMP=<file>: streams of every 64th token (DB_DUMP_STEP) behind each half layer, [half layers][tokens of the batch / 64][4][5120]
 static void db_dump(const int n) {
     static const char * name = getenv("DB_DUMP");
     if (!name) {
         return;
     }
     static FILE * f = fopen(name, "wb");
+    static const int step = getenv("DB_DUMP_STEP") ? atoi(getenv("DB_DUMP_STEP")) : 64;
     std::vector<float> v(20480);
     for (int i = 0; i < n; i++) {
         db_lane & l = B.lane[i];
         for (int t = 0; t < l.T; t++) {
-            if ((l.first + t) % 64 != 63) {
+            if ((l.first + t) % step != step - 1) {
                 continue;
             }
             for (int k = 0; k < DS_CARDS; k++) {
