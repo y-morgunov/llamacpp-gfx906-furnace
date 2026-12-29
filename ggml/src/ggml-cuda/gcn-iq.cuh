@@ -5,31 +5,35 @@
 // Expert FFN (gate, up, SiLU, down) of deepseek41 for gfx906 with the low-bit formats of the GGUF.
 
 struct iq_tile {
-    uint32_t place, first, count, store; // of the expert, first token in order[], tokens, where its activations start
+    uint32_t place, count, store, pad; // of the expert, tokens, row where its activations and outputs start
 };
 
+// A pass computes some of the experts, those with a place. Its assignments (token, expert) go in windows of n_win rows: activations and outputs of
+// single experts exist for one window at a time. A tile takes an even number of rows
 struct ggml_cuda_iq_args {
-    const float *   x;       // [NE, T]
-    int64_t         s1;      // token stride of x in floats
-    const int32_t * ids;     // [n_used, T]
-    const int32_t * slot_of; // places of the experts in units of 256 bytes from base
-    int32_t         si1, n_used, T;
-    const uint8_t * base;
-    uint32_t        share, down; // bytes of a share, where its columns of down start
-    float *         out;     // [NE, n_used, T]
-    // scratch. Activations of a tile: [step][token] lines of 64 values, tokens rounded up to even; pairs of fp16 scales the same way
+    const int8_t *   q;       // [NE, T] activations
+    const uint32_t * qs;      // [NE/64, T] pairs of fp16 scales of 32 values
+    const int32_t *  ids;     // [n_used, T]
+    const float *    w;       // [n_used, T] weights of the experts
+    const int32_t *  slot_of; // places of the experts in units of 256 bytes from base, < 0: not in this pass
+    int32_t          T, n_win;
+    const uint8_t *  base;
+    uint32_t         share, down; // bytes of a share, where its columns of down start
+    float *          y;       // [NE, T] sum of the experts
+    // scratch. Activations of a tile: [step][token] lines of 64 values; pairs of fp16 scales the same way
     char *      xc, * qc;
-    char *      xs, * qs;
-    uint32_t *  order;       // tokens of the tiles -> token*n_used + slot
-    uint32_t *  loc;         // [assignment][2]: store of the tile, place in it | even count << 8
-    iq_tile *   tiles;
-    uint32_t *  n_tiles;
+    char *      xs, * qx;
+    float *     out;          // [NE, rows]
+    uint32_t *  loc;          // [assignment][2]: store of the tile | window << 24, place in it | even count << 8
+    iq_tile *   tiles;        // [window][iq_win_tiles]
+    uint32_t *  n_tiles;      // [window]
 };
+#define IQ_WINS 16 // at most
 
-size_t ggml_cuda_iq_scratch(int64_t n_assign);
-// skip: experts with a negative place are left out, so are their outputs
-void   ggml_cuda_iq_ffn(ggml_cuda_iq_args a, int t_gu, int t_d, void * scratch, cudaStream_t stream, bool skip = false);
-bool   ggml_cuda_iq_reduce(const float * experts, const float * weights, float * dst, int64_t n_embd, int64_t n_tokens, int n_used, cudaStream_t stream);
+size_t ggml_cuda_iq_scratch(int64_t T, int n_win);
+void   ggml_cuda_iq_quant(const float * x, int64_t s1, int8_t * q, uint32_t * qs, int T, cudaStream_t stream);
+// first: y = sum, else y += sum
+void   ggml_cuda_iq_pass(ggml_cuda_iq_args a, int t_gu, int t_d, void * scratch, bool first, cudaStream_t stream);
 
 // One token. The work is a list of shares, each with the weight of its expert in the sum
 struct iq1_job {
