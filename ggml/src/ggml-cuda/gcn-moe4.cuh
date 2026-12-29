@@ -7,7 +7,9 @@
 #define M4_NE   2560
 #define M4_FF   640
 #define M4_NEXP 512
+#ifndef M4_TN
 #define M4_TN   64
+#endif
 #define M4_XK   (M4_NE/64) // steps of 64 values
 #define M4_QK   (M4_FF/64)
 

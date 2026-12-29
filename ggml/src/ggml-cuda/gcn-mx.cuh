@@ -3,7 +3,8 @@
 
 // Expert FFN of nemochonk (up, soft clamp, squared ReLU, down) in MXFP4 for gfx906.
 // Weights of an expert: groups of 64 rows, steps of 64 columns, two chunks of 16 bytes per row, one lane per row; after the
-// steps of a group come the exponents, 8 bytes per row for four steps. A chunk holds a block of 32 values as in repack-gcn.cu.
+// steps of a group come 8 bytes per row for four steps: the shifts of the eight blocks and, in the first ones, the scale of the
+// row. A chunk holds a block of 32 values as in repack-gcn.cu.
 #define MX_NE   768
 #define MX_FF   4096
 #define MX_NEXP 512
