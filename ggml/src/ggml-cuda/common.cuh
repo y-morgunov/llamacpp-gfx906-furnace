@@ -1635,6 +1635,7 @@ struct ggml_cuda_repack_route_cache {
     std::shared_ptr<void> gq_state; // of repack-gcn.cu
 
     std::vector<void *> retired;
+    std::vector<void *> draining; // kernels under way may still use them: freed after the next wait of the context
 };
 
 // Cache of quantized (q8_1) src1 buffers, valid within a single graph evaluation.

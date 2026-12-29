@@ -1081,6 +1081,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (auto & e : repack_rc.gqc) {
         repack_rc.retired.push_back(e.buf);
     }
+    repack_rc.retired.insert(repack_rc.retired.end(), repack_rc.draining.begin(), repack_rc.draining.end());
     for (void * p : repack_rc.retired) {
         if (p != nullptr) {
             ggml_cuda_set_device(device);
@@ -4909,7 +4910,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 #if defined(GGML_USE_HIP)
-    ggml_cuda_repack_free_retired(cuda_ctx->device);
+    ggml_cuda_repack_free_drained(*cuda_ctx);
 #endif
 
     GGML_UNUSED(backend);

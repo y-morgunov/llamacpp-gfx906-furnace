@@ -5970,14 +5970,11 @@ static bool repack_route_cache_usable(ggml_backend_cuda_context & ctx, cudaStrea
     return true;
 }
 
-// buffers that kernels under way may still use: freed after the next wait for the device
-static std::vector<void *> repack_retired[GGML_CUDA_MAX_DEVICES];
-
-void ggml_cuda_repack_free_retired(const int device) {
-    for (void * p : repack_retired[device]) {
+void ggml_cuda_repack_free_drained(ggml_backend_cuda_context & ctx) {
+    for (void * p : ctx.repack_rc.draining) {
         CUDA_CHECK(cudaFree(p));
     }
-    repack_retired[device].clear();
+    ctx.repack_rc.draining.clear();
 }
 
 // grow-only cache buffer; false if it would have to grow during capture
@@ -5993,7 +5990,7 @@ static bool repack_rc_reserve(ggml_backend_cuda_context & ctx, ggml_cuda_repack_
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_drop_graphs(ctx); // they may use the old one, they must be captured again
 #endif
-        repack_retired[ctx.device].push_back(*buf);
+        ctx.repack_rc.draining.push_back(*buf);
         *buf = nullptr;
         *cap = 0;
     }

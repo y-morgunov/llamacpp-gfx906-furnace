@@ -1,6 +1,6 @@
 #pragma once
 
-void ggml_cuda_repack_free_retired(int device);
+void ggml_cuda_repack_free_drained(ggml_backend_cuda_context & ctx);
 
 // Q8_0 matrix [ne0, ne1] in the layout of the kernels
 size_t ggml_cuda_repack_q8_0_size(int64_t ne0, int64_t ne1);
