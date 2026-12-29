@@ -83,6 +83,7 @@
 #include "ggml-cuda/gcn-moe4.cuh"
 #include "ggml-cuda/gcn-qsa.cuh"
 #include "ggml-cuda/gcn-tka.cuh"
+#include "ggml-cuda/gcn-n6.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -10237,6 +10238,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_vm_dump(*cuda_ctx, cgraph);
+#if defined(GGML_USE_HIP)
+    if (cuda_ctx->n6) {
+        ggml_cuda_n6_check(*cuda_ctx->n6);
+    }
+#endif
     const vm_run vm_regular = [cuda_ctx](ggml_cgraph * g) {
         cuda_ctx->graph_gen++;
         cuda_ctx->conv_store_pending.clear();

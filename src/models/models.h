@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+#include <mutex>
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
@@ -2983,10 +2985,16 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         // the trunk with the streams in one op between two blocks, nullptr: not for this batch
         ggml_tensor * build_trunk_steps(llm_graph_input_mem_hybrid * inp, ggml_tensor * x);
+        // a few tokens: all between two blocks of attention in one op (gcn-n6.cu), nullptr: not for this batch
+        ggml_tensor * build_trunk_tokens(llm_graph_input_mem_hybrid * inp, ggml_tensor * x);
         // the cells picked by the indexer, nullptr while the whole cache fits in top_k
         ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
+
+    // tensors of the ops of build_trunk_tokens, which keep pointers to these lists
+    mutable std::map<std::vector<const ggml_tensor *>, std::unique_ptr<std::vector<const ggml_tensor *>>> token_ops;
+    mutable std::mutex token_ops_mutex;
 };
 
 struct llama_model_qwen4exp : public llama_model_base {

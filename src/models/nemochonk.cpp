@@ -213,6 +213,9 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 
 ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
     auto * x = build_inp_embd(model.tok_embd);
+    if (auto * out = build_trunk_tokens(inp, x)) {
+        return out;
+    }
     if (auto * out = build_trunk_steps(inp, x)) {
         return out;
     }
@@ -258,6 +261,88 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         cb(streams, "l_out", il);
     }
     return read(model.hc_head_read, model.output_norm, -1);
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_trunk_tokens(llm_graph_input_mem_hybrid * inp, ggml_tensor * x) {
+    const bool plain = getenv("LLAMA_NEMOCHONK_PLAIN") != nullptr || getenv("LLAMA_NEMOCHONK_NO_TOKENS") != nullptr;
+    const auto * rs = inp->get_recr()->mctx;
+    if (plain || n_tokens > 4 || cparams.training || n_embd != 3072 || ubatch.n_seqs != 1 || rs->get_n_rs() != 1 || rs->get_rs_z() >= 0 || rs->get_rs_replay()) {
+        return nullptr;
+    }
+    const auto & m = static_cast<const llama_model_nemochonk &>(model);
+
+    std::vector<const ggml_tensor *> list; // of the layers of the next op
+    int first = 0;
+    ggml_tensor * u = nullptr;             // output of the attention of the first of them
+    ggml_tensor * streams = x;
+    bool ok = true;
+
+    auto add = [&](int il) {
+        const auto & l = model.layers[il];
+        const bool gdp = hparams.is_recr(il), moe = l.ffn_up_exps != nullptr;
+        auto g = [&](const ggml_tensor * t) { return gdp ? t : nullptr; };
+        list.insert(list.end(), {
+            g(l.hc_attn_read), l.hc_moe_read, l.hc_ffn_read, l.hc_attn_mix, l.hc_attn_write, l.hc_ffn_mix, l.hc_ffn_write,
+            g(l.attn_norm), moe ? l.ffn_pre_exp_norm : nullptr, l.ffn_norm,
+            g(l.wq), g(l.wk), g(l.wv), g(l.ssm_beta), g(l.ssm_alpha), g(l.wg), g(l.wo), g(l.ssm_conv1d), g(l.ssm_dt_b), g(l.ssm_a), g(l.ssm_norm),
+            gdp ? rs->get_r_l(il) : nullptr, gdp ? rs->get_s_l(il) : nullptr,
+            l.ffn_gate_inp, l.ffn_exp_probs_b, l.ffn_latent_down, l.ffn_latent_up, l.ffn_routed_norm, l.ffn_up_exps, l.ffn_down_exps,
+            moe ? l.ffn_up_shexp : l.ffn_up, moe ? l.ffn_down_shexp : l.ffn_down });
+    };
+    // the layers [first, il) and the read for what follows, nullptr: only the streams
+    auto run = [&](int il, ggml_tensor * read, ggml_tensor * norm) -> ggml_tensor * {
+        list.insert(list.end(), { read, norm });
+        const std::vector<const ggml_tensor *> * own;
+        {
+            std::lock_guard<std::mutex> lock(m.token_ops_mutex);
+            auto & p = m.token_ops[list];
+            if (!p) {
+                p = std::make_unique<std::vector<const ggml_tensor *>>(list);
+            }
+            own = p.get();
+        }
+        ggml_tensor * args[4] = { streams, inp->get_recr()->s_copy, il > first ? model.layers[first].hc_attn_mix : read, u };
+        const int64_t n = n_embd*n_tokens;
+        auto * all = ggml_custom_4d(ctx0, GGML_TYPE_F32, n*(read ? 4 : 3), 1, 1, 1, args, u ? 4 : 3, nullptr, 1, const_cast<char *>("ggml_internal_n6"));
+        int32_t * p = &all->op_params[GGML_INTERNAL_OP_PARAMS];
+        const void * data = own->data();
+        const float f[3] = { hparams.f_norm_rms_eps, hparams.ssm_decay_min, hparams.expert_weights_scale };
+        memcpy(p, &data, sizeof(data));
+        p[2] = il - first;
+        p[3] = (int32_t) rs->get_head();
+        memcpy(p + 4, f, sizeof(f));
+        p[7] = streams == x;
+        const auto dev = first < n_layer ? model.dev_layer(first) : model.dev_output();
+        ok = ok && ggml_backend_dev_supports_op(dev, all);
+        cb(all, "n6", il > first ? first : il - 1);
+        list.clear();
+        const size_t es = ggml_element_size(all);
+        streams = ggml_view_3d(ctx0, all, n_embd, 3, n_tokens, n_embd*es, 3*n_embd*es, 0);
+        first = il;
+        u = nullptr;
+        return read ? ggml_view_2d(ctx0, all, n_embd, n_tokens, n_embd*es, 3*n*es) : nullptr;
+    };
+
+    for (int il = 0; il < n_layer && ok; ++il) {
+        const auto & l = model.layers[il];
+        if (!hparams.is_recr(il)) {
+            if (first == il && il > 0 && model.dev_layer(il) != model.dev_layer(il - 1)) {
+                return nullptr; // the read before it would be on the other device
+            }
+            auto * cur = run(il, l.hc_attn_read, l.attn_norm);
+            if (!ok) {
+                break;
+            }
+            u = build_mqa(inp, cur, il);
+        }
+        add(il);
+        const bool last = il + 1 == n_layer;
+        if (last ? model.dev_output() == model.dev_layer(il) : model.dev_layer(il + 1) == model.dev_layer(il)) {
+            continue;
+        }
+        run(il + 1, nullptr, nullptr);
+    }
+    return ok ? run(n_layer, model.hc_head_read, model.output_norm) : nullptr;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_trunk_steps(llm_graph_input_mem_hybrid * inp, ggml_tensor * x) {
