@@ -3000,6 +3000,10 @@ struct llama_model_nemochonk : public llama_model_base {
 };
 
 struct llama_model_qwen4exp : public llama_model_base {
+    // the graph of a batch changes at these sizes, see llama_context::plan_shape()
+    static constexpr uint32_t QSA_PART = 512; // up to so many tokens of a mask: it has a row of n_kv for each of them
+    static constexpr uint32_t GDN_MIN  = 32;  // tokens from which the delta net runs in kernels of its own
+
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;

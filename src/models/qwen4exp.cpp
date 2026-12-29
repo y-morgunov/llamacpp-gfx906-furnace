@@ -839,7 +839,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
-static constexpr int64_t QSA_PART = 512; // up to so many tokens of a mask: it has a row of n_kv for each of them
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
@@ -1178,7 +1177,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_gdn_fused(
     const int64_t T      = ubatch.n_seq_tokens;
     const int64_t n_conv = model.layers[il].ssm_conv1d->ne[0] - 1;
     ggml_backend_dev_t dev = model.dev_layer(il);
-    if (off || ubatch.n_seqs != 1 || T < 32 || T <= (int64_t) cparams.n_rs_seq + 1 || (cparams.n_rs_seq > 0 && !cparams.rs_replay) ||
+    if (off || ubatch.n_seqs != 1 || T < GDN_MIN || T <= (int64_t) cparams.n_rs_seq + 1 || (cparams.n_rs_seq > 0 && !cparams.rs_replay) ||
             n_conv != 3 || !dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
         return nullptr;
     }

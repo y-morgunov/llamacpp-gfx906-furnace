@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
+#include "models/models.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-tier.h"
@@ -886,13 +887,22 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
 // Only a pipelined context drains: elsewhere a reallocation syncs the context's own backends, and the restore
 // itself cost more. The MTP draft's K/V-only catch-up graph never fits the worst-case plan, so every catch-up
 // ubatch restored (~8 ms) and then reallocated again. LLAMA_REALLOC_RESTORE_ALL=1 restores in every context.
-// qwen4exp has a graph of its own for a single sequence: with the plan of the other graph every batch would be allocated anew, and
-// each time the pipeline of the devices runs empty
-uint32_t llama_context::plan_seqs(const uint32_t n) const {
-    return model.arch == LLM_ARCH_QWEN4EXP ? std::min(n, cparams.n_seq_max) : cparams.n_seq_max;
+// The graph of qwen4exp depends on the number of sequences and on the size of the batch. With the plan of another graph every
+// batch would be allocated anew, and each time the pipeline of the devices runs empty
+std::pair<uint32_t, uint32_t> llama_context::plan_shape(const uint32_t n_tokens, const uint32_t n_seqs) const {
+    uint32_t n = std::min(cparams.n_ctx, graph_ubatch());
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        return { n, cparams.n_seq_max };
+    }
+    for (const uint32_t most : { llama_model_qwen4exp::QSA_PART, llama_model_qwen4exp::GDN_MIN - 1 }) {
+        if (n_tokens <= most) {
+            n = std::min(n, most);
+        }
+    }
+    return { n, std::min(n_seqs, cparams.n_seq_max) };
 }
 
-void llama_context::sched_restore_worst_case(const uint32_t n_seqs) {
+void llama_context::sched_restore_worst_case(const uint32_t n_tokens, const uint32_t n_seqs) {
     static const bool disabled = getenv("LLAMA_NO_REALLOC_RESTORE") != nullptr;
     static const bool all      = getenv("LLAMA_REALLOC_RESTORE_ALL") != nullptr;
     if (disabled || !sched || !memory || sched_need_reserve || (!cparams.pipeline_parallel && !all)) {
@@ -915,7 +925,6 @@ void llama_context::sched_restore_worst_case(const uint32_t n_seqs) {
         return;
     }
 
-    const uint32_t n_tokens      = std::min(cparams.n_ctx, graph_ubatch());
     const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
     if (!graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get())) {
@@ -1139,7 +1148,7 @@ void llama_context::sched_reserve() {
                 gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
-                gf = graph_reserve(n_tokens, plan_seqs(1), n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens, plan_shape(n_tokens, 1).second, n_outputs_pp, mctx.get(), model.no_alloc());
         };
 
         if (!gf) {
@@ -2651,8 +2660,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // prompt-sized batches get the worst-case allocator plan back, see sched_restore_worst_case()
-    if (batch_inp.tokens.size() >= 8 && model.arch != LLM_ARCH_QWEN4EXP) { // for that one see below, the number of sequences matters
-        sched_restore_worst_case(cparams.n_seq_max);
+    if (batch_inp.tokens.size() >= 8 && model.arch != LLM_ARCH_QWEN4EXP) { // that one is planned for each batch, see below
+        const auto [n_tokens, n_seqs] = plan_shape(0, 0);
+        sched_restore_worst_case(n_tokens, n_seqs);
     }
 
     if (!balloc->init(batch_inp, vocab, output_all)) {
@@ -2949,7 +2959,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // a reallocation earlier in this batch (a multi-sequence decode ubatch ahead of the prompt tokens)
         // re-planned the allocator for that shape; every prompt ubatch after it would reallocate again
         if (ubatch.n_tokens >= 8) {
-            sched_restore_worst_case(plan_seqs(ubatch.n_seqs));
+            const auto [n_tokens, n_seqs] = plan_shape(ubatch.n_tokens, ubatch.n_seqs);
+            sched_restore_worst_case(n_tokens, n_seqs);
         }
 
         if (moe_tier) {
