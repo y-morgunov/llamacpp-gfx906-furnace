@@ -65,6 +65,7 @@ struct llama_context {
     size_t get_lookahead(llama_token * tokens) const;
     bool set_state_rows(uint32_t n_rows);
     bool get_state_row(llama_pos pos, llama_token * token, float * out) const;
+    void     set_prompt_size(size_t n_tokens) { n_prompt_size = n_tokens; }
     void     set_lookahead(llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
     uint32_t max_lookahead() const;
     bool     load_drafter(const char * path);
@@ -678,6 +679,9 @@ private:
     mutable int64_t t_eval_us   = 0;
 
     mutable int64_t t_compute_start_us = 0;
+    size_t n_prompt_size = 0; // see llama_set_prompt_size()
+    bool   sched_busy    = false; // a multi-token batch was submitted and not waited for
+
     mutable int64_t n_queued_tokens    = 0;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)

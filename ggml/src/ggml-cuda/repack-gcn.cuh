@@ -1,5 +1,7 @@
 #pragma once
 
+void ggml_cuda_repack_free_retired(int device);
+
 #include "common.cuh"
 
 // GCN (gfx906) weight-repacking buffer type.

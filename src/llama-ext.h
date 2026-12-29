@@ -42,6 +42,9 @@ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, b
 // Lookahead: tokens that will probably follow the single token of the next llama_decode() call. A backend that keeps several
 // tokens in flight evaluates them at once. A later llama_decode() of the right token takes over the result, a wrong one is
 // taken back, so the outputs do not depend on it. Only the first llama_max_lookahead() tokens are used, 0: not supported.
+// tokens of the prompts whose batches follow, for the size of their parts, see LLAMA_UBATCH_FIXED_COST
+LLAMA_API void     llama_set_prompt_size(struct llama_context * ctx, size_t n_tokens);
+
 LLAMA_API void     llama_set_lookahead(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens);
 LLAMA_API uint32_t llama_max_lookahead(const struct llama_context * ctx);
 

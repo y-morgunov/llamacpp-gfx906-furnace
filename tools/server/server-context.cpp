@@ -4634,6 +4634,10 @@ private:
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
+                                // not for a few tokens at the start of the prompt
+                                if (offset > 4 && slot.task->n_tokens() - slot.stats.n_prompt_cached < n_last + 128) {
+                                    continue;
+                                }
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
                                     break;
@@ -4851,6 +4855,13 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         auto work = [&]() {
+            size_t n_prompt = 0;
+            for (const auto & slot : slots) {
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+                    n_prompt += slot.task->n_tokens() - slot.stats.n_prompt_cached;
+                }
+            }
+            llama_set_prompt_size(ctx_tgt, n_prompt);
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             ckpt_move_ready(); // the devices are busy with the batch
             if (ret == 0 && mtp_slot) {

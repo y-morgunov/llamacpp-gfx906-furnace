@@ -4708,7 +4708,8 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
     if (!ggml_cuda_copy_stream(ctx_src, ctx_src->copy_out) || !ggml_cuda_copy_stream(ctx_dst, ctx_dst->copy_in)) {
         return false;
     }
-    const bool direct = nbytes > (size_t) 32 << 20; // no room for snapshots of large batches, and their kernels take far longer than the copy
+    constexpr size_t max_snap = (size_t) 40 << 20;
+    const bool direct = nbytes > max_snap; // no room for snapshots of large batches, and their kernels take far longer than the copy
     int  & next = ctx_src->piped_next[ctx_dst->device];
     auto & st   = ctx_src->piped[ctx_dst->device][next];
     ggml_cuda_set_device(ctx_src->device);
@@ -4725,7 +4726,8 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
             CUDA_CHECK(cudaFreeHost(st.host));
             st.size = 0;
         }
-        const size_t size = GGML_PAD(nbytes, (size_t) (direct ? 128 : 1) << 20); // batches differ in size, and pinning takes a while
+        // batches differ in size, to grow is to wait for the device
+        const size_t size = direct ? GGML_PAD(nbytes, (size_t) 128 << 20) : max_snap;
         if (!direct && cudaMalloc(&st.snap, size) != cudaSuccess) {
             (void) cudaGetLastError();
             st.snap = nullptr;
@@ -4883,6 +4885,9 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_cuda_vm_flush(cuda_ctx, false);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+#if defined(GGML_USE_HIP)
+    ggml_cuda_repack_free_retired(cuda_ctx->device);
+#endif
 
     GGML_UNUSED(backend);
 }

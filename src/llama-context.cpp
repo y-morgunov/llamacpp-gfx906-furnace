@@ -1139,6 +1139,7 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    sched_busy = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2158,7 +2159,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     // to reuse a graph is to wait for its last run: a prompt batch in a pipeline gets a new one
-    const bool in_pipeline = cparams.pipeline_parallel && ubatch.n_tokens >= 256;
+    const bool in_pipeline = cparams.pipeline_parallel && (ubatch.n_tokens >= 256 || (sched_busy && !single));
     if (!graph_reuse_disable && !in_pipeline && active && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -2222,7 +2223,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // with them, so those keep the synchronous copies.
     // LLAMA_ASYNC_INPUT_MIN_TOKENS sets the ubatch size from which they are used (64)
     static const uint32_t async_min = getenv("LLAMA_ASYNC_INPUT_MIN_TOKENS") ? (uint32_t) atoi(getenv("LLAMA_ASYNC_INPUT_MIN_TOKENS")) : 64;
-    ggml_backend_sched_set_input_async(sched.get(), cparams.pipeline_parallel && ubatch.n_tokens >= async_min);
+    ggml_backend_sched_set_input_async(sched.get(), cparams.pipeline_parallel && (ubatch.n_tokens >= async_min || in_pipeline));
 
     if (moe_cache) {
         moe_cache->set_spread(sched.get(), ubatch.n_tokens == n_tokens_pass ? ubatch.n_tokens : 0);
@@ -2235,6 +2236,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    sched_busy = ubatch.n_tokens > 1;
     ret = GGML_STATUS_SUCCESS;
 
     return res;
@@ -2725,6 +2727,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             k++;
         }
         n_ubatch = (n_tokens_all + k - 1)/k;
+    }
+
+    // LLAMA_UBATCH_FIXED_COST: cost of a batch apart from its tokens, in tokens. A prompt takes sum(t) + (n_devices - 1)*max(t) for the times t
+    // of its parts on a device, which is the least for equal parts of sqrt(n_prompt*fixed/(n_devices - 1)) tokens
+    static const uint32_t n_fixed = getenv("LLAMA_UBATCH_FIXED_COST") ? (uint32_t) atoi(getenv("LLAMA_UBATCH_FIXED_COST")) : 0;
+    if (n_fixed > 0 && cparams.pipeline_parallel && n_ubatch > 1 && n_tokens_all > 64 && model.n_devices() > 1) {
+        const double best = std::sqrt((double) std::max<size_t>(n_prompt_size, n_tokens_all)*n_fixed/(model.n_devices() - 1));
+        uint32_t k = std::max(1u, (uint32_t) std::lround(n_tokens_all/std::min<double>(best, n_ubatch)));
+        while (GGML_PAD((n_tokens_all + k - 1)/k, 16) > n_ubatch) {
+            k++;
+        }
+        n_ubatch = GGML_PAD((n_tokens_all + k - 1)/k, 16);
     }
 
     n_tokens_pass = n_tokens_all;
@@ -5640,6 +5654,10 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 bool llama_get_causal_attn(const llama_context * ctx) {
     return ctx->get_causal_attn();
+}
+
+void llama_set_prompt_size(llama_context * ctx, size_t n_tokens) {
+    ctx->set_prompt_size(n_tokens);
 }
 
 void llama_set_lookahead(llama_context * ctx, llama_seq_id seq_id, const llama_token * tokens, size_t n_tokens) {
