@@ -135,6 +135,7 @@ static __global__ void __launch_bounds__(256) tier_act(float * __restrict__ g, c
     }
 }
 
+static constexpr size_t TIER_LIST = (size_t) 1 << 20; // 64 GiB of experts on their way
 static constexpr int TIER_TABS = 1024, TIER_PARTS = 32, TIER_LANES = 4; // of tokens
 
 struct tier_part { // experts that go to a part of the ring together, their shares of a side
@@ -155,9 +156,12 @@ struct tier_card {
     char *         xg = nullptr, * hg = nullptr; // shared expert: activations, hidden units
     float *        gate = nullptr, * up_h = nullptr, * part_g = nullptr;
     uint32_t *     cnt = nullptr;
+    tier_piece *   list = nullptr; // [TIER_LIST] pieces of the parts, a ring in host memory
+    size_t         listed = 0;
     int32_t *      tabs = nullptr; // [TIER_TABS][n_expert] places for the kernels, in host memory
     // the ring
     tier_event     filled[TIER_PARTS], used[TIER_PARTS][TIER_LANES];
+    int            queued = 0; // commands of `up` and `down` that HIP still holds
     int64_t        n_up = 0, n_use = 0; // parts since the start: uploaded, used. Part i is at i % n_parts
     std::vector<tier_part> plan;        // the missing experts of all layers in order, for blind batches
     std::vector<int32_t>   first;       // [n_layer + 1] in plan
@@ -173,6 +177,8 @@ struct tier_round {       // buffers of a batch in host memory
 };
 
 struct tier_layer {
+    uint64_t shift[2] = {};
+    bool     shift_known[2] = {};
     ggml_moe_tier_layer l;
     int                 t_gu, t_d;
     int32_t *           here[MOE_TIER_CARDS] = {}; // places of the experts that stay, in host memory; nullptr: none
@@ -221,7 +227,8 @@ static bool tier_init(ggml_moe_tier_setup * s) {
         c.ring    = (uint8_t *) place(c.n_parts*c.part) - c.base;
         c.held.assign(c.n_parts, -1);
         c.tabs    = (int32_t *) tier_host_alloc((size_t) TIER_TABS*IQ_NEXP*4);
-        CUDA_CHECK(cudaStreamCreateWithFlags(&c.up,   cudaStreamNonBlocking));
+        c.list    = (tier_piece *) tier_host_alloc(TIER_LIST*sizeof(tier_piece));
+        c.up   = tier_link_stream(0, 0xF);
         c.down = tier_link_stream();
         s->room[k] = c.ring;
     }
@@ -254,6 +261,7 @@ static void tier_put(const int card, const size_t at, const void * data, const s
 static void tier_set_layer(const int il, const ggml_moe_tier_layer * l) {
     tier_layer & x = T.layers[il];
     x.l    = *l;
+    x.shift_known[0] = x.shift_known[1] = false;
     x.t_gu = iq_type_of(l->gate_up);
     x.t_d  = iq_type_of(l->down);
     GGML_ASSERT(x.t_gu >= 0 && x.t_d >= 0 && l->size == (size_t) iq_share(x.t_gu, x.t_d)*IQ_SH);
@@ -281,18 +289,22 @@ static size_t tier_side(const tier_layer & x, const int e, const int side) { // 
 // experts to the cards next to the halves of their memory, parts of the ring. load: bytes that the cards have already
 static void tier_share(const int il, const std::vector<int16_t> & v, std::vector<tier_part> (&res)[MOE_TIER_CARDS]) {
     const tier_layer & x = T.layers[il];
-    size_t load[MOE_TIER_CARDS] = {};
     for (int side = 0; side < IQ_SIDES; side++) {
         const bool any = std::none_of(T.card, T.card + T.s.n_cards, [&](const tier_card & c) { return c.side == side; });
-        for (int16_t e : v) {
-            const size_t size = tier_side(x, e, side);
-            int best = -1;
-            for (int k = 0; k < T.s.n_cards; k++) {
-                if ((any || T.card[k].side == side) && (best < 0 || load[k] < load[best])) {
-                    best = k;
-                }
+        std::vector<int> to;
+        for (int k = 0; k < T.s.n_cards; k++) {
+            if (any || T.card[k].side == side) {
+                to.push_back(k);
             }
-            load[best] += size;
+        }
+        size_t total = 0, done = 0;
+        for (int16_t e : v) {
+            total += tier_side(x, e, side);
+        }
+        for (int16_t e : v) { // neighbours to the same card, they are one piece of host memory
+            const size_t size = tier_side(x, e, side);
+            const int    best = to[std::min(to.size() - 1, (done + size/2)*to.size()/std::max<size_t>(total, 1))];
+            done += size;
             std::vector<tier_part> & p = res[best];
             if (p.empty() || p.back().side != side || p.back().size + size > T.card[best].part) {
                 p.push_back({ il, side, 0, {} });
@@ -354,6 +366,25 @@ static void tier_log_print() {
     }
 }
 
+// from the addresses of the experts in host memory to those for the cards. UINT64_MAX: the memory is not pinned
+static uint64_t tier_shift(tier_layer & x, const int side) {
+    if (!x.shift_known[side]) {
+        const uint8_t * lo = nullptr, * hi = nullptr;
+        for (int e = 0; e < IQ_NEXP; e++) {
+            const uint8_t * h = x.l.host[side][e];
+            lo = h && (!lo || h < lo) ? h : lo;
+            hi = h && (!hi || h > hi) ? h : hi;
+        }
+        void * a = nullptr, * b = nullptr;
+        const bool ok = lo && hipHostGetDevicePointer(&a, (void *) lo, 0) == hipSuccess && hipHostGetDevicePointer(&b, (void *) hi, 0) == hipSuccess &&
+            (const uint8_t *) a - lo == (const uint8_t *) b - hi;
+        (void) cudaGetLastError();
+        x.shift[side]       = ok ? (uint64_t) (uintptr_t) a - (uint64_t) (uintptr_t) lo : UINT64_MAX;
+        x.shift_known[side] = true;
+    }
+    return x.shift[side];
+}
+
 // queue the copies of a part, returns its number; the table is for its kernels
 static int64_t tier_upload(tier_card & c, const tier_part & p, const int32_t held) {
     const int64_t i = c.n_up++;
@@ -375,22 +406,55 @@ static int64_t tier_upload(tier_card & c, const tier_part & p, const int32_t hel
         log = { k, p.il, p.size, ggml_time_us()/1e3 - t0, nullptr, nullptr };
         tier_log_event(log.a, c.up);
     }
-    size_t o = c.ring + at*c.part;
-    const tier_layer & x = T.layers[p.il];
+    size_t o = c.ring + at*c.part, n = 0;
+    tier_layer & x = T.layers[p.il];
     const uint8_t * const * host = l.host[p.side];
-    for (size_t a = 0; a < p.experts.size();) {
-        const size_t from = o;
-        const size_t b = a;
-        do {
-            const int     e  = p.experts[a++];
-            const int64_t at0 = ((int64_t) o - (int64_t) iq_first(e, p.side)*iq_share(x.t_gu, x.t_d))/256;
-            GGML_ASSERT(at0 >= 0);
-            tab[e] = (int32_t) at0;
-            o += tier_side(x, e, p.side);
-        } while (a < p.experts.size() && host[p.experts[a]] == host[p.experts[b]] + (o - from));
-        CUDA_CHECK(cudaMemcpyAsync(c.base + from, host[p.experts[b]], o - from, cudaMemcpyHostToDevice, c.up));
+    const uint64_t shift = tier_shift(x, p.side);
+    const bool    mapped = shift != UINT64_MAX && held < 0; // the DMA engine is better at large pieces, but HIP loses a signal with every copy
+    const uint8_t * from = nullptr;
+    size_t run = 0;
+    auto copy = [&](const size_t end) {
+        CUDA_CHECK(cudaMemcpyAsync(c.base + end - run, from, run, cudaMemcpyHostToDevice, c.up));
+        c.queued++;
+        run = 0;
+    };
+    size_t need = 0;
+    for (const int e : p.experts) {
+        need += (tier_side(x, e, p.side)/256 + TIER_PIECE - 1)/TIER_PIECE;
     }
+    if (c.listed + need > TIER_LIST) {
+        c.listed = 0;
+    }
+    tier_piece * list = c.list + c.listed;
+    for (const int e : p.experts) {
+        const int64_t at0 = ((int64_t) o - (int64_t) iq_first(e, p.side)*iq_share(x.t_gu, x.t_d))/256;
+        GGML_ASSERT(at0 >= 0);
+        tab[e] = (int32_t) at0;
+        const uint32_t units = tier_side(x, e, p.side)/256;
+        const uint64_t src   = (uint64_t) (uintptr_t) host[e] + shift;
+        if (!mapped) {
+            if (run > 0 && host[e] != from + run) {
+                copy(o);
+            }
+            from = run > 0 ? from : host[e];
+            run += (size_t) units*256;
+        }
+        for (uint32_t u = 0; mapped && u < units; u += TIER_PIECE) {
+            list[n++] = { src + (uint64_t) u*256, (uint32_t) (o/256) + u, std::min(TIER_PIECE, units - u) };
+        }
+        o += (size_t) units*256;
+    }
+    if (run > 0) {
+        copy(o);
+    }
+    if (n > 0) {
+        tier_gather<<<(int) std::min<size_t>(16, (n + 3)/4), 256, 0, c.up>>>(list, (char *) c.base, (uint32_t) n);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    c.listed += n;
+    c.queued++;
     c.filled[at].record(c.up);
+    c.queued++;
     if (log.size > 0) {
         tier_log_event(log.b, c.up);
         g_tier_log.push_back(log);
@@ -398,6 +462,17 @@ static int64_t tier_upload(tier_card & c, const tier_part & p, const int32_t hel
     c.held[at] = held;
     T.sent += p.side == 0 ? p.experts.size() : 0;
     return i;
+}
+
+// HIP keeps the commands of a stream until somebody waits for it: do that when the copies are through
+static void tier_tidy(tier_card & c) {
+    if (c.queued < 256 || (c.queued < 8192 && (hipStreamQuery(c.up) != hipSuccess || hipStreamQuery(c.down) != hipSuccess))) {
+        (void) cudaGetLastError();
+        return;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(c.up));
+    CUDA_CHECK(cudaStreamSynchronize(c.down));
+    c.queued = 0;
 }
 
 static void tier_ahead(tier_card & c) { // fill the free parts with what comes next
@@ -505,6 +580,7 @@ void ggml_cuda_tier_plan(const int il, const int32_t * ids, const int64_t n) {
 void ggml_cuda_tier_card(const int k, const int il, ggml_cuda_tier_work * w, const int lanes) {
     const tier_layer & L = T.layers[il];
     tier_card & c = T.card[k];
+    tier_tidy(c);
     const int n_parts = N.blind ? c.first[il + 1] - c.first[il] : (int) N.parts[k].size();
     for (int i = 0; i < lanes; i++) {
         w[i].a.limit = L.l.limit > 0.0f ? L.l.limit : INFINITY;
@@ -541,6 +617,11 @@ static void tier_batch(tier_card & h, const int kh, const int il, const float * 
     const size_t  oq = (size_t) n*IQ_NE, oi = oq + (size_t) n*IQ_XK*4, ow = oi + (size_t) n*IQ_USED*4; // in a buffer of inputs
     cudaStream_t  sh = h.ctx->stream();
 
+    for (int k = 0; k < K; k++) {
+        T.card[k].queued += 4;
+        ggml_cuda_set_device(T.card[k].device);
+        tier_tidy(T.card[k]);
+    }
     ggml_cuda_set_device(h.device);
     h.in_sent.wait(sh); // the copy of the last batch has left the buffer
     ggml_cuda_iq_quant(x, s1, (int8_t *) h.in, (uint32_t *) (h.in + oq), n, sh);

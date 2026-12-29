@@ -48,15 +48,43 @@ static __global__ void __launch_bounds__(256) tier_send(const char * __restrict_
     NO_DEVICE_CODE;
 #endif
 }
+// pieces of host memory to a card, a wave takes a piece. dst and n in 256 bytes
+struct tier_piece { uint64_t src; uint32_t dst, n; };
+static constexpr uint32_t TIER_PIECE = 256;
+static __global__ void __launch_bounds__(256) tier_gather(const tier_piece * __restrict__ list, char * __restrict__ base, const uint32_t N) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const uint32_t lane = threadIdx.x & 63, w = __builtin_amdgcn_readfirstlane(blockIdx.x*4 + (threadIdx.x >> 6));
+    for (uint32_t c = w; c < N; c += gridDim.x*4) {
+        const tier_piece p = list[c];
+        const tier_i4 * a = (const tier_i4 *) p.src;
+        tier_i4 * b = (tier_i4 *) (base + (size_t) p.dst*256);
+        const uint32_t last = p.n*16 - 1;
+        for (uint32_t o = lane; o <= last + lane; o += 256) {
+            tier_i4 x[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                x[j] = a[min(o + j*64, last)];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                b[min(o + j*64, last)] = x[j];
+            }
+        }
+    }
+#else
+    GGML_UNUSED(list); GGML_UNUSED(base); GGML_UNUSED(N);
+    NO_DEVICE_CODE;
+#endif
+}
 static inline void tier_to_host(char * dst, const void * src, const size_t n, cudaStream_t s) {
     tier_send<<<16, 256, 0, s>>>((const char *) src, dst, n);
     CUDA_CHECK(cudaGetLastError());
 }
 // a queue for tier_send: four units fill the link, the others stay with the kernels
-static inline cudaStream_t tier_link_stream() {
+static inline cudaStream_t tier_link_stream(const uint32_t lo = 0xF, const uint32_t hi = 0) {
     cudaStream_t s = nullptr;
 #if defined(GGML_USE_HIP)
-    const uint32_t mask[2] = { 0xF, 0 };
+    const uint32_t mask[2] = { lo, hi };
     CUDA_CHECK(hipExtStreamCreateWithCUMask(&s, 2, mask));
 #endif
     return s;
