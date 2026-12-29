@@ -707,6 +707,150 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(64
 #endif
 }
 
+// A group takes a token, each of its waves 3 of the 12 parts of 256 values
+#define GQ_HCS    3072
+#define GQ_HCS_NG 480 // groups, see GQ_QG
+template <bool WRITE, int NR>
+static __global__ void __launch_bounds__(256) gq_hcs(const ggml_cuda_hcs_args a) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    typedef __attribute__((address_space(1))) char * gptr;
+    __shared__ float part[4][2];
+    const uint32_t lane = threadIdx.x & 63, wave = GQ_U(threadIdx.x >> 6), TP = (a.T + GQ_WT - 1)/GQ_WT*GQ_WT;
+    uint32_t vf = lane*16, vw = (lane >> 4)*GQ_XS + ((lane >> 3) & 1)*256 + (lane & 7)*4, vd = (lane >> 4)*GQ_XS + 512 + ((lane >> 3) & 1)*16;
+    asm volatile("" : "+v"(vf), "+v"(vw), "+v"(vd));
+    float m[3][3] = {}, w[3] = {}, rd[2][3] = {};
+#pragma unroll
+    for (int i = 0; i < 3; i++) {
+        if constexpr (WRITE) {
+            w[i] = moe_sload<float>((moe_sptr) (uintptr_t) (a.w + i));
+#pragma unroll
+            for (int k = 0; k < 3; k++) {
+                const int b = i*3 + k;
+                const uint32_t v = moe_sload<uint32_t>((moe_sptr) (uintptr_t) (a.mix + b/2*4));
+                m[i][k] = __uint_as_float(b & 1 ? v & 0xffff0000u : v << 16);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NR; j++) {
+            rd[j][i] = moe_sload<float>((moe_sptr) (uintptr_t) (a.r[j] + i));
+        }
+    }
+    for (uint32_t t = blockIdx.x; t < TP; t += gridDim.x) {
+        const uint32_t tok = t%GQ_WT;
+        auto put = [&](const int j, const int i, const uint32_t x, const float d) MOE_INL { // 256 values
+            gptr p = (gptr) a.q[j] + (size_t) (t/GQ_WT)*(GQ_HCS/64*GQ_XS) + (size_t) ((wave*3 + i)*4*GQ_XS);
+            *(__attribute__((address_space(1))) uint32_t *) (p + tok*32 + vw) = x;
+            if ((lane & 7) == 0) {
+                *(__attribute__((address_space(1))) __half *) (p + tok*2 + vd) = __float2half(d);
+            }
+        };
+        if (t >= (uint32_t) a.T) {
+#pragma unroll
+            for (int i = 0; i < 3*NR; i++) {
+                if (a.q[i/3] != nullptr) {
+                    put(i/3, i%3, 0, 0.0f);
+                }
+            }
+            continue;
+        }
+        gq_f4 s[3][3], u[3], y[2][3];
+        const moe_gptr ps = (moe_gptr) (a.s + (size_t) t*3*GQ_HCS) + wave*3072;
+#pragma unroll
+        for (int k = 0; k < 3; k++) {
+#pragma unroll
+            for (int i = 0; i < 3; i++) {
+                s[k][i] = moe_gload<gq_f4>(ps + k*4*GQ_HCS + i*1024 + vf);
+            }
+        }
+        if constexpr (WRITE) {
+            const moe_gptr pu = (moe_gptr) (a.u + (size_t) t*GQ_HCS) + wave*3072;
+#pragma unroll
+            for (int i = 0; i < 3; i++) {
+                u[i] = moe_gload<gq_f4>(pu + i*1024 + vf);
+            }
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        float ss[2] = {};
+        const gptr po = (gptr) (a.o + (size_t) t*3*GQ_HCS) + wave*3072;
+#pragma unroll
+        for (int i = 0; i < 3; i++) {
+            gq_f4 v[3];
+#pragma unroll
+            for (int k = 0; k < 3; k++) {
+                v[k] = s[k][i];
+                if constexpr (WRITE) {
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        v[k][c] = fmaf(w[k], u[i][c], fmaf(m[k][2], s[2][i][c], fmaf(m[k][1], s[1][i][c], m[k][0]*s[0][i][c])));
+                    }
+                    *(__attribute__((address_space(1))) gq_f4 *) (po + k*4*GQ_HCS + i*1024 + vf) = v[k];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NR; j++) {
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    y[j][i][c] = fmaf(rd[j][2], v[2][c], fmaf(rd[j][1], v[1][c], rd[j][0]*v[0][c]));
+                    ss[j] = fmaf(y[j][i][c], y[j][i][c], ss[j]);
+                }
+            }
+        }
+        if constexpr (NR > 0) {
+#pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const float x = gq_sum64(ss[j]);
+                if (lane == 0) {
+                    part[wave][j] = x;
+                }
+            }
+            __syncthreads();
+            float nf[2];
+#pragma unroll
+            for (int j = 0; j < NR; j++) {
+                nf[j] = rsqrtf(((part[0][j] + part[1][j]) + (part[2][j] + part[3][j]))*(1.0f/GQ_HCS) + a.eps);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < NR; j++) {
+                const moe_gptr pg = (moe_gptr) a.g[j] + wave*3072;
+                const gptr     py = (gptr) (a.y[j] + (size_t) t*GQ_HCS) + wave*3072;
+#pragma unroll
+                for (int i = 0; i < 3; i++) {
+                    const gq_f4 v = y[j][i]*nf[j]*moe_gload<gq_f4>(pg + i*1024 + vf);
+                    *(__attribute__((address_space(1))) gq_f4 *) (py + i*1024 + vf) = v;
+                    if (a.q[j] != nullptr) {
+                        float d;
+                        const uint32_t x = gq_pack4(v, d);
+                        put(j, i, x, d);
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_gq_hcs(const ggml_cuda_hcs_args & a, cudaStream_t stream) {
+    const int g = std::min(GGML_PAD(a.T, GQ_WT), GQ_HCS_NG);
+    if (a.u == nullptr) {
+        if (a.nr == 1) {
+            gq_hcs<false, 1><<<g, 256, 0, stream>>>(a);
+        } else {
+            gq_hcs<false, 2><<<g, 256, 0, stream>>>(a);
+        }
+    } else if (a.nr == 0) {
+        gq_hcs<true, 0><<<g, 256, 0, stream>>>(a);
+    } else if (a.nr == 1) {
+        gq_hcs<true, 1><<<g, 256, 0, stream>>>(a);
+    } else {
+        gq_hcs<true, 2><<<g, 256, 0, stream>>>(a);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static ggml_cuda_gq_args gq_plan(const int64_t K, const int64_t R, const int64_t T, const gq_out out = GQ_FLOAT) {
     ggml_cuda_gq_args a = {};
     a.K  = K;

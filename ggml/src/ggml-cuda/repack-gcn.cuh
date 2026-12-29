@@ -2,6 +2,11 @@
 
 void ggml_cuda_repack_free_retired(int device);
 
+// ggml_internal_hcs, see ggml_cuda_hcs_args: streams [K, 3, T], then mix, write weights and output of the block if it is a step,
+// then read weights and norm of each input. Result: the streams after the step, then the inputs [K, T]
+bool ggml_cuda_hcs_supported(const ggml_tensor * op);
+void ggml_cuda_hcs(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 #include "common.cuh"
 
 // GCN (gfx906) weight-repacking buffer type.

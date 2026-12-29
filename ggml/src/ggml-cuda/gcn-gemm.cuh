@@ -51,3 +51,21 @@ void   ggml_cuda_gq_gemm(const uint8_t * w, const char * x, float * y, float * p
 size_t ggml_cuda_gq_hc_size(int64_t T);
 void   ggml_cuda_gq_hc(ggml_cuda_gq_streams_args s, const uint8_t * down, float * lo, float * inject, const uint8_t * up, float * mixed,
         char * mixed_q, float scale, char * scratch, uint32_t * cnt, cudaStream_t stream);
+
+// Hyper-connections of nemochonk between two blocks: streams' = mix*streams + weight x update, then up to two inputs of the next
+// blocks: gamma*rms_norm(sum of the streams times read weights), as floats and quantized. Streams are [3072, 3, T].
+struct ggml_cuda_hcs_args {
+    const float * s;     // streams
+    const float * u;     // output of the block [3072, T], nullptr: the streams stay as they are
+    const char  * mix;   // BF16 [3, 3]
+    const float * w;     // [3]
+    const float * r[2];  // read weights [3]
+    const float * g[2];  // [3072]
+    float *       o;     // streams after the block
+    float *       y[2];  // [3072, T]
+    char *        q[2];  // the same for gq_gemm
+    float         eps;
+    int32_t       T, nr; // tokens, inputs
+};
+
+void ggml_cuda_gq_hcs(const ggml_cuda_hcs_args & a, cudaStream_t stream);

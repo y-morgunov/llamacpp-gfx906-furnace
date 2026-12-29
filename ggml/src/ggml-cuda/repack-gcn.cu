@@ -5323,6 +5323,55 @@ static bool repack_gq_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     return true;
 }
 
+bool ggml_cuda_hcs_supported(const ggml_tensor * op) {
+    const ggml_tensor * s = op->src[0];
+    const bool step = op->op_params[GGML_INTERNAL_OP_PARAMS + 1] != 0;
+    const int  nr   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    if (ggml_cuda_info().devices[0].warp_size != 64 || s == nullptr || s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) || s->ne[0] != 3072 ||
+            s->ne[1] != 3 || s->ne[3] != 1 || nr < 0 || nr > 2 || (nr == 0 && !step)) {
+        return false;
+    }
+    const int64_t K = s->ne[0], T = s->ne[2];
+    auto is = [&](const int i, const ggml_type type, const int64_t n) {
+        const ggml_tensor * t = op->src[i];
+        return t != nullptr && t->type == type && ggml_nelements(t) == n && ggml_is_contiguous(t);
+    };
+    bool ok = op->type == GGML_TYPE_F32 && ggml_nelements(op) == ((step ? 3 : 0) + nr)*K*T;
+    ok = ok && (!step || (is(1, GGML_TYPE_BF16, 9) && is(2, GGML_TYPE_F32, 3) && is(3, GGML_TYPE_F32, K*T)));
+    for (int j = 0; ok && j < nr; j++) {
+        ok = is((step ? 4 : 1) + 2*j, GGML_TYPE_F32, 3) && is((step ? 5 : 2) + 2*j, GGML_TYPE_F32, K);
+    }
+    return ok;
+}
+
+void ggml_cuda_hcs(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * s = dst->src[0];
+    const bool step = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1] != 0;
+    const int64_t K = s->ne[0], T = s->ne[2];
+    ggml_cuda_hcs_args a = {};
+    memcpy(&a.eps, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(float));
+    a.nr = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    a.T  = (int32_t) T;
+    a.s  = (const float *) s->data;
+    a.o  = (float *) dst->data;
+    if (step) {
+        a.mix = (const char *) dst->src[1]->data;
+        a.w   = (const float *) dst->src[2]->data;
+        a.u   = (const float *) dst->src[3]->data;
+    }
+    for (int j = 0; j < a.nr; j++) {
+        a.r[j] = (const float *) dst->src[(step ? 4 : 1) + 2*j]->data;
+        a.g[j] = (const float *) dst->src[(step ? 5 : 2) + 2*j]->data;
+        a.y[j] = a.o + ((step ? 3 : 0) + j)*K*T;
+        ggml_tensor y = *dst; // the input as a tensor, for the cache of quantized activations
+        y.data  = a.y[j];
+        y.ne[0] = K; y.ne[1] = T; y.ne[2] = y.ne[3] = 1;
+        y.nb[1] = K*sizeof(float); y.nb[2] = y.nb[3] = T*y.nb[1];
+        a.q[j]  = ggml_cuda_gq_reserve(ctx, &y, dst);
+    }
+    ggml_cuda_gq_hcs(a, ctx.stream());
+}
+
 static const ggml_tensor * repack_view_root(const ggml_tensor * t);
 
 static int repack_tensor_uses(const ggml_cgraph * cgraph, const ggml_tensor * t) {
