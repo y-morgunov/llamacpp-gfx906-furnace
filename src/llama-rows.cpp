@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -17,7 +18,10 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -95,6 +99,89 @@ struct rows_ring {
     }
 };
 
+// The table on another machine (LLAMA_ROWS_HOST=host:port, scripts/gfx906/rows-server.cpp): numbers of rows go out, rows come back in the same
+// order. Pages of a network disk would be 23 times the traffic
+struct rows_net {
+    std::string host, port;
+    size_t      row, offs;
+    int64_t     n_rows;
+    int         fd = -1;
+
+    rows_net(const std::string & at, size_t row, size_t offs, int64_t n_rows) : row(row), offs(offs), n_rows(n_rows) {
+        const size_t c = at.rfind(':');
+        if (c == std::string::npos) {
+            throw std::runtime_error("LLAMA_ROWS_HOST: host:port expected");
+        }
+        host = at.substr(0, c);
+        port = at.substr(c + 1);
+    }
+
+    ~rows_net() {
+        close_fd();
+    }
+
+    void close_fd() {
+        if (fd >= 0) {
+            close(fd);
+        }
+        fd = -1;
+    }
+
+    static bool send_all(int s, const void * p, size_t n) {
+        for (const char * c = (const char *) p; n > 0;) {
+            const ssize_t k = send(s, c, n, MSG_NOSIGNAL);
+            if (k <= 0) {
+                return false;
+            }
+            c += k;
+            n -= k;
+        }
+        return true;
+    }
+
+    static bool recv_all(int s, void * p, size_t n) {
+        return n == 0 || recv(s, p, n, MSG_WAITALL) == (ssize_t) n;
+    }
+
+    bool open_fd() {
+        close_fd();
+        addrinfo hints = {}, * list = nullptr;
+        hints.ai_family   = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &list) != 0) {
+            return false;
+        }
+        for (const addrinfo * a = list; a && fd < 0; a = a->ai_next) {
+            fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
+            if (fd >= 0 && connect(fd, a->ai_addr, a->ai_addrlen) != 0) {
+                close_fd();
+            }
+        }
+        freeaddrinfo(list);
+        if (fd < 0) {
+            return false;
+        }
+        const int one = 1;
+        const timeval limit = { 20, 0 };
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
+        struct __attribute__((packed)) { char magic[4]; uint32_t row; uint64_t offs, n; } h = { { 'R', 'O', 'W', 'S' }, (uint32_t) row, offs, (uint64_t) n_rows };
+        uint32_t ok = 0;
+        if (!send_all(fd, &h, sizeof(h)) || !recv_all(fd, &ok, 4) || ok != 1) {
+            close_fd();
+            return false;
+        }
+        return true;
+    }
+
+    bool ask(const std::vector<int32_t> & rows) {
+        std::vector<int32_t> v(1, (int32_t) rows.size());
+        v.insert(v.end(), rows.begin(), rows.end());
+        return send_all(fd, v.data(), v.size()*sizeof(int32_t));
+    }
+};
+
 struct llama_rows::impl {
     enum : uint8_t { EMPTY, READING, READY };
 
@@ -127,8 +214,24 @@ struct llama_rows::impl {
     std::unique_ptr<rows_ring> ring;
     std::thread             thread;
 
+    // rows from the network: requests on their way, their slots in order. All under mtx
+    static constexpr size_t NET_PART = 1024, NET_ROWS = 16384; // rows in a request, rows on their way
+    std::unique_ptr<rows_net> net;
+    std::deque<std::vector<int32_t>> sent;
+    size_t                  n_sent  = 0;
+    bool                    broken  = false, reading = false, over = false;
+    std::condition_variable cv_sent;
+    std::thread             thread_in;
+
     impl(int fd_any, size_t offs, ggml_type type, int64_t n_embd, int64_t n_rows) : offs(offs), type(type), n_embd(n_embd), n_rows(n_rows), row(ggml_row_size(type, n_embd)) {
         GGML_ASSERT(row <= ROWS_PAGE && n_rows <= INT32_MAX);
+        const char * host = getenv("LLAMA_ROWS_HOST");
+        if (host && *host) {
+            net = std::make_unique<rows_net>(host, row, offs, n_rows);
+            if (!net->open_fd()) {
+                throw std::runtime_error(std::string("no rows from ") + host + ": the server is down or has another file");
+            }
+        }
         const std::string path = "/proc/self/fd/" + std::to_string(fd_any);
         fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
         const bool direct = fd >= 0;
@@ -167,6 +270,12 @@ struct llama_rows::impl {
             close(fd);
             throw;
         }
+        if (net) {
+            thread    = std::thread([this]() { net_out(); });
+            thread_in = std::thread([this]() { net_in(); });
+            LLAMA_LOG_INFO("%s: %.1f GiB at %s, %zu rows of %zu bytes in memory\n", __func__, (double) n_rows*row/1024/1024/1024, host, n_slots, row);
+            return;
+        }
         thread = std::thread([this]() { serve(); });
         LLAMA_LOG_INFO("%s: %.1f GiB in the file, %zu rows of %zu bytes in memory, %d reads at once%s\n", __func__,
             (double) n_rows*row/1024/1024/1024, n_slots, row, depth, direct ? "" : ", through the page cache");
@@ -179,6 +288,9 @@ struct llama_rows::impl {
         }
         cv_todo.notify_one();
         thread.join();
+        if (net) {
+            thread_in.join();
+        }
         munmap(mem, n_slots*row);
         close(fd);
     }
@@ -336,6 +448,102 @@ struct llama_rows::impl {
         }
         for (auto & t : v) {
             t.join();
+        }
+    }
+
+    std::vector<int32_t> keys_of(const std::vector<int32_t> & slots) const {
+        std::vector<int32_t> v(slots.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            v[i] = key[slots[i]];
+        }
+        return v;
+    }
+
+    // sends the requests, opens the connection again when it was lost
+    void net_out() {
+        std::unique_lock<std::mutex> lock(mtx);
+        while (true) {
+            cv_todo.wait(lock, [&]() { return stop || broken || (todo_at < todo.size() && n_sent < NET_ROWS); });
+            if (stop) {
+                over = true;
+                shutdown(net->fd, SHUT_RDWR);
+                cv_sent.notify_all();
+                return;
+            }
+            if (broken) {
+                shutdown(net->fd, SHUT_RDWR);
+                cv_todo.wait(lock, [&]() { return !reading; });
+                LLAMA_LOG_WARN("%s: connection to %s:%s lost, %zu rows on their way\n", __func__, net->host.c_str(), net->port.c_str(), n_sent);
+                bool ok = false;
+                for (int i = 0; i < 240 && !ok && !stop; ++i) {
+                    lock.unlock();
+                    ok = net->open_fd();
+                    if (!ok) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    }
+                    lock.lock();
+                }
+                if (!ok) {
+                    failed = !stop;
+                    over   = true;
+                    cv_sent.notify_all();
+                    cv_done.notify_all();
+                    return;
+                }
+                broken = false;
+                for (const auto & v : sent) {
+                    broken = broken || !net->ask(keys_of(v));
+                }
+                cv_sent.notify_all();
+                continue;
+            }
+            const size_t n = std::min(NET_PART, todo.size() - todo_at);
+            sent.emplace_back(todo.begin() + todo_at, todo.begin() + todo_at + n);
+            todo_at += n;
+            n_sent  += n;
+            if (todo_at == todo.size()) {
+                todo.clear();
+                todo_at = 0;
+            }
+            const std::vector<int32_t> rows = keys_of(sent.back());
+            cv_sent.notify_all();
+            lock.unlock();
+            const bool ok = net->ask(rows);
+            lock.lock();
+            broken = broken || !ok;
+        }
+    }
+
+    void net_in() {
+        std::vector<uint8_t> buf(NET_PART*row);
+        std::unique_lock<std::mutex> lock(mtx);
+        while (true) {
+            cv_sent.wait(lock, [&]() { return over || (!sent.empty() && !broken); });
+            if (over) {
+                return;
+            }
+            const std::vector<int32_t> slots = sent.front();
+            reading = true;
+            lock.unlock();
+            const bool ok = rows_net::recv_all(net->fd, buf.data(), slots.size()*row);
+            if (ok) {
+                for (size_t i = 0; i < slots.size(); ++i) {
+                    memcpy(mem + (size_t) slots[i]*row, buf.data() + i*row, row);
+                    state[slots[i]].store(READY, std::memory_order_release);
+                }
+            }
+            lock.lock();
+            reading = false;
+            if (ok) {
+                sent.pop_front();
+                n_sent -= slots.size();
+                if (waiting) {
+                    cv_done.notify_all();
+                }
+            } else {
+                broken = true;
+            }
+            cv_todo.notify_one();
         }
     }
 
