@@ -144,6 +144,7 @@ static struct {
     std::vector<int32_t> vis[HEADS_SRC];
     ggml_heads_batch b = {};
     int64_t    valid[HEADS_SRC] = {}; // rows in the copies
+    char *     stage = nullptr;       // host memory for hd_refill()
     size_t     stride = 0, nb = 0;    // of a list; bytes of the blocks of a token
 } H;
 
@@ -332,22 +333,26 @@ static void hd_take_lists(hd_card & c, const int k, cudaStream_t s) {
     }
 }
 
+static void hd_fetch(const char * src, char * dst, const size_t n, cudaStream_t s) {
+    tier_fetch<<<std::min<size_t>(120, (n + 16383)/16384), 256, 0, s>>>(src, dst, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // rows that the copies lack after a restored state; rare, waits
 static void hd_refill(hd_card & h, const int src, const char * comp, const int64_t from, const int64_t to) {
-    CUDA_CHECK(cudaStreamSynchronize(h.ctx->stream()));
-    const int64_t cap = H.s.n_tokens;
-    char * stage = H.round[H.n_round % 2].rows;
-    for (int k = 0; k < HEADS_CARDS; k++) {
-        H.round[H.n_round % 2].x_got[k].sync();
+    constexpr int64_t cap = 4096;
+    if (H.stage == nullptr) {
+        H.stage = (char *) tier_host_alloc(cap*HD_ROW);
     }
+    CUDA_CHECK(cudaStreamSynchronize(h.ctx->stream()));
     for (int64_t i = from; i < to; i += cap) {
         const size_t n = (size_t) std::min(cap, to - i)*HD_ROW;
         ggml_cuda_set_device(h.device);
-        tier_to_host(stage, comp + i*HD_ROW, n, h.down);
+        tier_to_host(H.stage, comp + i*HD_ROW, n, h.down);
         CUDA_CHECK(cudaStreamSynchronize(h.down));
         for (hd_card & c : H.card) {
             ggml_cuda_set_device(c.device);
-            CUDA_CHECK(cudaMemcpyAsync(c.rows[src] + i*HD_ROW, stage, n, cudaMemcpyHostToDevice, c.down));
+            hd_fetch(H.stage, c.rows[src] + i*HD_ROW, n, c.down);
         }
         for (hd_card & c : H.card) {
             ggml_cuda_set_device(c.device);
@@ -355,11 +360,6 @@ static void hd_refill(hd_card & h, const int src, const char * comp, const int64
         }
     }
     ggml_cuda_set_device(h.device);
-}
-
-static void hd_fetch(const char * src, char * dst, const size_t n, cudaStream_t s) {
-    tier_fetch<<<std::min<size_t>(120, (n + 16383)/16384), 256, 0, s>>>(src, dst, n);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 static void hd_choose(hd_card & c, const ggml_heads_layer & L, const int il, const int t0, const int t1, cudaStream_t s) {
@@ -650,6 +650,10 @@ static void heads_free() {
         ggml_cuda_set_device(c.device);
         CUDA_CHECK(cudaStreamSynchronize(c.down));
         CUDA_CHECK(cudaFree(c.base)); // waits for the kernels
+    }
+    if (H.stage) {
+        CUDA_CHECK(cudaFreeHost(H.stage));
+        H.stage = nullptr;
     }
     H.s.n_cards = 0;
 }
