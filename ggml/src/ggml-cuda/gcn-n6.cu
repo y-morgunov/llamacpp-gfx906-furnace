@@ -574,7 +574,7 @@ N6_FN void n6_head(const n6_ka a_, const n6_la Y_, const n6_lds L_, const int h_
     const int cell = *(const VM_C int32_t *) a->cell;
     // place i of the vectors: channel of the lane with the keys lane*2 and lane*2 + 1, or the value lane; three groups for as many waves
     auto chan = [&](const int i) MOE_INL { return i < 8 ? (i >> 1)*(GDP_H*GDP_D) + (i & 1) : GDP_H*(GDP_D*4 + GDP_V*(i - 8)); };
-    const n6_lds Z = O + T*256, M = Z + T*N*256; // mixed values [T][N][64], window [N][3][64]
+    const n6_lds Z = O + T*256, M = Z + T*N*256; // mixed values [T][N][64], raw values from three tokens back [N][3 + T][64]
 #pragma unroll 1
     for (int j = w; j < 3*T; j += 8) {
         const int t1 = j/3, g = j%3, i0 = 4*g, vo = g < 2 ? h*GDP_D + lane*2 : h*GDP_V + lane;
@@ -612,24 +612,31 @@ N6_FN void n6_head(const n6_ka a_, const n6_la Y_, const n6_lds L_, const int h_
 #pragma unroll
         for (int i = 0; i < 4; i++) {
             if (i0 + i < N) {
-                const n6_lds m = M + (i0 + i)*768 + lane*4;
+                const n6_lds m = M + ((i0 + i)*(3 + T) + t1)*256 + lane*4;
                 n6_at<float>(Z + (t1*N + i0 + i)*256 + lane*4) = n6_silu(fmaf(c[i][3], y[i], fmaf(c[i][2], x[i][2], fmaf(c[i][1], x[i][1], c[i][0]*x[i][0]))));
-                if (t1 == T - 1) {
-                    n6_at<float>(m) = x[i][1]; n6_at<float>(m + 256) = x[i][2]; n6_at<float>(m + 512) = y[i];
+#pragma unroll
+                for (int q = 0; q < 3; q++) {
+                    n6_at<float>(m + q*256) = x[i][q];
                 }
+                n6_at<float>(m + 768) = y[i];
             }
         }
     }
     __syncthreads();
-    if (w >= 5) { // the window of the next token
-        const int g = w - 5, vo = g < 2 ? h*GDP_D + lane*2 : h*GDP_V + lane;
-        const auto Rr = vm_rsrc(Y->r + (uint64_t) a->head*(3*GDP_C*4), 3*GDP_C*4);
+#pragma unroll 1
+    for (int j = 7 - w; j < 3*T; j += 8) { // the windows after the last tokens
+        const int back = j/3, g = j%3;
+        if (back > a->keep) {
+            break;
+        }
+        const int vo = g < 2 ? h*GDP_D + lane*2 : h*GDP_V + lane;
+        const auto Rr = vm_rsrc(Y->r + (uint64_t) (a->head + back*a->size)*(3*GDP_C*4), 3*GDP_C*4);
 #pragma unroll
         for (int i = 0; i < 4; i++) {
             if (4*g + i < N) {
 #pragma unroll
                 for (int q = 0; q < 3; q++) {
-                    __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(n6_at<float>(M + ((4*g + i)*3 + q)*256 + lane*4)), Rr, vo*12, chan(4*g + i)*12 + q*4, 0);
+                    __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(n6_at<float>(M + ((4*g + i)*(3 + T) + T - back + q)*256 + lane*4)), Rr, vo*12, chan(4*g + i)*12 + q*4, 0);
                 }
             }
         }
@@ -722,12 +729,13 @@ N6_FN void n6_head(const n6_ka a_, const n6_la Y_, const n6_lds L_, const int h_
         if (part == 0) {
             n6_at<float>(O + t*256 + col*4) = o*0.0883883476f;
         }
-    }
-    {
-        const n6_gp s = (n6_gp) Y->s + (size_t) a->head*(GDP_H*GDP_V*GDP_D*4) + so;
+        const int back = T - 1 - t;
+        if (back <= a->keep) {
+            const n6_gp s = (n6_gp) Y->s + (size_t) (a->head + back*a->size)*(GDP_H*GDP_V*GDP_D*4) + so;
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            n6_st<moe_i2>(s + i*64, (moe_i2) { __float_as_int(S[2*i]), __float_as_int(S[2*i + 1]) });
+            for (int i = 0; i < 8; i++) {
+                n6_st<moe_i2>(s + i*64, (moe_i2) { __float_as_int(S[2*i]), __float_as_int(S[2*i + 1]) });
+            }
         }
     }
     __syncthreads();
@@ -1022,7 +1030,7 @@ void ggml_cuda_n6_run(const ggml_cuda_n6_args & a, cudaStream_t stream) {
 
 // args: streams [3072, 3, T] or the embeddings [3072, T], the state to read (I32), a weight of the first layer (for the device), the output
 // of the attention of the first layer or nullptr
-// params: pointer to n*N6_TN + 2 tensors, n, state to write, eps, g_min, scale of the experts, flags: embeddings
+// params: pointer to n*N6_TN + 2 tensors, n, state to write, eps, g_min, scale of the experts, flags: embeddings (1 bit), older snapshots (2 bits), states in a snapshot
 // result: streams [3072, 3, T], then the input of the next block [3072, T] if the last two tensors, its read weights and norm, are given
 enum : int { // tensors of a layer
     N6_T_RA, N6_T_RM, N6_T_RF, N6_T_MA, N6_T_WA, N6_T_MF, N6_T_WF, N6_T_NA, N6_T_NM, N6_T_NF, N6_T_Q, N6_T_K, N6_T_V, N6_T_BETA, N6_T_ALPHA, N6_T_GATE,
@@ -1205,6 +1213,8 @@ void ggml_cuda_n6(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     memcpy(&a.g_min, p + 5, sizeof(float));
     memcpy(&a.scale, p + 6, sizeof(float));
     a.embd = p[7] & 1;
+    a.keep = p[7] >> 1 & 3;
+    a.size = p[7] >> 3;
     a.in   = (const float *) dst->src[0]->data;
     a.cell = (const int32_t *) dst->src[1]->data;
     a.u    = dst->src[3] ? (const float *) dst->src[3]->data : nullptr;

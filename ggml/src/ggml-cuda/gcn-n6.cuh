@@ -37,6 +37,7 @@ struct ggml_cuda_n6_args {
     float           ry[3];
     float           eps, g_min, scale; // of the norms, least log of the decay, of the expert weights
     int32_t         n, T, head, embd;  // head: state to write
+    int32_t         size, keep;        // the state before the last k tokens goes to head + k*size, k <= keep
 };
 
 #if defined(GGML_USE_HIP)

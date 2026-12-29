@@ -311,7 +311,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk_tokens(llm_graph_input_m
         p[2] = il - first;
         p[3] = (int32_t) rs->get_head();
         memcpy(p + 4, f, sizeof(f));
-        p[7] = streams == x;
+        p[7] = (streams == x) | std::min<int32_t>(cparams.n_rs_seq, 3) << 1 | (int32_t) rs->get_size() << 3;
         const auto dev = first < n_layer ? model.dev_layer(first) : model.dev_output();
         ok = ok && ggml_backend_dev_supports_op(dev, all);
         cb(all, "n6", il > first ? first : il - 1);
@@ -606,15 +606,29 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), build_lora_mm(l.wv, x), l.ssm_conv1d,
             build_lora_mm(l.ssm_beta, x), build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b, l.ssm_a,
             build_rs(inp, convs, n_r, s), build_rs(inp, states, n_s, s) };
-        auto * all = ggml_custom_4d(ctx0, GGML_TYPE_F32, v*h*t + n_r + n_s, 1, 1, 1, args, 9, nullptr, 1, const_cast<char *>("ggml_internal_gdp"));
-        all->src[9] = args[9]; // ggml_custom_4d takes nine at most
         const float g_min = hparams.ssm_decay_min;
-        memcpy(&all->op_params[GGML_INTERNAL_OP_PARAMS], &g_min, sizeof(g_min));
-        cb(all, "gdp", il);
-        const size_t es = ggml_element_size(all);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, all, n_r, v*h*t*es), ggml_view_1d(ctx0, convs, n_r, head*convs->nb[1])));
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_1d(ctx0, all, n_s, (v*h*t + n_r)*es), ggml_view_1d(ctx0, states, n_s, head*states->nb[1])));
-        auto * out = ggml_view_2d(ctx0, all, v*h, t, v*h*es, 0);
+        // a ubatch that can be rolled back goes token by token, every state is kept
+        const int64_t step = t <= (int64_t) cparams.n_rs_seq + 1 ? 1 : t;
+        ggml_tensor * out = nullptr;
+        for (int64_t i = 0; i < t; i += step) {
+            ggml_tensor * cur[10];
+            for (int j = 0; j < 10; j++) {
+                const bool per_token = j < 3 || j == 4 || j == 5;
+                cur[j] = per_token && step < t ? ggml_view_2d(ctx0, args[j], args[j]->ne[0], step, args[j]->nb[1], i*args[j]->nb[1]) : args[j];
+            }
+            auto * all = ggml_custom_4d(ctx0, GGML_TYPE_F32, v*h*step + n_r + n_s, 1, 1, 1, cur, 9, nullptr, 1, const_cast<char *>("ggml_internal_gdp"));
+            all->src[9] = cur[9]; // ggml_custom_4d takes nine at most
+            memcpy(&all->op_params[GGML_INTERNAL_OP_PARAMS], &g_min, sizeof(g_min));
+            cb(all, "gdp", il);
+            const size_t es = ggml_element_size(all);
+            args[8] = ggml_view_1d(ctx0, all, n_r, v*h*step*es);
+            args[9] = ggml_view_1d(ctx0, all, n_s, (v*h*step + n_r)*es);
+            const int64_t row = head + (t - step - i)*inp->mctx->get_size();
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, args[8], ggml_view_1d(ctx0, convs, n_r, row*convs->nb[1])));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, args[9], ggml_view_1d(ctx0, states, n_s, row*states->nb[1])));
+            auto * part = ggml_view_2d(ctx0, all, v*h, step, v*h*es, 0);
+            out = out ? ggml_concat(ctx0, out, part, 1) : part;
+        }
         out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
         out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
         out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);

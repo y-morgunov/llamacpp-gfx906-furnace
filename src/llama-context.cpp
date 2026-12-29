@@ -192,6 +192,9 @@ llama_context::llama_context(
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
     }
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.n_seq_max > 1) {
+        cparams.n_rs_seq = 0; // only the graphs of a single sequence keep the older states
+    }
 
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
