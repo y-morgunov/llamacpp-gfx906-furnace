@@ -2249,7 +2249,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
                 if (changed >= 0) {
                     const int n = sched->graph.n_nodes, i = changed < n ? changed : changed - n;
                     const struct ggml_tensor * t = changed < n ? sched->graph.nodes[i] : sched->graph.leafs[i];
-                    GGML_LOG_INFO("%s: %s %d %s: backend %d -> %d\n", __func__, changed < n ? "node" : "leaf", i, t->name,
+                    GGML_LOG_INFO("%s: %s %d %s, %s of %s: backend %d -> %d\n", __func__, changed < n ? "node" : "leaf", i, t->name,
+                            ggml_op_name(t->op), t->src[0] ? t->src[0]->name : "-",
                             (changed < n ? sched->prev_node_backend_ids : sched->prev_leaf_backend_ids)[i], (changed < n ? sched->node_backend_ids : sched->leaf_backend_ids)[i]);
                 }
             }

@@ -349,7 +349,9 @@ private:
     void sched_sync_family();
 
     // see llama_context::sched_restore_worst_case() in llama-context.cpp
-    void sched_restore_worst_case();
+    void sched_restore_worst_case(uint32_t n_seqs);
+    // sequences in the plan for a batch that has n of them
+    uint32_t plan_seqs(uint32_t n) const;
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
