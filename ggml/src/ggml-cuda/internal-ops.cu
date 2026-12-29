@@ -1,5 +1,6 @@
 #include "internal-ops.cuh"
 #include "mtp-shortlist.cuh"
+#include "gcn-gdn.cuh"
 #include "gcn-gdp.cuh"
 #include "gcn-tka.cuh"
 #include "gcn-n6.cuh"
@@ -714,6 +715,65 @@ static void ggml_cuda_internal_gdp(ggml_backend_cuda_context & ctx, ggml_tensor 
 #endif
 }
 
+// q, k and v of the tokens before the convolution, its weights, its inputs before the batch, logs of the decay, betas, state,
+// and with a replay the k, v, (g, b) of the pending tokens and the number of those to run first
+// result: read-out [128*32, T], then the conv inputs and the state after the batch
+static bool ggml_cuda_internal_gdn_supported(const ggml_tensor * op) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * const * s = op->src;
+    const int64_t T = s[0]->ne[1];
+    for (int i = 0; i < 9; i++) {
+        if (i < 6 ? s[i] == nullptr : (s[i] == nullptr) != (s[6] == nullptr)) {
+            return false;
+        }
+        if (s[i] && (s[i]->type != GGML_TYPE_F32 || (i > 0 && !ggml_is_contiguous(s[i])))) {
+            return false;
+        }
+    }
+    if (s[6]) {
+        const int64_t P = s[6]->ne[2];
+        if (!s[9] || s[9]->type != GGML_TYPE_I32 || ggml_nelements(s[6]) != P*GDN_HK*GDN_D || ggml_nelements(s[7]) != P*GDN_HV*GDN_D ||
+                ggml_nelements(s[8]) != 2*P*GDN_HV) {
+            return false;
+        }
+    }
+    return ggml_cuda_info().devices[0].warp_size == 64 && T >= 4 && ggml_nelements(s[0]) == T*GDN_C && s[0]->ne[0] == GDN_C &&
+        ggml_nelements(s[1]) == 4*GDN_C && ggml_nelements(s[2]) == 3*GDN_C && (s[2]->ne[0] == 3 || s[2]->ne[0] == GDN_C) &&
+        ggml_nelements(s[3]) == T*GDN_HV && ggml_nelements(s[4]) == T*GDN_HV && ggml_nelements(s[5]) == GDN_HV*GDN_D*GDN_D &&
+        op->type == GGML_TYPE_F32 && ggml_nelements(op) == T*GDN_HV*GDN_D + 3*GDN_C + GDN_HV*GDN_D*GDN_D;
+#else
+    GGML_UNUSED(op);
+    return false;
+#endif
+}
+
+static void ggml_cuda_internal_gdn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    ggml_cuda_gdn_args a = {};
+    const float ** in[9] = { &a.x, &a.w, &a.r, &a.g, &a.b, &a.s, &a.pk, &a.pv, &a.pgb };
+    for (int i = 0; i < 9; i++) {
+        *in[i] = dst->src[i] ? (const float *) dst->src[i]->data : nullptr;
+    }
+    const bool columns = dst->src[2]->ne[0] == 3; // [3, channels] or [channels, 3]
+    a.n_rep = dst->src[9] ? (const int *) dst->src[9]->data : nullptr;
+    a.P     = dst->src[6] ? (int32_t) dst->src[6]->ne[2] : 0;
+    a.sx    = (int32_t) (dst->src[0]->nb[1]/sizeof(float));
+    a.rc    = columns ? 3 : 1;
+    a.rt    = columns ? 1 : GDN_C;
+    a.T     = (int32_t) dst->src[0]->ne[1];
+    a.y     = (float *) dst->data;
+    a.r_out = a.y + (int64_t) a.T*GDN_HV*GDN_D;
+    a.s_out = a.r_out + 3*GDN_C;
+    memcpy(&a.eps, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(float));
+    ggml_cuda_pool_alloc<char> mem(ctx.pool(), ggml_cuda_gdn_plan(a, nullptr));
+    ggml_cuda_gdn_plan(a, mem.get());
+    ggml_cuda_gdn_run(a, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(ctx, dst);
+#endif
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -727,6 +787,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
 #endif
+    { "ggml_internal_gdn",          ggml_cuda_internal_gdn_supported,          ggml_cuda_internal_gdn          },
     { "ggml_internal_gdp",          ggml_cuda_internal_gdp_supported,          ggml_cuda_internal_gdp          },
 #if defined(GGML_USE_HIP)
     { "ggml_internal_tka",          ggml_cuda_tka_supported,                   ggml_cuda_tka                   },

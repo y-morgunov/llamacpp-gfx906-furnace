@@ -10545,6 +10545,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, cat->src[1], cgraph->nodes[i]);
             }
 
+            // the n-gram convolution writes its output while it reads the input
+            if (cgraph->nodes[i]->op == GGML_OP_IM2COL) {
+                ggml_cuda_ple_conv m;
+                if (ggml_cuda_match_ple_conv(cgraph, i, m)) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(m.x), m.dst);
+                    i += m.n_nodes - 1;
+                    continue;
+                }
+            }
+
             // keep the view an elided CONT reads alive until the RMS_NORM+MUL output is written
             if (ggml_cuda_match_cont_rms_norm_mul(cgraph, i)) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 2]);

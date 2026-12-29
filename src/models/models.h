@@ -3071,6 +3071,12 @@ struct llama_model_qwen4exp : public llama_model_base {
                       ggml_tensor ** parts);
 
         ggml_tensor * build_qsa_sel_part(llm_graph_input_kpool * inp_kpool, ggml_tensor * q, ggml_tensor * pooled, int64_t t0, int64_t nt, int il);
+        ggml_tensor * build_gdn_fused(
+                 llm_graph_input_rs * inp,
+                        ggml_tensor * qkv,
+                        ggml_tensor * gate,
+                        ggml_tensor * beta,
+                                int   il);
 
 
         ggml_tensor * build_layer_attn_linear(
