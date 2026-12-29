@@ -79,6 +79,9 @@ struct llama_model_loader {
     bool use_mmap = false;
     bool drop_read_pages = false; // set by read_instead_of_map()
     bool prefetched_lazy = false;
+
+    std::map<std::string, ggml_type> converted; // LLAMA_LOAD_Q8: loaded as Q8_0, the type in the file
+    size_t file_bytes(const ggml_tensor * tensor) const;
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;

@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include "ggml-cuda/gcn-cards.cuh"
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/qsa-mask.cuh"
@@ -4500,6 +4501,10 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (ggml_cuda_tier_copy((char *) tensor->data + offset, data, size, cuda_ctx->stream())) {
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -4711,6 +4716,17 @@ static bool ggml_cuda_copy_piped(ggml_backend_cuda_context * ctx_src, ggml_backe
     constexpr int NP = ggml_backend_cuda_context::piped_copy::N_PARTS;
     if (!ggml_cuda_copy_stream(ctx_src, ctx_src->copy_out) || !ggml_cuda_copy_stream(ctx_dst, ctx_dst->copy_in)) {
         return false;
+    }
+    if (ggml_cuda_tier_link(ctx_src->device, ctx_dst->device, src_ptr, dst_ptr, nbytes, ctx_src->stream(), ctx_dst->copy_in)) {
+        ggml_cuda_set_device(ctx_dst->device);
+        static cudaEvent_t here[GGML_CUDA_MAX_DEVICES] = {};
+        cudaEvent_t & ev = here[ctx_dst->device];
+        if (ev == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(ev, ctx_dst->copy_in));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), ev, 0));
+        return true;
     }
     constexpr size_t max_snap = (size_t) 40 << 20;
     const bool direct = nbytes > max_snap; // no room for snapshots of large batches, and their kernels take far longer than the copy

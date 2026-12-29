@@ -28,12 +28,16 @@ struct ggml_moe_tier_layer {
     int8_t          node[MOE_TIER_EXPERTS];  // of host
     int8_t          card[MOE_TIER_EXPERTS];  // -1: not on a card
     size_t          at[MOE_TIER_EXPERTS];    // where it is there
+    size_t          shared[MOE_TIER_CARDS];  // the shared expert: every card has a part of its hidden units; 0: not here
+    float           shared_limit;
 };
 
 struct ggml_moe_tier_iface {
     bool   (*init)(ggml_moe_tier_setup * s);
     void   (*put)(int card, size_t at, const void * data, size_t size); // from pinned memory, waits
     void   (*layer)(int il, const ggml_moe_tier_layer * l);
+    size_t (*shared_size)();                                            // on a card
+    void   (*shared_put)(int card, size_t at, const void * gate, const void * up, const void * down); // whole matrices in Q8_0
     void   (*ready)();                                                  // all layers are known
     void   (*more)(int n);                                              // large batches after the current one
     void   (*counts)(int64_t * hit, int64_t * miss, int64_t * sent);    // uses of experts in small batches, experts sent

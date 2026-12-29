@@ -627,7 +627,8 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             ((!model.has_tensor_overrides() && cparams.moe_cache_size == 0) || // not supported by the MoE cache,
-             getenv("LLAMA_MOE_CACHE_PIPELINE") != nullptr);                    // but for repacked experts, which large batches read without the host
+             (llama_moe_tier::wanted() && llama_heads::wanted()) ||            // but for tensors of our own operations
+             getenv("LLAMA_MOE_CACHE_PIPELINE") != nullptr);                    // and for repacked experts, which large batches read without the host
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {

@@ -1,5 +1,7 @@
 #include "llama-model-loader.h"
 
+#include "llama-tensor-as.h"
+
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -1459,7 +1461,25 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
 
-    ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+    ggml_backend_buffer_type_t buft = nullptr;
+    static const char * to_q8 = getenv("LLAMA_LOAD_Q8"); // names of the matrices, a regular expression
+    if (to_q8 && !is_lazy && cur->type != GGML_TYPE_Q8_0 && ggml_is_matrix(cur) && cur->ne[1] > 1 && cur->ne[0] % 32 == 0 && std::regex_search(tn.str(), std::regex(to_q8))) {
+        ggml_tensor q = t_meta;
+        q.type  = GGML_TYPE_Q8_0;
+        q.nb[0] = ggml_type_size(q.type);
+        q.nb[1] = ggml_row_size(q.type, q.ne[0]);
+        q.nb[2] = q.nb[3] = q.nb[1]*q.ne[1];
+        buft = buft_for_tensor(&q);
+        if (buft && !ggml_backend_buft_is_host(buft)) {
+            t_meta = q;
+            converted[tn.str()] = cur->type;
+        } else {
+            buft = nullptr;
+        }
+    }
+    if (buft == nullptr) {
+        buft = buft_for_tensor(&t_meta);
+    }
     if (buft == nullptr) {
         return nullptr;
     }
@@ -1586,6 +1606,12 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
     return res;
 }
 
+// of the data in the file
+size_t llama_model_loader::file_bytes(const ggml_tensor * tensor) const {
+    const auto it = converted.find(ggml_get_name(tensor));
+    return it == converted.end() ? ggml_nbytes(tensor) : ggml_row_size(it->second, tensor->ne[0])*tensor->ne[1];
+}
+
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
     GGML_ASSERT(idx < mappings.size());
 
@@ -1601,7 +1627,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             continue;
         }
         own.insert(weight);
-        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+        own_ranges.push_back({ weight->offs, weight->offs + file_bytes(tensor) });
     }
 
     for (const auto & it : ctx_map) {
@@ -1614,7 +1640,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             if (!weight || weight->idx != idx || own.count(weight)) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->offs, weight->offs + file_bytes(tensor) });
         }
     }
 
@@ -1937,6 +1963,22 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        const auto conv = converted.find(ggml_get_name(cur));
+        if (conv != converted.end()) {
+            const size_t n_file = file_bytes(cur);
+            std::vector<uint8_t> raw, buf;
+            const void * data = use_mmap ? (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs : nullptr;
+            if (data == nullptr) {
+                raw.resize(n_file);
+                files.at(weight->idx)->seek(weight->offs, SEEK_SET);
+                files.at(weight->idx)->read_raw(raw.data(), n_file);
+                data = raw.data();
+            }
+            ggml_backend_tensor_set(cur, llama_tensor_as(cur->type, conv->second, data, cur->ne[0], cur->ne[1], buf), 0, n_size);
+            size_done += n_file;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

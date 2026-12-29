@@ -1,4 +1,5 @@
 #include "llama-heads.h"
+#include "llama-moe-tier.h"
 #include "llama-rows.h"
 #include "models.h"
 #include "llama-impl.h"
@@ -575,7 +576,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, state_score, ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
         }
 
-        if (rd == il && hparams.dsv41_kv_src[il] != il && comp_row_of[hparams.dsv41_kv_src[il]]) {
+        if (!use_heads && rd == il && hparams.dsv41_kv_src[il] != il && comp_row_of[hparams.dsv41_kv_src[il]]) {
             // first consumer on this device: append the source's new rows to the local mirror
             ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[hparams.dsv41_kv_src[il]], ci.state_write_idxs, il));
         }
@@ -985,14 +986,17 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                 il, logits);
         cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
+        const bool has_shexp = moe_tier && moe_tier->has_shared(il); // moe_out has it
+        ggml_tensor * ffn_shexp = has_shexp ? nullptr : build_ffn(cur,
                 layer.ffn_up_shexp, nullptr, nullptr,
                 layer.ffn_gate_shexp, nullptr, nullptr,
                 layer.ffn_down_shexp, nullptr, nullptr,
                 nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        if (ffn_shexp) {
+            cb(ffn_shexp, "ffn_shexp", il);
+        }
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        cur = ffn_shexp ? ggml_add(ctx0, moe_out, ffn_shexp) : moe_out;
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, ffn_mix.post, ffn_mix.comb, il);

@@ -240,7 +240,7 @@ static bool heads_init(ggml_heads_setup * s) {
             sinks.insert(sinks.end(), l.sinks + k*HD_NH, l.sinks + (k + 1)*HD_NH);
         }
         CUDA_CHECK(cudaMemcpy(c.sinks, sinks.data(), sinks.size()*4, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&c.down, cudaStreamNonBlocking));
+        c.down = tier_link_stream();
     }
     for (hd_round & r : H.round) {
         r.xq   = (char *) tier_host_alloc(ggml_cuda_gq_x_size(HD_Q, T) + 4096);
@@ -343,7 +343,7 @@ static void hd_refill(hd_card & h, const int src, const char * comp, const int64
     for (int64_t i = from; i < to; i += cap) {
         const size_t n = (size_t) std::min(cap, to - i)*HD_ROW;
         ggml_cuda_set_device(h.device);
-        CUDA_CHECK(cudaMemcpyAsync(stage, comp + i*HD_ROW, n, cudaMemcpyDeviceToHost, h.down));
+        tier_to_host(stage, comp + i*HD_ROW, n, h.down);
         CUDA_CHECK(cudaStreamSynchronize(h.down));
         for (hd_card & c : H.card) {
             ggml_cuda_set_device(c.device);
@@ -432,7 +432,7 @@ static void hd_heads(hd_card & c, const ggml_heads_layer & L, const int k, const
         c.mark.record(s);
         c.mark.wait(c.down);
         for (int g = 0; g < 2; g++) {
-            CUDA_CHECK(cudaMemcpyAsync(r.xg[k][g] + at, c.xg[g] + at, size, cudaMemcpyDeviceToHost, c.down));
+            tier_to_host(r.xg[k][g] + at, c.xg[g] + at, size, c.down);
         }
     }
     r.xg_sent[k].record(c.down);
@@ -473,14 +473,14 @@ static void heads_run(const int kh, const int il, const float * qr, const int64_
         r.x_got[k].wait(h.down);
     }
     const size_t size_x = (size_t) ((T + 7)/8)*(HD_Q/64)*HD_XS;
-    CUDA_CHECK(cudaMemcpyAsync(r.xq,  h.xq,  size_x, cudaMemcpyDeviceToHost, h.down));
-    CUDA_CHECK(cudaMemcpyAsync(r.win, h.win, (size_t) (T + HD_BEFORE)*1024, cudaMemcpyDeviceToHost, h.down));
+    tier_to_host(r.xq,  h.xq,  size_x, h.down);
+    tier_to_host(r.win, h.win, (size_t) (T + HD_BEFORE)*1024, h.down);
     if (choose) {
-        CUDA_CHECK(cudaMemcpyAsync(r.iw, h.iw, (size_t) T*128, cudaMemcpyDeviceToHost, h.down));
-        CUDA_CHECK(cudaMemcpyAsync(r.xi, h.xi, ggml_cuda_di_x_size(T), cudaMemcpyDeviceToHost, h.down));
+        tier_to_host(r.iw, h.iw, (size_t) T*128, h.down);
+        tier_to_host(r.xi, h.xi, ggml_cuda_di_x_size(T), h.down);
     }
     if (n_new > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(r.rows, comp + first*HD_ROW, n_new*HD_ROW, cudaMemcpyDeviceToHost, h.down));
+        tier_to_host(r.rows, comp + first*HD_ROW, n_new*HD_ROW, h.down);
     }
     r.x_sent[kh].record(h.down);
     h.x_free.record(h.down);
@@ -519,7 +519,7 @@ static void heads_run(const int kh, const int il, const float * qr, const int64_
                 for (int j = 0; j < HEADS_CARDS; j++) {
                     r.top_got[j].wait(c.down);
                 }
-                CUDA_CHECK(cudaMemcpyAsync(r.top[k], c.top + (size_t) t0*DA_TOP, (size_t) (t1 - t0)*DA_TOP*4, cudaMemcpyDeviceToHost, c.down));
+                tier_to_host(r.top[k], c.top + (size_t) t0*DA_TOP, (size_t) (t1 - t0)*DA_TOP*4, c.down);
             }
             r.top_sent[k].record(c.down);
             c.top_free.record(c.down);
@@ -574,7 +574,7 @@ static void heads_run(const int kh, const int il, const float * qr, const int64_
             for (int j = 0; j < HEADS_CARDS; j++) {
                 r.half_got[j].wait(c.down);
             }
-            CUDA_CHECK(cudaMemcpyAsync(r.half[k], c.half, (size_t) T*HD_ROWS*2, cudaMemcpyDeviceToHost, c.down));
+            tier_to_host(r.half[k], c.half, (size_t) T*HD_ROWS*2, c.down);
             r.half_sent[k].record(c.down);
             c.half_free.record(c.down);
         }

@@ -1,5 +1,7 @@
 #include "llama-heads.h"
 
+#include "llama-tensor-as.h"
+
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -34,42 +36,6 @@ struct llama_heads::impl {
         if (f != nullptr) {
             f->free();
         }
-    }
-
-    // a matrix as Q8_0 or F32
-    static const void * as(ggml_type type, const ggml_tensor * t, std::vector<uint8_t> & buf) {
-        if (t->type == type) {
-            return t->data;
-        }
-        const int64_t K = t->ne[0], R = ggml_nrows(t);
-        const size_t  row = ggml_row_size(type, K), src = ggml_row_size(t->type, K);
-        buf.resize(row*R);
-        std::atomic<int64_t> next{0};
-        std::vector<std::thread> v;
-        for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency()/2); ++i) {
-            v.emplace_back([&]() {
-                std::vector<float> x(K);
-                for (int64_t r0; (r0 = next.fetch_add(32)) < R; ) {
-                    for (int64_t r = r0; r < std::min(R, r0 + 32); ++r) {
-                        const char * p = (const char *) t->data + r*src;
-                        if (t->type == GGML_TYPE_F32) {
-                            memcpy(x.data(), p, K*sizeof(float));
-                        } else {
-                            ggml_get_type_traits(t->type)->to_float(p, x.data(), K);
-                        }
-                        if (type == GGML_TYPE_F32) {
-                            memcpy(buf.data() + r*row, x.data(), row);
-                        } else {
-                            ggml_quantize_chunk(type, x.data(), buf.data() + r*row, 0, 1, K, nullptr);
-                        }
-                    }
-                }
-            });
-        }
-        for (auto & h : v) {
-            h.join();
-        }
-        return buf.data();
     }
 
     impl(const llama_model & model, const llama_cparams & cparams, const std::vector<ggml_backend_t> & be) : backends(be) {
@@ -160,13 +126,13 @@ struct llama_heads::impl {
                 const void * data;
                 const ggml_type type = i == HEADS_I_B ? GGML_TYPE_F32 : GGML_TYPE_Q8_0;
                 if (ggml_backend_buffer_is_host(w[i]->buffer)) {
-                    data = as(type, w[i], buf);
+                    data = llama_tensor_as(type, w[i]->type, w[i]->data, w[i]->ne[0], ggml_nrows(w[i]), buf);
                 } else if (!ggml_is_quantized(w[i]->type)) { // small ones may be on a card
                     ggml_tensor t = *w[i];
                     own.resize(ggml_nbytes(w[i]));
                     ggml_backend_tensor_get(w[i], own.data(), 0, own.size());
                     t.data = own.data();
-                    data = as(type, &t, buf);
+                    data = llama_tensor_as(type, t.type, t.data, t.ne[0], ggml_nrows(&t), buf);
                 } else {
                     throw std::runtime_error(format("LLAMA_HEADS: %s has to be in host memory", w[i]->name));
                 }

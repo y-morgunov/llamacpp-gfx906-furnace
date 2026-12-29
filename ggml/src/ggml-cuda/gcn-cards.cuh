@@ -23,6 +23,50 @@ static __global__ void __launch_bounds__(256) tier_fetch(const char * __restrict
 #endif
 }
 
+// a card to host memory. The DMA engines have one queue for both directions, a copy would wait for gigabytes on their way to the card
+static __global__ void __launch_bounds__(256) tier_send(const char * __restrict__ src, char * __restrict__ dst, const size_t n) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const uint32_t lane = threadIdx.x & 63, w = __builtin_amdgcn_readfirstlane(blockIdx.x*4 + (threadIdx.x >> 6)), N = (n + 4095)/4096;
+    const size_t last = (n + 15)/16 - 1;
+    const tier_i4 * a = (const tier_i4 *) src;
+    tier_i4 * b = (tier_i4 *) dst;
+    for (uint32_t c = w; c < N; c += gridDim.x*4) {
+        size_t  i[4];
+        tier_i4 x[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            i[j] = min((size_t) c*256 + j*64 + lane, last);
+            x[j] = a[i[j]];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            b[i[j]] = x[j];
+        }
+    }
+#else
+    GGML_UNUSED(src); GGML_UNUSED(dst); GGML_UNUSED(n);
+    NO_DEVICE_CODE;
+#endif
+}
+static inline void tier_to_host(char * dst, const void * src, const size_t n, cudaStream_t s) {
+    tier_send<<<16, 256, 0, s>>>((const char *) src, dst, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+// a queue for tier_send: four units fill the link, the others stay with the kernels
+static inline cudaStream_t tier_link_stream() {
+    cudaStream_t s = nullptr;
+#if defined(GGML_USE_HIP)
+    const uint32_t mask[2] = { 0xF, 0 };
+    CUDA_CHECK(hipExtStreamCreateWithCUMask(&s, 2, mask));
+#endif
+    return s;
+}
+
+// between pinned memory and a card in a stream, while gigabytes of experts wait for the DMA engine. false: not for this copy
+bool ggml_cuda_tier_copy(void * dst, const void * src, size_t n, cudaStream_t s);
+// from card to card through a small ring in host memory
+bool ggml_cuda_tier_link(int from, int to, const void * src, void * dst, size_t n, cudaStream_t out, cudaStream_t in);
+
 struct tier_event {
     cudaEvent_t e = nullptr;
     bool        set = false;

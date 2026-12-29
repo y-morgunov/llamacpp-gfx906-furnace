@@ -25,6 +25,9 @@ public:
     ggml_tensor * build(const llm_graph_context & g, int il, ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * weights) const;
 
     // tokens of the prompt after this batch
+    // the result has the output of the shared expert too
+    bool has_shared(int il) const;
+
     void more(int64_t n_tokens) const;
 
 private:

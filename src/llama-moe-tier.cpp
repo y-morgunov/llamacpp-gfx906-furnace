@@ -1,5 +1,7 @@
 #include "llama-moe-tier.h"
 
+#include "llama-tensor-as.h"
+
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -37,6 +39,7 @@ struct llama_moe_tier::impl {
     const ggml_moe_tier_iface * f = nullptr;
     std::vector<ggml_backend_t> backends;
     std::vector<int>            home;   // by layer: card, -1: not here
+    std::vector<bool> shared; // by layer
     int                         min_blind = 0;
 
     // memory of the experts that are not on a card
@@ -197,6 +200,35 @@ struct llama_moe_tier::impl {
         std::stable_sort(items.begin(), items.end(), [](const item & a, const item & b) { return a.gain > b.gain; });
         std::vector<size_t> used(s.n_cards, 0);
         std::vector<std::vector<double>> load(layers.size(), std::vector<double>(s.n_cards, 0.0));
+        size_t n_shared = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const auto & l = model.layers[il];
+            const ggml_tensor * w[3] = { l.ffn_gate_shexp, l.ffn_up_shexp, l.ffn_down_shexp };
+            if (home[il] < 0 || s.n_cards != MOE_TIER_CARDS || std::any_of(w, w + 3, [](const ggml_tensor * t) { return t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer); }) ||
+                    w[0]->ne[1] != l.ffn_gate_exps->ne[1]) {
+                continue;
+            }
+            std::vector<uint8_t> buf[3];
+            const void * v[3];
+            for (int i = 0; i < 3; ++i) {
+                v[i] = llama_tensor_as(GGML_TYPE_Q8_0, w[i]->type, w[i]->data, w[i]->ne[0], w[i]->ne[1], buf[i]);
+            }
+            layers[il].shared_limit = model.hparams.swiglu_clamp_shexp[il];
+            for (int k = 0; k < s.n_cards; ++k) {
+                if (used[k] == 0) {
+                    used[k] = 4096; // 0 means none
+                }
+                layers[il].shared[k] = used[k];
+                f->shared_put(k, used[k], v[0], v[1], v[2]);
+                used[k] += GGML_PAD(f->shared_size(), 4096);
+            }
+            n_shared++;
+        }
+        shared.assign(layers.size(), false);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            shared[il] = layers[il].shared[0] != 0;
+        }
+        const size_t used_shared = std::accumulate(used.begin(), used.end(), (size_t) 0);
         double on_card = 0.0;
         size_t n_card = 0, rest = 0;
         for (const item & i : items) {
@@ -219,7 +251,7 @@ struct llama_moe_tier::impl {
             n_card++;
         }
         LLAMA_LOG_INFO("%s: %zu of %zu experts stay on the cards (%.1f GiB, %.1f%% of the uses), %.1f GiB in host memory\n", __func__,
-            n_card, items.size(), std::accumulate(used.begin(), used.end(), (size_t) 0)/1024.0/1024.0/1024.0,
+            n_card, items.size(), (std::accumulate(used.begin(), used.end(), (size_t) 0) - used_shared)/1024.0/1024.0/1024.0,
             100.0*on_card/std::count_if(home.begin(), home.end(), [](int h) { return h >= 0; }), rest/1024.0/1024.0/1024.0);
 
         // host memory: a half of the experts of each layer next to each half of the cards
@@ -400,6 +432,10 @@ ggml_tensor * llama_moe_tier::build(const llm_graph_context & g, int il, ggml_te
     res->op_params[GGML_INTERNAL_OP_PARAMS] = il;
     ggml_backend_sched_set_tensor_backend(g.sched, res, pimpl->backends[pimpl->home[il]]);
     return res;
+}
+
+bool llama_moe_tier::has_shared(int il) const {
+    return il >= 0 && il < (int) pimpl->shared.size() && pimpl->shared[il];
 }
 
 void llama_moe_tier::more(int64_t n_tokens) const {

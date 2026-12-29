@@ -1912,6 +1912,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
                     // create a copy of the input in the split's backend
+                    // a reshape: copy what it shows, once for all, and take a view of the copy
+                    struct ggml_tensor * const shape = src;
+                    if (src->op == GGML_OP_RESHAPE && src->view_src != NULL && src->view_offs == 0 && src->view_src->view_src == NULL && sched->callback_link == NULL &&
+                            src->view_src->op != GGML_OP_NONE && ggml_nbytes(src) == ggml_nbytes(src->view_src) && tensor_backend_id(src->view_src) == src_backend_id) {
+                        src    = src->view_src;
+                        src_id = hash_id(src);
+                    }
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
@@ -1938,6 +1945,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // stay in the split so that the allocation does not change, but they do not need to be copied
                     if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
                         sched->hv_tensor_requires_copy[src_id] = true;
+                    }
+                    if (shape != src) {
+                        const size_t shape_id = hash_id(shape);
+                        for (int c = 0; c < sched->n_copies && tensor_id_copy(shape_id, cur_backend_id, c) == NULL; c++) {
+                            struct ggml_tensor * view = ggml_view_tensor(sched->ctx, tensor_id_copy(src_id, cur_backend_id, c));
+                            memcpy(view->ne, shape->ne, sizeof(view->ne));
+                            memcpy(view->nb, shape->nb, sizeof(view->nb));
+                            tensor_id_copy(shape_id, cur_backend_id, c) = view;
+                        }
+                        src_id = shape_id;
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                 }
@@ -2538,7 +2555,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-            if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+            if (sched->events[prev_backend_id][sched->cur_copy] != NULL && sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_wait(split_backend, sched->events[prev_backend_id][sched->cur_copy]); // on the device, the host goes on
+            } else if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
