@@ -362,6 +362,69 @@ static __device__ __forceinline__ uint32_t da_count(const bool c) {
 }
 #endif
 
+// reduced queries as fp16: [stripe of 32 tokens][pair of values][token]
+static __global__ void __launch_bounds__(256) da_index_x(const float * v, const int64_t s1, uint32_t * x, const int T) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const uint32_t N = (T + 31)/32*32*(DI_RED/2);
+    for (uint32_t i = blockIdx.x*blockDim.x + threadIdx.x; i < N; i += gridDim.x*blockDim.x) {
+        const uint32_t s = i/(16*DI_RED), r = i - s*16*DI_RED, t = s*32 + (r & 31), p = r >> 5;
+        const moe_gptr a = (moe_gptr) (v + min(t, (uint32_t) T - 1)*s1 + p*2);
+        const float x0 = moe_gload<float>(a), x1 = moe_gload<float>(a + 4);
+        x[i] = t < (uint32_t) T ? da_half2(x0, x1) : 0;
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+// 4096 rows of queries for the index: a wave has 64 rows, one per lane, and 32 tokens in scalar registers
+static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(256) da_index_gemm(const char * w, const char * x, float * y, const int T) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const uint32_t lane = threadIdx.x & 63, G = 4096/64, U = (T + 31)/32*G;
+#pragma unroll 1
+    for (uint32_t u = blockIdx.x*4 + DA_U(threadIdx.x >> 6); u < U; u += gridDim.x*4) {
+        const uint32_t s = u/G, g = u - s*G;
+        moe_gptr wp = (moe_gptr) w + (size_t) g*(DI_RED*128) + lane*16;
+        moe_sptr xp = (moe_sptr) (uintptr_t) x + (size_t) s*(DI_RED*64);
+        float acc[32];
+#pragma unroll
+        for (int t = 0; t < 32; t++) {
+            acc[t] = 0.0f;
+        }
+        moe_i4  v  = moe_gload<moe_i4>(wp);
+        moe_i16 x0 = moe_sload_now<moe_i16>(xp), x1 = moe_sload_now<moe_i16>(xp + 64);
+#pragma unroll 1
+        for (int c = 0; c < DI_RED/8; c++) {
+            wp += c + 1 < DI_RED/8 ? 1024 : 0;
+            const moe_i4 n = moe_gload<moe_i4>(wp);
+#pragma unroll
+            for (int p = 0; p < 4; p++) {
+                MOE_AFTER(xp, x0, x1, 0);
+                const moe_i16 y0 = moe_sload_now<moe_i16>(xp + (p + 1)*128), y1 = moe_sload_now<moe_i16>(xp + (p + 1)*128 + 64);
+                __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                for (int t = 0; t < 32; t++) {
+                    acc[t] = da_dot2(v[p], t < 16 ? x0[t & 15] : x1[t & 15], acc[t]);
+                }
+                x0 = y0;
+                x1 = y1;
+            }
+            xp += (size_t) 512;
+            v = n;
+        }
+        __attribute__((address_space(1))) float * o = (__attribute__((address_space(1))) float *) y + (size_t) s*32*4096 + g*64 + lane;
+#pragma unroll
+        for (int t = 0; t < 32; t++) {
+            if (s*32 + t < (uint32_t) T) {
+                o[t*4096] = acc[t];
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
 // queries: rope of the last 64 of 128 values, fp16, weights of the heads behind them. A wave has a token
 static __global__ void __launch_bounds__(256) da_index_query(const ggml_cuda_di_args) {
 #if defined(GGML_USE_HIP) && defined(GCN)
@@ -660,15 +723,18 @@ size_t ggml_cuda_da_plan(ggml_cuda_da_args & a, char * mem) {
     place(a.idx, T*nk*4);
     place(a.s,   T*(nh/16)*(nk/128)*128);
     place(a.p,   T*nh*nk*2);
-    place(a.cs,  T*32*8);
     return n;
 }
 
-void ggml_cuda_da_run(const ggml_cuda_da_args & a, const ggml_cuda_da_keys & k, const ggml_cuda_da_rope & r, cudaStream_t stream) {
+void ggml_cuda_da_cs(const ggml_cuda_da_rope & r, float * cs, const int T, cudaStream_t stream) {
+    da_rope<<<std::min((T*32 + 255)/256, 60), 256, 0, stream>>>(r, cs, T);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_da_run(const ggml_cuda_da_args & a, const ggml_cuda_da_keys & k, cudaStream_t stream) {
     GGML_ASSERT(a.nh % 16 == 0 && (a.nk == DA_WIN || a.nk == DA_WIN + DA_TOP));
     auto groups = [](const int64_t waves, const int most) { return (int) std::min<int64_t>((waves + 3)/4, most); }; // a launch of many more waves ends late
     const int64_t T = a.T, nhg = a.nh/16;
-    da_rope <<<groups(T*32/64 + 1, 60), 256, 0, stream>>>(r, a.cs, a.T);
     da_keys <<<groups(T*a.nk/64, 120), 256, 0, stream>>>(k, a.idx, a.T, a.nk);
     da_query<<<groups(T*a.nh, 240), 256, 0, stream>>>(a);
     da_score<<<groups(T*nhg*(a.nk/128), 120), 256, 0, stream>>>(a);
@@ -682,6 +748,28 @@ size_t ggml_cuda_di_plan(ggml_cuda_di_args & a, char * mem) {
     a.q = mem;
     a.s = (int32_t *) (mem + nq);
     return nq + (size_t) a.T*GGML_PAD(a.n, 256)*4;
+}
+
+size_t ggml_cuda_di_x_size(const int64_t T) {
+    return (size_t) (T + 31)/32*(DI_RED*64) + 256; // the loads run a step ahead
+}
+
+void ggml_cuda_di_x(const float * v, const int64_t s1, char * x, const int T, cudaStream_t stream) {
+    da_index_x<<<std::min<int64_t>(240, ((int64_t) (T + 31)/32*16*DI_RED + 255)/256), 256, 0, stream>>>(v, s1, (uint32_t *) x, T);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_di_weights(const float * w, uint16_t * dst) {
+    for (int r = 0; r < 4096; r++) {
+        for (int i = 0; i < DI_RED; i++) {
+            dst[(size_t) (r/64)*64*DI_RED + (i/8)*512 + (r%64)*8 + i%8] = ggml_fp32_to_fp16(w[(size_t) r*DI_RED + i]);
+        }
+    }
+}
+
+void ggml_cuda_di_gemm(const char * w, const char * x, float * y, const int T, cudaStream_t stream) {
+    da_index_gemm<<<std::min((T + 31)/32*16, 240), 256, 0, stream>>>(w, x, y, T);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_di_run(const ggml_cuda_di_args & a, cudaStream_t stream) {

@@ -26,6 +26,7 @@ struct llama_hadamard;
 
 class llama_moe_cache;
 class llama_moe_tier;
+class llama_heads;
 
 struct llama_memory_context_i;
 
@@ -883,6 +884,7 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
     const llama_moe_tier         * moe_tier;
+    const llama_heads            * heads;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1170,6 +1172,7 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
     const llama_moe_tier         * moe_tier;
+    const llama_heads            * heads;
     // batches in parts of a few tokens, for the size of the compute buffers
     ggml_tensor * build_join(std::vector<ggml_tensor *> v) const;
     ggml_tensor * build_moe_parts(ggml_tensor * cur, std::array<ggml_tensor *, 4> w, ggml_tensor * selected, const struct llama_moe_cache_lookup & cache,

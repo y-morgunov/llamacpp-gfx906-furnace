@@ -271,6 +271,9 @@ public:
     // note: used by n-gram input embeddings
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // cells of n positions of a sequence from p0 on, -1: none
+    void get_cells(llama_seq_id seq_id, llama_pos p0, uint32_t n, std::vector<int32_t> & res) const;
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;

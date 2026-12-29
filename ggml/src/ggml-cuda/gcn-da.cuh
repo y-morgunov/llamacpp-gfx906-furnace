@@ -15,7 +15,7 @@ struct ggml_cuda_da_args {
     const char *    k;     // fp16
     float *         s;     // [T][nh/16][nk/128][16 heads][2] largest score of 128 keys, sum of their weights
     char *          p;     // fp16 [T][nh/16][nk/2][16 heads][2 keys]
-    float *         cs;    // [T][32][2] rope
+    const float *   cs;    // [T][32][2] rope
     const float *   sinks; // [nh]
     int32_t         T, nh, nk; // 128 or 640 keys
     float           scale;
@@ -37,6 +37,8 @@ struct ggml_cuda_da_rope {
 
 #define DI_Q      8384 // bytes of a query: 32 heads of 128 values, 32 weights
 #define DI_BLOCKS 2048
+#define DI_RED    1280 // values of a reduced query
+#define DI_W      ((size_t) 4096*DI_RED*2)
 
 // The other keys: 512 with the best sum over 32 heads of max(0, q k) w
 struct ggml_cuda_di_args {
@@ -56,7 +58,13 @@ struct ggml_cuda_di_args {
 
 #if defined(GGML_USE_HIP)
 size_t ggml_cuda_di_plan(ggml_cuda_di_args & a, char * mem);
+// queries y from the reduced ones in fp16: int8 would change a few of the chosen keys
+size_t ggml_cuda_di_x_size(int64_t T);
+void   ggml_cuda_di_x(const float * v, int64_t s1, char * x, int T, cudaStream_t stream);
+void   ggml_cuda_di_weights(const float * w, uint16_t * dst); // [1280, 4096], host
+void   ggml_cuda_di_gemm(const char * w, const char * x, float * y, int T, cudaStream_t stream);
 void   ggml_cuda_di_run(const ggml_cuda_di_args & a, cudaStream_t stream);
-size_t ggml_cuda_da_plan(ggml_cuda_da_args & a, char * mem); // places of q, idx, s, p and cs, returns their bytes
-void   ggml_cuda_da_run(const ggml_cuda_da_args & a, const ggml_cuda_da_keys & k, const ggml_cuda_da_rope & r, cudaStream_t stream);
+size_t ggml_cuda_da_plan(ggml_cuda_da_args & a, char * mem); // places of q, idx, s and p, returns their bytes
+void   ggml_cuda_da_cs(const ggml_cuda_da_rope & r, float * cs, int T, cudaStream_t stream);
+void   ggml_cuda_da_run(const ggml_cuda_da_args & a, const ggml_cuda_da_keys & k, cudaStream_t stream);
 #endif

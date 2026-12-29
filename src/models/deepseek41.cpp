@@ -1,3 +1,4 @@
+#include "llama-heads.h"
 #include "models.h"
 #include "llama-impl.h"
 
@@ -282,8 +283,8 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
 // cand_pin: +1e30 on the block with the newest compressed row of each query, so a partly filled block is always kept; the reference uses +inf, but a finite pin keeps fully masked blocks at -inf instead of NaN
 class llm_graph_input_dsv41 : public llm_graph_input_i {
 public:
-    llm_graph_input_dsv41(const llama_model_deepseek41 & model, const llama_kv_cache_dsv4_context * mctx) :
-        model(model), mctx(mctx) {}
+    llm_graph_input_dsv41(const llama_model_deepseek41 & model, const llama_kv_cache_dsv4_context * mctx, const llama_heads * heads) :
+        model(model), mctx(mctx), heads(heads) {}
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
@@ -295,6 +296,7 @@ public:
 
     const llama_model_deepseek41 & model;
     const llama_kv_cache_dsv4_context * mctx;
+    const llama_heads * heads; // nullptr: attention from graph operations
 
 private:
     const llama_kv_cache_dsv4_context::comp_plan & cand_plan(const llama_ubatch & ubatch) const {
@@ -303,6 +305,10 @@ private:
 };
 
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
+    if (heads) {
+        heads->batch(*mctx, *ubatch);
+    }
+
     if (!engram_ids.empty()) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
@@ -354,7 +360,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
     mctx = static_cast<const llama_kv_cache_dsv4_context *>(params.mctx);
 
-    bool res = true;
+    bool res = heads == (params.heads && params.heads->takes(params.ubatch) ? params.heads : nullptr);
     for (auto * t : engram_ids) {
         res &= t->ne[0] == (int64_t) model.hparams.ple_n_heads*params.ubatch.n_tokens;
     }
@@ -499,6 +505,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
 
                 ggml_tensor * row = ggml_concat(ctx0, comp, ik, 0);
+                cb(row, "comp_row", il);
                 ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, row, ci.state_write_idxs, il));
                 comp_row_of[il] = row;
             }
@@ -517,6 +524,18 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             // first consumer on this device: append the source's new rows to the local mirror
             ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[hparams.dsv41_kv_src[il]], ci.state_write_idxs, il));
         }
+    }
+
+    if (use_heads) {
+        ggml_tensor * iw = nullptr;
+        if (heads->choose(il)) {
+            iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
+            cb(iw, "idx_w", il);
+        }
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
+        ggml_tensor * res = heads->build(*this, il, qr, inp_attn->mctx->get_k(ctx0, il), heads->fresh(il) ? comp_ctx->get_k(ctx0, rd) : nullptr, iw);
+        cb(res, "attn_out", il);
+        return res;
     }
 
     ggml_tensor * out = nullptr;
@@ -547,6 +566,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             iq = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nt/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[2]*(nt/n_stream), 0);
 
             ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
+            cb(iw, "idx_w", il);
             iw = ggml_view_4d(ctx0, iw, iw->ne[0], nt/n_stream, 1, n_stream, iw->nb[1], iw->nb[1]*(nt/n_stream), iw->nb[1]*(nt/n_stream), 0);
 
             // chunk queries so the [n_ih, tokens, n_comp] scores stay near 2^26 elements (at most 64 chunks); the fused indexer runs as one chunk
@@ -782,9 +802,12 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
-    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
+    use_heads = heads != nullptr && loras->empty() && heads->takes(ubatch);
+    if (!use_heads) {
+        ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
+    }
 
-    auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
+    auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx, use_heads ? heads : nullptr);
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
     std::vector<ggml_tensor *> engram_rows;

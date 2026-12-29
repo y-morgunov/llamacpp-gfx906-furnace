@@ -568,6 +568,14 @@ static void repack_q8_0_host(const block_q8_0 * blocks, uint8_t * dst, const int
     }
 }
 
+size_t ggml_cuda_repack_q8_0_size(const int64_t ne0, const int64_t ne1) {
+    return GGML_PAD(repack_gcn_nbytes(GGML_TYPE_Q8_0, ne0, ne1), 256);
+}
+
+void ggml_cuda_repack_q8_0(const void * src, void * dst, const int64_t ne0, const int64_t ne1) {
+    repack_q8_0_host((const block_q8_0 *) src, (uint8_t *) dst, ne0, ne1);
+}
+
 // Q5_1: nibble plane (qs as-is), qh plane in the Q5_K dp4a-group bit order, (d, m) plane.
 static void repack_q5_1_host(const block_q5_1 * blocks, uint8_t * dst, const int64_t ne0, const int64_t ne1) {
     const int64_t n_blocks = ne0 / 32;

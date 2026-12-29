@@ -84,6 +84,7 @@
 #include "ggml-cuda/gcn-qsa.cuh"
 #include "ggml-cuda/gcn-tka.cuh"
 #include "ggml-cuda/gcn-n6.cuh"
+#include "ggml-cuda/gcn-heads.cuh"
 #include "ggml-cuda/gcn-tier.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
@@ -4964,7 +4965,7 @@ static bool ggml_cuda_graph_check_compability(const ggml_backend_cuda_context & 
         }
 
         // works on all cards at once
-        if (const char * id = ggml_internal_op_id(node); id != nullptr && strcmp(id, "ggml_internal_moe_tier") == 0) {
+        if (const char * id = ggml_internal_op_id(node); id != nullptr && (strcmp(id, "ggml_internal_moe_tier") == 0 || strcmp(id, "ggml_internal_heads") == 0)) {
             return false;
         }
 
@@ -11928,6 +11929,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #if defined(GGML_USE_HIP)
     if (strcmp(name, "ggml_backend_moe_tier") == 0) {
         return (void *) ggml_cuda_tier_get;
+    }
+    if (strcmp(name, "ggml_backend_heads") == 0) {
+        return (void *) ggml_cuda_heads_get;
     }
     if (strcmp(name, "ggml_backend_alloc_lend") == 0) {
         return (void *) ggml_backend_cuda_alloc_lend;

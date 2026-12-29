@@ -1561,6 +1561,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
         // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
         bool sparse = true;
+        bool use_heads = false; // attention of all layers in llama_heads
         // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),
         // the sorted top-k and the mask per top-k source (one input copy per split)
         std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;

@@ -236,6 +236,9 @@ public:
     // token history of the raw (window) cells, for host-side n-gram hashing (deepseek41 Engram)
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // see llama_kv_cache::get_cells()
+    void get_cells(llama_seq_id seq_id, llama_pos p0, uint32_t n, std::vector<int32_t> & res) const;
+
 private:
     size_t i_next = 0;
 

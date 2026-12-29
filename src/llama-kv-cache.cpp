@@ -2063,6 +2063,20 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::get_cells(llama_seq_id seq_id, llama_pos p0, uint32_t n, std::vector<int32_t> & res) const {
+    res.assign(n, -1);
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(i) - p0;
+        if (p >= 0 && p < (llama_pos) n) {
+            res[p] = (int32_t) i;
+        }
+    }
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 

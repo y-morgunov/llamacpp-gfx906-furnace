@@ -2,6 +2,10 @@
 
 void ggml_cuda_repack_free_retired(int device);
 
+// Q8_0 matrix [ne0, ne1] in the layout of the kernels
+size_t ggml_cuda_repack_q8_0_size(int64_t ne0, int64_t ne1);
+void   ggml_cuda_repack_q8_0(const void * src, void * dst, int64_t ne0, int64_t ne1);
+
 // ggml_internal_hcs, see ggml_cuda_hcs_args: streams [K, 3, T], then mix, write weights and output of the block if it is a step,
 // then read weights and norm of each input. Result: the streams after the step, then the inputs [K, T]
 bool ggml_cuda_hcs_supported(const ggml_tensor * op);

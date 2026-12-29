@@ -12,6 +12,7 @@
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-tier.h"
+#include "llama-heads.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -658,14 +659,19 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
-        if (llama_moe_tier::wanted() && model.arch == LLM_ARCH_DEEPSEEK41 && !model.no_alloc()) {
+        if ((llama_moe_tier::wanted() || llama_heads::wanted()) && model.arch == LLM_ARCH_DEEPSEEK41 && !model.no_alloc()) {
             std::vector<ggml_backend_t> cards;
             for (ggml_backend_t backend : backend_ptrs) {
                 if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                     cards.push_back(backend);
                 }
             }
-            moe_tier = std::make_unique<llama_moe_tier>(model, cards, cparams.n_ubatch);
+            if (llama_heads::wanted()) {
+                heads = std::make_unique<llama_heads>(model, cparams, cards);
+            }
+            if (llama_moe_tier::wanted()) {
+                moe_tier = std::make_unique<llama_moe_tier>(model, cards, cparams.n_ubatch);
+            }
         }
 
         mtp_sign_table_init();
@@ -708,6 +714,7 @@ llama_context::~llama_context() {
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
     moe_tier.reset();
+    heads.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
@@ -4028,6 +4035,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.moe_tier    =*/ moe_tier.get(),
+        /*.heads       =*/ heads.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -5088,6 +5096,12 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
         memory->state_read(io);
+
+        if (heads) {
+
+            heads->reset();
+
+        }
     }
 
     return io.n_bytes();
@@ -5109,6 +5123,9 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     }
     if (memory) {
         memory->state_read(io, seq_id, flags);
+        if (heads) {
+            heads->reset();
+        }
     }
 
     return io.n_bytes();
