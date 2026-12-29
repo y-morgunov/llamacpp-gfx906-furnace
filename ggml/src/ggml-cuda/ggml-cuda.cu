@@ -80,6 +80,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/gcn-prefill.cuh"
+#include "ggml-cuda/gcn-f32.cuh"
 #include "ggml-cuda/gcn-moe.cuh"
 #include "ggml-cuda/gcn-moe4.cuh"
 #include "ggml-cuda/gcn-qsa.cuh"
@@ -2950,6 +2951,11 @@ static void gcn_f32_gemm_launch(ggml_cuda_pool & pool, const float * A, const fl
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (const size_t n_scratch = ggml_cuda_gcn_f32_scratch(A, B, M, N, K, lda, ldb); n_scratch > 0) {
+        ggml_cuda_pool_alloc<char> scratch(pool, n_scratch + 256);
+        ggml_cuda_gcn_f32_gemm(A, B, C, M, N, K, lda, ldb, ldc, (void *) GGML_PAD((uintptr_t) scratch.get(), 256), stream);
+        return;
+    }
     const dim3 block(256);
     const dim3 grid((N + GCN_F32_RB_BN - 1) / GCN_F32_RB_BN, (M + GCN_F32_RB_BM - 1) / GCN_F32_RB_BM);
     const bool vec = lda % 4 == 0 && ldb % 4 == 0 &&
@@ -3903,6 +3909,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
         return;
     }
+#if defined(GGML_USE_HIP)
+    if (ne01 == 1 && ne2 == 1 && ne3 == 1 && GGML_CUDA_CC_IS_GCN(cc) && warp_size == 64 && src0->type == GGML_TYPE_F32 &&
+            nb00 == sizeof(float) && nb10 == sizeof(float) &&
+            ggml_cuda_gcn_f32_dot((const float *) src0->data, (const float *) src1->data, (float *) dst->data, ne11, ne00,
+                nb11/sizeof(float), nb1/sizeof(float), ctx.stream())) {
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
     // A transposed vector can still use MMVF (i.e. ne01 == 1)
     if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
