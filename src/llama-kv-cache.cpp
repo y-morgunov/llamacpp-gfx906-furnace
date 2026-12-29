@@ -1318,6 +1318,35 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
+bool llama_kv_cache::get_seen_cells(const slot_info & sinfo, const llama_ubatch & ubatch, int32_t * data) const {
+    if (ubatch.n_seqs_unq != 1 || sinfo.n_stream() != 1 || swa_type != LLAMA_SWA_TYPE_NONE || ubatch.is_pos_2d()) {
+        return false;
+    }
+    const auto & cells = v_cells[sinfo.strm[0]];
+    const auto & idxs  = sinfo.idxs[0];
+    const llama_seq_id seq = ubatch.seq_id_unq[0];
+    if (idxs.size() != ubatch.n_tokens || cells.used_max_p1() != idxs.back() + 1) {
+        return false;
+    }
+    llama_pos last = -1;
+    for (uint32_t i = 0; i < idxs[0]; ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq) || cells.pos_get(i) <= last) {
+            return false;
+        }
+        last = cells.pos_get(i);
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (idxs[i] != idxs[0] + i || ubatch.pos[i] <= last) {
+            return false;
+        }
+        last = ubatch.pos[i];
+        if (data) {
+            data[i] = idxs[i] + 1;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_kv_cache::get_n_kv_min_prompt() const {
     // the scheduler keeps two copies of a mask with rows of 8 KB and more, as in the reserved graph
     return model.arch == LLM_ARCH_NEMOCHONK ? GGML_PAD(hparams.indexer_top_k + 1, 4096) : 0;
@@ -3066,6 +3095,13 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+bool llama_kv_cache_context::get_seen_cells(const llama_ubatch & ubatch, int32_t * data) const {
+    if (ubatches.empty()) { // a graph to reserve memory
+        return ubatch.n_seqs_unq == 1;
+    }
+    return kv->get_seen_cells(sinfos[i_cur], ubatch, data);
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

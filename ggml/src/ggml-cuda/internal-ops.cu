@@ -1,6 +1,7 @@
 #include "internal-ops.cuh"
 #include "mtp-shortlist.cuh"
 #include "gcn-gdp.cuh"
+#include "gcn-tka.cuh"
 
 #include <algorithm>
 
@@ -723,6 +724,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
 #endif
     { "ggml_internal_gdp",          ggml_cuda_internal_gdp_supported,          ggml_cuda_internal_gdp          },
+#if defined(GGML_USE_HIP)
+    { "ggml_internal_tka",          ggml_cuda_tka_supported,                   ggml_cuda_tka                   },
+#endif
     { "ggml_internal_mtp_sign_build",      ggml_cuda_internal_mtp_sign_build_supported,      ggml_cuda_internal_mtp_sign_build      },
     { "ggml_internal_mtp_sign_shortlist",  ggml_cuda_internal_mtp_sign_shortlist_supported,  ggml_cuda_internal_mtp_sign_shortlist  },
     { "ggml_internal_mtp_gather_gemv",     ggml_cuda_internal_mtp_gather_gemv_supported,     ggml_cuda_internal_mtp_gather_gemv     },

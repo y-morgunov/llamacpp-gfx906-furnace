@@ -197,6 +197,9 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // whether each token of the batch sees the first cells and no others; data: how many [n_tokens], may be nullptr
+    bool get_seen_cells(const slot_info & sinfo, const llama_ubatch & ubatch, int32_t * data) const;
+
     // cells that a prompt batch sees at least: all of them get the graph with the top-k cells, a change of the graph stops the pipeline
     uint32_t get_n_kv_min_prompt() const;
 
@@ -426,6 +429,8 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    bool get_seen_cells(const llama_ubatch & ubatch, int32_t * data) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

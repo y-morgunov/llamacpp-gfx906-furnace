@@ -284,8 +284,80 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
 }
 
+// how many of the first cells each token of a prompt batch sees, instead of a mask
+class llm_graph_input_seen : public llm_graph_input_i {
+public:
+    llm_graph_input_seen(const llama_kv_cache_context * mctx) : mctx(mctx), n_kv(mctx->get_n_kv()) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (seen->buffer) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(seen->buffer) && mctx->get_seen_cells(*ubatch, (int32_t *) seen->data));
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_attn();
+        return seen->ne[0] == params.ubatch.n_tokens && n_kv == mctx->get_n_kv() && mctx->get_seen_cells(params.ubatch, nullptr);
+    }
+
+    ggml_tensor * seen = nullptr; // I32 [n_tokens]
+
+    const llama_kv_cache_context * mctx;
+    const uint32_t n_kv;
+};
+
+// the choice of the cells and the attention to them as one op of the backend (gcn-tka.cu), nullptr: not for this batch
+ggml_tensor * llama_model_nemochonk::graph::build_mqa_prompt(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
+    static const bool plain = getenv("LLAMA_NEMOCHONK_PLAIN") != nullptr || getenv("LLAMA_NEMOCHONK_MASK") != nullptr;
+    const auto & l = model.layers[il];
+    const auto * idx = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+    const auto * kv  = inp->get_attn()->mctx;
+    const int64_t n_kv = kv->get_n_kv(), dim = hparams.indexer_head_size, heads = hparams.indexer_n_head;
+    if (plain || n_tokens < 2 || cparams.training || !cparams.flash_attn || dim != 128 || heads != 4 || n_embd_head_k != 256 || n_embd_head_v != 256 || n_head != 16 ||
+            hparams.n_head_kv(il) != 1 || hparams.indexer_top_k != 2048 || n_kv <= 2048 || n_kv % 256 != 0 || n_kv > (1 << 17) || idx->get_n_kv() != n_kv ||
+            inp->get_attn()->self_k_rot[il] || inp->get_attn()->self_v_rot[il] || kv->get_k_scale(il) || kv->get_v_scale(il)) {
+        return nullptr;
+    }
+    if (!inp_seen) {
+        if (!kv->get_seen_cells(ubatch, nullptr)) {
+            return nullptr;
+        }
+        auto input = std::make_unique<llm_graph_input_seen>(kv);
+        input->seen = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(input->seen);
+        cb(input->seen, "inp_seen", -1);
+        inp_seen = input->seen;
+        res->add_input(std::move(input));
+    }
+
+    auto * ik = build_norm(build_lora_mm(l.indexer_attn_k, x), l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+    ggml_build_forward_expand(gf, idx->cpy_k(ctx0, ggml_reshape_3d(ctx0, ik, dim, 1, n_tokens), inp->get_attn()->get_k_idxs(), il));
+    auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
+    auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, 1, n_tokens);
+    auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, 1, n_tokens);
+    ggml_build_forward_expand(gf, q);
+    ggml_build_forward_expand(gf, v);
+    ggml_build_forward_expand(gf, k);
+    ggml_build_forward_expand(gf, kv->cpy_k(ctx0, k, inp->get_attn()->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, kv->cpy_v(ctx0, v, inp->get_attn()->get_v_idxs(), il));
+
+    auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+    iq = ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads, n_tokens);
+    ggml_tensor * args[7] = { iq, build_lora_mm(l.indexer_proj, x), idx->get_k(ctx0, il), inp_seen, q, kv->get_k(ctx0, il), kv->get_v(ctx0, il) };
+    // result: [4096, T], then the scores of the cells [n_kv, T]
+    const int64_t n_out = n_embd_head_v*n_head;
+    auto * all = ggml_custom_4d(ctx0, GGML_TYPE_F32, (n_out + n_kv)*n_tokens, 1, 1, 1, args, 7, nullptr, 1, const_cast<char *>("ggml_internal_tka"));
+    const float scale = 1.0f/sqrtf(n_embd_head_k);
+    memcpy(&all->op_params[GGML_INTERNAL_OP_PARAMS], &scale, sizeof(scale));
+    cb(all, "tka", il);
+    return build_lora_mm(l.wo, ggml_view_2d(ctx0, all, n_out, n_tokens, n_out*ggml_element_size(all), 0));
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
+    if (auto * cur = build_mqa_prompt(inp, x, il)) {
+        return cur;
+    }
     auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);

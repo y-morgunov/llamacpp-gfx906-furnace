@@ -69,9 +69,11 @@ static __global__ void __launch_bounds__(256) tk_query(const ggml_cuda_tk_args) 
     const float c = m > 0.0f ? 8.0f/m : 0.0f;
     __attribute__((address_space(1))) char * out = (__attribute__((address_space(1))) char *) TK_ARG(qf) + (size_t) (q*TK_Q);
     *(__attribute__((address_space(1))) moe_i4 *) (out + lane*16) = (moe_i4) { tk_half2(x[0]*c, x[1]*c), tk_half2(x[2]*c, x[3]*c), tk_half2(x[4]*c, x[5]*c), tk_half2(x[6]*c, x[7]*c) };
-    if (lane < 4) {
-        const int s = lane < 2 ? (lane == 0 ? ws.x : ws.y) : (lane == 2 ? ws.z : ws.w);
-        *(__attribute__((address_space(1))) float *) (out + 1024 + lane*4) = s < 0 ? -1.0f : 1.0f;
+    const char * const seen = TK_ARG(seen);
+    const uint32_t n = seen != nullptr ? moe_sload<uint32_t>((moe_sptr) (uintptr_t) seen + (size_t) (q*4)) : TK_ARG(n_kv);
+    const uint32_t s = (uint32_t) ws.x >> 31 | (uint32_t) ws.y >> 31 << 1 | (uint32_t) ws.z >> 31 << 2 | (uint32_t) ws.w >> 31 << 3 | n << 4;
+    if (lane == 0) {
+        *(__attribute__((address_space(1))) uint32_t *) (out + 1024) = s;
     }
 #else
     NO_DEVICE_CODE;
@@ -81,7 +83,7 @@ static __global__ void __launch_bounds__(256) tk_query(const ggml_cuda_tk_args) 
 // Scores of 64 cells per wave, -inf for those that are not visible. As qs_scores: the pairs of a tile of 256 cells and a query are cut
 // into TK_GROUPS equal parts, and the waves of a workgroup read the same queries, each starts with another head
 #define TK_GROUPS 180
-static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(256) tk_scores(const ggml_cuda_tk_args) {
+template<bool MASK> static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(256) tk_scores(const ggml_cuda_tk_args) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     TK_KARGS;
     const uint32_t lane = threadIdx.x & 63, wave = TK_U(threadIdx.x >> 6), j = blockIdx.x;
@@ -105,15 +107,15 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
         asm volatile("" : "+v"(so), "+v"(mo));
         __attribute__((address_space(1))) char * sb = (__attribute__((address_space(1))) char *) TK_ARG(score) + (size_t) q0*(n*4);
         moe_gptr mb  = (moe_gptr) TK_ARG(mask) + q0*sm;
-        uint32_t see = moe_gload<uint16_t>(mb + mo);
+        uint32_t see = MASK ? moe_gload<uint16_t>(mb + mo) : 0;
         moe_sptr xp  = (moe_sptr) (uintptr_t) TK_ARG(qf) + (size_t) (q0*TK_Q);
         uint32_t off = first;
         moe_i16  x0  = moe_sload_now<moe_i16>(xp + off), x1 = moe_sload_now<moe_i16>(xp + off + 64);
-        moe_i4   t   = moe_sload_now<moe_i4>(xp + 1024);
+        uint32_t t   = moe_sload_now<uint32_t>(xp + 1024);
 #pragma unroll 1
         for (uint32_t c = 0; c < nq; c++) {
             float s = 0.0f;
-            moe_i4 tn;
+            uint32_t tn;
 #pragma unroll
             for (int h = 0; h < 4; h++) {
                 float a;
@@ -126,7 +128,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
                     }
                     const moe_i16 y0 = moe_sload_now<moe_i16>(xp + off), y1 = moe_sload_now<moe_i16>(xp + off + 64);
                     if (h == 3 && g == 1) {
-                        tn = moe_sload_now<moe_i4>(xp + 1024);
+                        tn = moe_sload_now<uint32_t>(xp + 1024);
                     }
                     __builtin_amdgcn_sched_barrier(0); // or the loads sink below the products
 #pragma unroll
@@ -140,13 +142,15 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
                 }
                 // heads in turn from that of the wave
                 const uint32_t hh = (wave + h) & 3;
-                const int sg = hh < 2 ? (hh == 0 ? t.x : t.y) : (hh == 2 ? t.z : t.w);
+                const int sg = 0x3f800000 | (t >> hh) << 31;
                 s = fmaf(fmaxf(a, 0.0f), __int_as_float(sg), s);
             }
-            *(__attribute__((address_space(1))) float *) (sb + so) = (see & 0x7FFFu) == 0 ? s : -INFINITY;
+            *(__attribute__((address_space(1))) float *) (sb + so) = (MASK ? (see & 0x7FFFu) == 0 : i < t >> 4) ? s : -INFINITY;
             sb += (size_t) (n*4);
-            mb += c + 1 < nq ? sm : 0;
-            see = moe_gload<uint16_t>(mb + mo);
+            if (MASK) {
+                mb += c + 1 < nq ? sm : 0;
+                see = moe_gload<uint16_t>(mb + mo);
+            }
             t = tn;
         }
     }
@@ -316,11 +320,72 @@ static size_t tk_plan(ggml_cuda_tk_args & a, char * mem) {
 
 static void tk_run(const ggml_cuda_tk_args & a, cudaStream_t stream) {
     tk_query<<<(a.T + 3)/4, 256, 0, stream>>>(a);
-    tk_scores<<<TK_GROUPS, 256, 0, stream>>>(a);
+    if (a.mask != nullptr) {
+        tk_scores<true><<<TK_GROUPS, 256, 0, stream>>>(a);
+    } else {
+        tk_scores<false><<<TK_GROUPS, 256, 0, stream>>>(a);
+    }
     tk_select<<<a.T, 64, 0, stream>>>(a);
 }
 
 #ifndef TK_BENCH
+// q: F32 [256] with the strides of a, y: [4096, T]
+static void tka_run(ggml_backend_cuda_context & ctx, ggml_cuda_tk_args & s, ggml_cuda_fa_args & a, float * y) {
+    const int64_t T = s.T;
+    const char * q = a.q;
+    a.n_kv = s.n_kv;
+    a.T    = (int32_t) std::min<int64_t>(T, TK_T);
+    // the attention begins when the list of the choice is done with, only the bits stay
+    const size_t size_tk = tk_plan(s, nullptr), keep = (char *) s.list - (char *) nullptr;
+    ggml_cuda_pool_alloc<char> mem(ctx.pool(), std::max(size_tk, keep + ggml_cuda_fa_plan_cells(a, nullptr)));
+    tk_plan(s, mem.get());
+    tk_run(s, ctx.stream());
+    for (int64_t t0 = 0; t0 < T; t0 += TK_T) { // only the last kernel of a pass writes the result, and no later one reads what that may lie on
+        a.T    = (int32_t) std::min<int64_t>(T - t0, TK_T);
+        a.q    = q + t0*a.sqt;
+        a.y    = y + t0*a.nh*256;
+        a.pick = s.bits + t0*(s.n_kv/64);
+        ggml_cuda_fa_plan_cells(a, mem.get() + keep);
+        ggml_cuda_fa_run_cells(a, ctx.stream());
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_tka_supported(const ggml_tensor * op) {
+    const ggml_tensor * const * s = op->src;
+    for (int i = 0; i < 7; i++) {
+        if (s[i] == nullptr || s[i]->type != (i == 3 ? GGML_TYPE_I32 : i == 2 || i > 4 ? GGML_TYPE_F16 : GGML_TYPE_F32) || !ggml_is_contiguous(s[i])) {
+            return false;
+        }
+    }
+    const int64_t T = s[3]->ne[0], n_kv = ggml_nelements(s[2])/128;
+    return ggml_cuda_info().devices[0].warp_size == 64 && T >= 2 && n_kv >= 2048 && n_kv <= (1 << 17) && n_kv % 256 == 0 && ggml_nelements(s[0]) == 512*T && ggml_nelements(s[1]) == 4*T &&
+        s[2]->ne[0] == 128 && ggml_nelements(s[3]) == T && s[4]->ne[0] == 256 && ggml_nelements(s[4]) == 4096*T && s[5]->ne[0] == 256 && ggml_nelements(s[5]) == 256*n_kv &&
+        s[6]->ne[0] == 256 && ggml_nelements(s[6]) == 256*n_kv && op->type == GGML_TYPE_F32 && ggml_nelements(op) == (4096 + n_kv)*T;
+}
+
+void ggml_cuda_tka(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_tensor ** in = dst->src;
+    ggml_cuda_tk_args s = {};
+    s.T     = (int32_t) in[3]->ne[0];
+    s.n_kv  = (int32_t) (ggml_nelements(in[2])/128);
+    s.n_top = 2048;
+    s.q     = (const char *) in[0]->data;
+    s.w     = (const char *) in[1]->data;
+    s.k     = (const char *) in[2]->data;
+    s.seen  = (const char *) in[3]->data;
+    s.score = (float *) dst->data + (size_t) s.T*4096;
+    ggml_cuda_fa_args a = {};
+    a.nh    = 16;
+    a.q     = (const char *) in[4]->data;
+    a.sqh   = 256*4;
+    a.sqt   = 16*a.sqh;
+    a.k     = (const char *) in[5]->data;
+    a.v     = (const char *) in[6]->data;
+    memcpy(&a.scale, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(float));
+    tka_run(ctx, s, a, (float *) dst->data);
+}
+
 int ggml_cuda_try_tka(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool disabled = getenv("GGML_CUDA_NO_TKA") != nullptr;
     const ggml_tensor * li = cgraph->nodes[i], * iq = li->src[0], * ik = li->src[1], * iw = li->src[2], * mask = li->src[3];
@@ -394,8 +459,6 @@ int ggml_cuda_try_tka(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     s.n_kv  = (int32_t) n_kv;
     s.n_top = (int32_t) top->ne[0];
     ggml_cuda_fa_args a = {};
-    a.n_kv  = s.n_kv;
-    a.T     = (int32_t) std::min<int64_t>(T, TK_T);
     a.q     = (const char *) Q->data;
     a.nh    = Q->ne[2];
     a.sqt   = Q->nb[1];
@@ -403,20 +466,7 @@ int ggml_cuda_try_tka(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
     a.k     = (const char *) K->data;
     a.v     = (const char *) V->data;
     a.scale = ggml_get_op_params_f32(fa, 0);
-    // the attention begins when the list of the choice is done with, only the bits stay
-    const size_t size_tk = tk_plan(s, nullptr), keep = (char *) s.list - (char *) nullptr;
-    ggml_cuda_pool_alloc<char> mem(ctx.pool(), std::max(size_tk, keep + ggml_cuda_fa_plan_cells(a, nullptr)));
-    tk_plan(s, mem.get());
-    tk_run(s, ctx.stream());
-    for (int64_t t0 = 0; t0 < T; t0 += TK_T) { // only the last kernel of a pass writes the result, and no later one reads what that may lie on
-        a.T    = (int32_t) std::min<int64_t>(T - t0, TK_T);
-        a.q    = (const char *) Q->data + t0*Q->nb[1];
-        a.y    = (float *) fa->data + t0*a.nh*256;
-        a.pick = s.bits + t0*(n_kv/64);
-        ggml_cuda_fa_plan_cells(a, mem.get() + keep);
-        ggml_cuda_fa_run_cells(a, ctx.stream());
-    }
-    CUDA_CHECK(cudaGetLastError());
+    tka_run(ctx, s, a, (float *) fa->data);
     return n;
 }
 #endif
