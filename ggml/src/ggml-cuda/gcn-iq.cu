@@ -5,59 +5,6 @@
 
 static int64_t iq_max_tiles(const int64_t n_assign) { return n_assign/IQ_TN + IQ_NEXP; }
 
-int ggml_cuda_iq_type(const ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_IQ1_S:   return IQ_1S;
-        case GGML_TYPE_IQ2_XXS: return IQ_2XXS;
-        case GGML_TYPE_IQ2_XS:  return IQ_2XS;
-        case GGML_TYPE_IQ2_S:   return IQ_2S;
-        case GGML_TYPE_IQ3_XXS: return IQ_3XXS;
-        case GGML_TYPE_Q2_K:    return IQ_2K;
-        default:                return -1;
-    }
-}
-
-void ggml_cuda_iq_pack(const ggml_type type, const void * src, void * dst, const int64_t K, const int64_t rows) {
-    const int t = ggml_cuda_iq_type(type);
-    GGML_ASSERT(t >= 0 && K % 256 == 0);
-    const iq_fmt f = iq_format(t);
-    const size_t G = K/32, rs = iq_row(t, K), bs = ggml_type_size(type);
-    const uint8_t * s = (const uint8_t *) src;
-    for (int64_t r = 0; r < rows; r++) {
-        uint8_t * a = (uint8_t *) dst + r*rs, * b = a + G*f.a, * c = b + G*f.b, * d = c + G*f.c, * end = a + rs;
-        for (int64_t i = 0; i < K/256; i++, s += bs, a += 8*f.a, b += 8*f.b, c += 8*f.c, d += f.d) {
-            const uint8_t * q = s + 2;
-            switch (t) {
-                case IQ_1S:   memcpy(a, q, 32); memcpy(b, q + 32, 16); break;
-                case IQ_2XXS: memcpy(a, q, 64); break;
-                case IQ_2XS:  memcpy(a, q, 64); memcpy(b, q + 64, 8); break;
-                case IQ_2S:
-                    for (int g = 0; g < 8; g++) {
-                        memcpy(a + 8*g, q + 4*g, 4);
-                        memcpy(a + 8*g + 4, q + 32 + 4*g, 4);
-                    }
-                    memcpy(b, q + 64, 8);
-                    memcpy(c, q + 72, 8);
-                    break;
-                case IQ_3XXS: memcpy(a, q, 64); memcpy(b, q + 64, 32); break;
-                case IQ_2K: { // scales, weights, d, dmin
-                    memcpy(b, s, 16);
-                    memset(a, 0, 64);
-                    for (int w = 0; w < 256; w++) {
-                        const int v = (s[16 + w/128*32 + w%32] >> (w%128/32*2)) & 3;
-                        a[w/16*4 + w%4] |= v << (w%16/4*2);
-                    }
-                    memcpy(d, s + 80, 4);
-                } break;
-            }
-            if (t != IQ_2K) {
-                memcpy(d, s, 2);
-            }
-        }
-        memset(d, 0, end - d);
-    }
-}
-
 // counting sort of the assignments by expert, tiles of up to 64 tokens sorted by size; one workgroup
 static __global__ void __launch_bounds__(IQ_NEXP) iq_route(const ggml_cuda_iq_args a) {
 #if defined(GGML_USE_HIP) && defined(GCN)
@@ -87,7 +34,7 @@ static __global__ void __launch_bounds__(IQ_NEXP) iq_route(const ggml_cuda_iq_ar
         atomicAdd(&cnt[expert(i)], 1u);
     }
     __syncthreads();
-    if (a.slot_of && a.slot_of[t] < 0) { // on another card
+    if (a.slot_of[t] < 0) { // not here
         cnt[t] = 0;
     }
     __syncthreads();
@@ -128,7 +75,7 @@ static __global__ void __launch_bounds__(IQ_NEXP) iq_route(const ggml_cuda_iq_ar
     }
     if (np) {
         uint32_t k1 = rem ? atomicAdd(&hoff[IQ_TN - 1 - sz], rem) : 0, k0 = atomicAdd(&hoff[IQ_TN - sz], np - rem);
-        const uint32_t nt = total, place = a.slot_of ? (uint32_t) a.slot_of[t] : t;
+        const uint32_t nt = total, place = a.slot_of[t];
         for (uint32_t q = 0; q < np; q++) {
             const uint32_t n = q < rem ? sz + 1 : sz, k = q < rem ? k1++ : k0++;
             iq_tile * d = &a.tiles[k < (nt + 1)/2 ? 2*k : 2*(nt - 1 - k) + 1]; // large and small ones take turns
@@ -179,7 +126,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     constexpr int K     = DOWN ? IQ_FF : IQ_NE, KS = K/64;
     constexpr int NSTEP = DOWN ? 2*KS : KS;                  // steps of a wave
     constexpr int NG    = DOWN ? IQ_NE/64/4 : IQ_FF/64;      // groups of a tile
-    constexpr uint32_t RS = iq_row(F, K);
+    constexpr uint32_t RS = iq_row(F);
     __shared__ uint32_t lds[iq_words<F>()];
     __shared__ float    xf[2][IQ_TN/4][DOWN ? 1 : 64];
 
@@ -194,13 +141,20 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     const int      cnt   = tile.z, even = (cnt + 1) & ~1, n_pairs = even >> 1;
     const int      lane  = threadIdx.x & 63, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     const uint32_t row0  = DOWN ? (part*2 + wave)*128 : part*64;
-    const moe_gptr w0    = (moe_gptr) (DOWN ? IQ_ARG(wd) + tile.x*IQ_ARG(sd) : (wave ? IQ_ARG(wu) : IQ_ARG(wg)) + tile.x*IQ_ARG(sgu)) + (size_t) row0*RS;
+    const uint32_t share = IQ_ARG(share);
+    const moe_gptr w0    = (moe_gptr) IQ_ARG(base) + (size_t) (uint32_t) tile.x*256 + (size_t) (DOWN ? IQ_ARG(down) : part/4*share + (wave*256 + part%4*64)*RS);
     const moe_sptr xb    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qc) : IQ_ARG(xc)) + (size_t) (uint32_t) tile.w*(KS*64));
     const moe_sptr db    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qs) : IQ_ARG(xs)) + (size_t) (uint32_t) tile.w*(KS*4));
-    const uint32_t vrow  = lane*RS;
 
     iq_raw next = {};
-    iq_load<F, K>(next, w0, vrow, 0);
+    auto load = [&](const int s) MOE_INL {
+        if constexpr (DOWN) {
+            iq_load_cols<F>(next, w0 + (size_t) (s%KS/4*share), row0 + s/KS*64, s%4);
+        } else {
+            iq_load_row<F>(next, w0, s);
+        }
+    };
+    load(0);
     iq_stream st;
     st.start(xb, db);
 
@@ -213,7 +167,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     for (int s = 0; s < NSTEP; s++) {
         iq_raw now = next;
         if (s + 1 < NSTEP) {
-            iq_load<F, K>(next, w0 + (size_t) ((s + 1)/KS*64*RS), vrow, (s + 1)%KS);
+            load(s + 1);
         }
         iq_weights k;
         iq_decode<F>(k, now, (iq_lds) lds);
@@ -306,6 +260,8 @@ template <bool DOWN> static void iq_launch(const ggml_cuda_iq_args & a, const in
 }
 
 void ggml_cuda_iq_ffn(ggml_cuda_iq_args a, const int t_gu, const int t_d, void * scratch, cudaStream_t stream, const bool skip) {
+    a.share = iq_share(t_gu, t_d);
+    a.down  = 512*iq_row(t_gu);
     iq_layout(a, scratch);
     iq_route<<<1, IQ_NEXP, 0, stream>>>(a);
     if (skip) {
