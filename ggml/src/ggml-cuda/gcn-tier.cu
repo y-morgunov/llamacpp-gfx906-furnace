@@ -11,7 +11,7 @@
 #include <memory>
 #include <vector>
 
-static_assert(MOE_TIER_EXPERTS == IQ_NEXP, "");
+static_assert(MOE_TIER_EXPERTS == IQ_NEXP && MOE_TIER_SIDES == IQ_SIDES, "");
 
 // what a card needs of a batch: activations, their scales, ids, weights
 static size_t tier_in(const int64_t T)  { return (size_t) T*(IQ_NE + (IQ_XK + 2*IQ_USED)*4); }
@@ -137,13 +137,14 @@ static __global__ void __launch_bounds__(256) tier_act(float * __restrict__ g, c
 
 static constexpr int TIER_TABS = 1024, TIER_PARTS = 32;
 
-struct tier_part { // experts that go to a part of the ring together
-    int il;
+struct tier_part { // experts that go to a part of the ring together, their shares of a side
+    int il, side;
+    size_t size;
     std::vector<int16_t> experts;
 };
 
 struct tier_card {
-    int            device = -1, node = 0, n_parts = 0;
+    int            device = -1, side = 0, n_parts = 0;
     ggml_backend_cuda_context * ctx = nullptr;
     uint8_t *      base = nullptr; // arena
     size_t         ring = 0, part = 0;
@@ -195,7 +196,7 @@ static bool tier_init(ggml_moe_tier_setup * s) {
         tier_card & c = T.card[k];
         c.ctx    = (ggml_backend_cuda_context *) s->backend[k]->context;
         c.device = c.ctx->device;
-        c.node   = s->node[k];
+        c.side   = s->side[k];
         ggml_cuda_set_device(c.device);
         if (cudaMalloc(&c.base, s->arena[k]) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -273,24 +274,32 @@ static void tier_set_layer(const int il, const ggml_moe_tier_layer * l) {
     }
 }
 
-// experts to the cards next to their memory, parts of the ring. load: bytes that the cards have already
+static size_t tier_side(const tier_layer & x, const int e, const int side) { // bytes
+    return (size_t) (iq_first(e, side + 1) - iq_first(e, side))*iq_share(x.t_gu, x.t_d);
+}
+
+// experts to the cards next to the halves of their memory, parts of the ring. load: bytes that the cards have already
 static void tier_share(const int il, const std::vector<int16_t> & v, std::vector<tier_part> (&res)[MOE_TIER_CARDS]) {
     const tier_layer & x = T.layers[il];
     size_t load[MOE_TIER_CARDS] = {};
-    for (int16_t e : v) {
-        int best = -1;
-        for (int k = 0; k < T.s.n_cards; k++) {
-            if ((T.card[k].node == x.l.node[e] || x.l.node[e] < 0) && (best < 0 || load[k] < load[best])) {
-                best = k;
+    for (int side = 0; side < IQ_SIDES; side++) {
+        const bool any = std::none_of(T.card, T.card + T.s.n_cards, [&](const tier_card & c) { return c.side == side; });
+        for (int16_t e : v) {
+            const size_t size = tier_side(x, e, side);
+            int best = -1;
+            for (int k = 0; k < T.s.n_cards; k++) {
+                if ((any || T.card[k].side == side) && (best < 0 || load[k] < load[best])) {
+                    best = k;
+                }
             }
+            load[best] += size;
+            std::vector<tier_part> & p = res[best];
+            if (p.empty() || p.back().side != side || p.back().size + size > T.card[best].part) {
+                p.push_back({ il, side, 0, {} });
+            }
+            p.back().experts.push_back(e);
+            p.back().size += size;
         }
-        GGML_ASSERT(best >= 0);
-        load[best] += x.l.size;
-        std::vector<tier_part> & p = res[best];
-        if (p.empty() || (p.back().experts.size() + 1)*x.l.size > T.card[best].part) {
-            p.push_back({ il, {} });
-        }
-        p.back().experts.push_back(e);
     }
 }
 
@@ -361,20 +370,23 @@ static int64_t tier_upload(tier_card & c, const tier_part & p, const int32_t hel
             tier_log_event(g_tier_zero[k], c.up);
             t0 = t0 == 0 ? ggml_time_us()/1e3 : t0;
         }
-        log = { k, p.il, p.experts.size()*l.size, ggml_time_us()/1e3 - t0, nullptr, nullptr };
+        log = { k, p.il, p.size, ggml_time_us()/1e3 - t0, nullptr, nullptr };
         tier_log_event(log.a, c.up);
     }
-    const size_t o = c.ring + at*c.part;
+    size_t o = c.ring + at*c.part;
+    const tier_layer & x = T.layers[p.il];
+    const uint8_t * const * host = l.host[p.side];
     for (size_t a = 0; a < p.experts.size();) {
-        size_t n = 1;
-        while (a + n < p.experts.size() && l.host[p.experts[a + n]] == l.host[p.experts[a]] + n*l.size) {
-            n++;
-        }
-        CUDA_CHECK(cudaMemcpyAsync(c.base + o + a*l.size, l.host[p.experts[a]], n*l.size, cudaMemcpyHostToDevice, c.up));
-        a += n;
-    }
-    for (size_t a = 0; a < p.experts.size(); a++) {
-        tab[p.experts[a]] = (int32_t) ((o + a*l.size)/256);
+        const size_t from = o;
+        const size_t b = a;
+        do {
+            const int     e  = p.experts[a++];
+            const int64_t at0 = ((int64_t) o - (int64_t) iq_first(e, p.side)*iq_share(x.t_gu, x.t_d))/256;
+            GGML_ASSERT(at0 >= 0);
+            tab[e] = (int32_t) at0;
+            o += tier_side(x, e, p.side);
+        } while (a < p.experts.size() && host[p.experts[a]] == host[p.experts[b]] + (o - from));
+        CUDA_CHECK(cudaMemcpyAsync(c.base + from, host[p.experts[b]], o - from, cudaMemcpyHostToDevice, c.up));
     }
     c.filled[at].record(c.up);
     if (log.size > 0) {
@@ -382,7 +394,7 @@ static int64_t tier_upload(tier_card & c, const tier_part & p, const int32_t hel
         g_tier_log.push_back(log);
     }
     c.held[at] = held;
-    T.sent += p.experts.size();
+    T.sent += p.side == 0 ? p.experts.size() : 0;
     return i;
 }
 
@@ -429,9 +441,10 @@ static void tier_shared(tier_card & c, const ggml_moe_tier_layer & l, const int 
     CUDA_CHECK(cudaGetLastError());
 }
 
-static void tier_run(tier_card & c, const tier_layer & x, const ggml_cuda_iq_args & args, const int32_t * places, bool & first, cudaStream_t s) {
+static void tier_run(tier_card & c, const tier_layer & x, const ggml_cuda_iq_args & args, const int32_t * places, const int side, bool & first, cudaStream_t s) {
     ggml_cuda_iq_args a = args;
     a.slot_of = places;
+    a.side    = side;
     a.base    = c.base;
     ggml_cuda_iq_pass(a, x.t_gu, x.t_d, c.scratch, first, s);
     first = false;
@@ -532,16 +545,16 @@ static void tier_batch(tier_card & h, const int kh, const int il, const float * 
             tier_ahead(c);
         }
         if (stay[k]) {
-            tier_run(c, L, a, L.here[k], first, s);
+            tier_run(c, L, a, L.here[k], -1, first, s);
         }
         for (int p = 0; p < n_parts; p++) {
             if (!blind) {
                 c.n_use = tier_upload(c, parts[k][p], -1);
             }
-            const int at = (int) (c.n_use % c.n_parts);
+            const int at = (int) (c.n_use % c.n_parts), side = blind ? c.plan[c.first[il] + p].side : parts[k][p].side;
             GGML_ASSERT(!blind || c.held[at] == c.first[il] + p);
             c.filled[at].wait(s);
-            tier_run(c, L, a, c.tabs + (size_t) (c.n_use % TIER_TABS)*IQ_NEXP, first, s);
+            tier_run(c, L, a, c.tabs + (size_t) (c.n_use % TIER_TABS)*IQ_NEXP, side, first, s);
             c.used[at].record(s);
             c.n_use++;
             if (blind) {
@@ -685,10 +698,13 @@ bool ggml_cuda_tier_get_view(const int k, const int il, ggml_cuda_tier_view & v)
     v.limit        = x.l.limit > 0.0f ? x.l.limit : INFINITY;
     v.shared_limit = x.l.shared_limit > 0.0f ? x.l.shared_limit : INFINITY;
     v.gate_up      = x.t_gu;
+    v.side         = T.card[k].side;
     v.down         = x.t_d;
     for (int e = 0; e < MOE_TIER_EXPERTS; e++) {
         v.place[e] = (int32_t) (x.l.at[e]/256);
-        v.where[e] = x.l.card[e] >= 0 ? x.l.card[e] : (int8_t) (4 + std::max<int>(0, x.l.node[e]));
+        v.host[0][e] = x.l.host[0][e];
+        v.host[1][e] = x.l.host[1][e];
+        v.where[e] = x.l.card[e] >= 0 ? x.l.card[e] : (int8_t) MOE_TIER_CARDS;
     }
     return true;
 }
@@ -699,6 +715,7 @@ const ggml_moe_tier_iface * ggml_cuda_tier_get() {
         [](int64_t * hit, int64_t * miss, int64_t * sent) { *hit = T.hit; *miss = T.miss; *sent = T.sent; },
         tier_free,
         [](ggml_type gu, ggml_type d) { const int a = iq_type_of(gu), b = iq_type_of(d); return a < 0 || b < 0 ? (size_t) 0 : (size_t) iq_share(a, b)*IQ_SH; },
+        [](ggml_type gu, ggml_type d, int e, int side) { return (size_t) (iq_first(e, side + 1) - iq_first(e, side))*iq_share(iq_type_of(gu), iq_type_of(d)); },
         iq_pack,
     };
     return &f;

@@ -33,9 +33,12 @@ static constexpr IQ_HD iq_fmt iq_format(const int t) {
 #define IQ_NEXP 384
 #define IQ_USED 6
 #define IQ_SH   (IQ_FF/256) // shares of an expert
+#define IQ_SIDES 2          // in host memory: the first shares of an expert are in one memory node, the others in the second one
 #define IQ_TN   64          // tokens of a tile
 #define IQ_XK   (IQ_NE/64)  // steps of 64 values
 #define IQ_QK   (IQ_FF/64)
+
+static constexpr IQ_HD int iq_first(const int e, const int side) { return side == 0 ? 0 : side == 1 ? 4 + (e & 1) : IQ_SH; } // share, on a side up to that of the next side
 
 static constexpr IQ_HD uint32_t iq_row(const int t) { // of gate and up
     const iq_fmt f = iq_format(t);

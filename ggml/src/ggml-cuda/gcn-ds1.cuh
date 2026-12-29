@@ -13,6 +13,7 @@
 #define DS_SINK  20
 #define DS_EPS   1e-20f
 #define DS_HC_EPS 1e-6f
+#define DS_FAR   (DS_USED*5)                // shares of a memory node that a token can need, see iq_first()
 #define DS_J     7                          // chunks: 24 mixes, square sums of the input and of the streams
 
 enum : int {
@@ -49,7 +50,9 @@ enum : uint32_t { // exchange area
     DS_X_Y   = DS_X_HE  + 6*288*16,         // output of the experts of every card: units [4][1280]
     DS_X_YH  = DS_X_Y   + 4*1280*8,         // of the two CPUs [2][1280][4]
     DS_X_RQ  = DS_X_YH  + 2*1280*16,        // to the CPUs [layers][4]
-    DS_X_SIZE = DS_X_RQ + DS_LAYERS*4*16,
+    DS_X_HF  = DS_X_RQ  + DS_LAYERS*4*16,   // hidden units of the shares that a pair fetches [30][64 units]
+    DS_X_FC  = DS_X_HF  + DS_FAR*64*8,      // blocks that have fetched their part [60]
+    DS_X_SIZE = DS_X_FC + 60*16,
 };
 
 struct ds_layer { // addresses are on the card itself
@@ -79,8 +82,9 @@ struct ds_layer { // addresses are on the card itself
     uint64_t ob;                            // Q8_0 1280 x 8192
     // experts
     uint64_t rt;                            // fp16 96 x 5120
-    uint64_t bias, slots, cards;            // [384]: float; place / 256; card, 4 + node: the CPU
-    uint64_t base;                          // of the places
+    uint64_t bias, slots, cards;            // [384]: float; place / 256; card, 4: only in host memory
+    uint64_t base, fbase;                   // of the places on the card and in host memory
+    uint32_t fo[6], fk[7];                  // what the card fetches of a share: where its parts are, in bytes, and where they start in KB of the whole
     uint64_t sh, shd;                       // Q8_0: shared expert: gate and up (576 x 5120), down (1280 x 2304)
     uint32_t sh_up;                         // from gate to up, bytes
     uint32_t share, down;                   // bytes of a share, of its gate and up

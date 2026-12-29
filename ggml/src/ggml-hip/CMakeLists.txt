@@ -73,9 +73,12 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
 ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
+file(GLOB GGML_SOURCES_HOST "../ggml-cuda/*.cpp") # for the CPU
+
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
                          ${GGML_SOURCES_ROCM}
+                         ${GGML_SOURCES_HOST}
                         )
 
 # TODO: do not use CUDA definitions for HIP

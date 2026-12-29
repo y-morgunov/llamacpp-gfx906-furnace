@@ -25,6 +25,8 @@ struct ds_args : q4_args { // of the base: x, abort, stop, fin, done, fin_last, 
     uint64_t wout;                          // Q8_0 32320 x 5120
     uint64_t logits;                        // host memory, 0: not needed
     uint64_t dump, dumpi;                   // host memory: streams behind every half layer, experts; 0: none
+    uint64_t far;                           // room for the shares from host memory
+    uint64_t cpu[2];                        // of n shares of a node its CPU takes the last cpu[n], 4 bits each
     int32_t  k, nlay;
     uint32_t seq;                           // number of the launch, not 0
     int32_t  pos, cell;                     // of the token, its row in the window cache
@@ -1439,7 +1441,51 @@ template <int F> DS_FN float ds_mac(const iq_weights & k, VM_L const vm_u4 * x, 
 }
 
 // 16 hidden units at a time: 32 rows, 16 lanes share a row
-template <int F> DS_FN void ds_hidden(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, int nh, VM_L const int * place, uint32_t tok) {
+struct ds_job { // a share of an expert
+    uint64_t base, from;                    // from: in host memory
+    float    w;
+    uint32_t pad[3];
+};
+typedef VM_L const ds_job * ds_jobs;
+
+// the half of this card of the shares that the pair takes from host memory: one KB after the other, that is how the link is at its best
+DS_FN void ds_fetch(const ds_args & A, const VM_C ds_layer & Y, int nf, ds_jobs J, uint32_t tok) {
+    DS_PART("fetch");
+    const int      t = v2_tid() & 63, b = q4_bid(), w = b*8 + ds_wave();
+    const uint32_t K = Y.fk[6], N = nf*K;
+#pragma clang loop unroll(disable)
+    for (uint32_t u = w; u < N; u += 4*8*Q4_NB) {
+        vm_u4    v[4];
+        uint64_t to[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint32_t c = u + i*8*Q4_NB < N ? u + i*8*Q4_NB : u, q = c/K, x = c - q*K;
+            uint32_t o = 0;
+#pragma unroll
+            for (int k = 0; k < 6; k++) {
+                o = x >= Y.fk[k] ? Y.fo[k] + (x - Y.fk[k])*1024 : o;
+            }
+            const uint64_t from = J[q].from + o;
+            to[i] = J[q].base + o;
+            v[i]  = *(const VM_G vm_u4 *) (from + (uint32_t) t*16);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            *(VM_G vm_u4 *) (to[i] + (uint32_t) t*16) = v[i];
+        }
+    }
+    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    q4_lsync();
+    if (v2_tid() == 0) {
+        vm_st16(A.x + DS_X_FC + (uint32_t) b*16, (vm_u4) { 0, 0, 0, tok });
+    }
+    ds_take<60, false, 62>(A, DS_X_FC, tok, [&](int, bool, vm_u4) DS_INL {});
+    __builtin_amdgcn_buffer_wbinvl1();
+    q4_lsync();
+}
+
+// 16 units of a share at a time: a card has all of its own shares, of the others the half that it has fetched
+template <int F> DS_FN void ds_hidden(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, int nl, int nf, ds_jobs J, uint32_t tok) {
     DS_PART("hidden");
     constexpr iq_fmt   f = iq_format(F);
     constexpr uint32_t G = IQ_NE/32, B = G*f.a, C = B + G*f.b, D = C + G*f.c;
@@ -1447,13 +1493,15 @@ template <int F> DS_FN void ds_hidden(const ds_args & A, q4_lds L, const VM_C ds
     VM_L float * const P = (VM_L float *) (L + D_FP);
     const iq_lds T = (iq_lds) (L + D_GR);
     iq_raw w[5];
-    const int N = nh*144;
+    const int N = (nl*2 + nf)*8;
+    auto share = [&](int c) DS_INL { return c < nl*16 ? c >> 4 : nl + ((c - nl*16) >> 3); };
+    auto group = [&](int c) DS_INL { return c < nl*16 ? c & 15 : ((c - nl*16) & 7) + (A.k & 1)*8; };
     // the chunk is an address in SGPRs, a lane adds its row and its steps
     const uint32_t R = (uint32_t) ((r & 15) + (r >> 4)*256)*iq_row(F), va = R + s0*2*f.a, vb = R + B + s0*2*f.b, vc = R + C + s0*2*f.c;
     auto load = [&](int i, int c0) DS_INL { // always, or the arrays of the two ways are merged
-        const int c = c0 < N ? c0 : 0, e = c/144, u = c - e*144;
-        const uint32_t at = __builtin_amdgcn_readfirstlane(place[e]);
-        const moe_gptr p  = (moe_gptr) (Y.base + (uint64_t) at*256 + (uint64_t) (u >> 4)*Y.share + (uint32_t) ((u & 15)*16*iq_row(F)));
+        const int c = c0 < N ? c0 : 0, j = share(c);
+        const v2_u2 at = *(VM_L const v2_u2 *) (J + j);
+        const moe_gptr p = (moe_gptr) (((uint64_t) (uint32_t) __builtin_amdgcn_readfirstlane(at.y) << 32 | (uint32_t) __builtin_amdgcn_readfirstlane(at.x)) + (uint32_t) (group(c)*16*iq_row(F)));
         iq_load<F>(w[i], p + (size_t) (i*2*f.a), p + (size_t) (i*2*f.b), p + (size_t) (i*2*f.c), p, va, vb, vc, R + D + ((s0 + i) >> 2)*f.d, true);
     };
 #pragma unroll
@@ -1487,27 +1535,32 @@ template <int F> DS_FN void ds_hidden(const ds_args & A, q4_lds L, const VM_C ds
             uint32_t q, e;
             ds_unit(ds_swiglu(a*n, u*n, Y.limit), tok, q, e);
             if ((t & 3) == 0) {
-                ds_st8(A.x + DS_X_HE + (uint32_t) (c*4 + (t >> 2))*8, q, e);
+                const bool     far = c >= nl*16;
+                const uint32_t o   = (far ? DS_X_HF : DS_X_HE) + (uint32_t) (((share(c) - (far ? nl : 0))*16 + group(c))*4 + (t >> 2))*8;
+                ds_st8(A.x + o, q, e);
+                if (far) {
+                    ds_st8(A.xm + o, q, e);
+                }
             }
         }
         q4_lsync();
     }
 }
-// 32 rows of down at a time, 16 lanes share a row and take the columns in turn
-template <int F> DS_FN void ds_down(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, int nh, VM_L const int * place, uint32_t tok) {
+// 32 rows of down at a time, 16 lanes share a row and take the columns in turn. The first half of the rows is the one that has all shares
+template <int F> DS_FN void ds_down(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, int nl, int nf, ds_jobs J, uint32_t tok) {
     DS_PART("down");
     constexpr iq_fmt   f = iq_format(F);
     constexpr uint32_t B = IQ_NE*8*f.a, C = B + IQ_NE*8*f.b, D = C + IQ_NE*8*f.c;
-    const int t = v2_tid(), b = q4_bid(), r = t & 31, g = t >> 5, N = nh*36;
+    const int t = v2_tid(), b = q4_bid(), r = t & 31, g = t >> 5;
     VM_L float * const P = (VM_L float *) (L + D_HP);
     const iq_lds T = (iq_lds) (L + D_GD);
 #pragma clang loop unroll(disable)
-    for (int c = b; c < 160; c += Q4_NB) {
+    for (int ch = b; ch < (nl > 0 ? 160 : 80); ch += Q4_NB) {
+        const int      c   = ch + (A.k & 1)*80 - (ch + (A.k & 1)*80 >= 160 ? 160 : 0), N = (ch < 80 ? nl + nf : nl)*4;
         const uint32_t row = c*32 + r;
         auto load = [&](iq_raw & w, int s) DS_INL { // step of 64 columns
-            const bool on = s < N;
-            const int  x = on ? s : 0, e = x/36, y = x - e*36, sh = y >> 2, i = y & 3;
-            const uint64_t p = Y.base + (uint64_t) (uint32_t) place[e]*256 + (uint64_t) sh*Y.share + Y.down;
+            const int      x = s < N ? s : 0, i = x & 3;
+            const uint64_t p = J[x >> 2].base + Y.down;
             ds_ld<F>(w, p + row*8*f.a + i*2*f.a, p + B + row*8*f.b + i*2*f.b, p + C + row*8*f.c + i*2*f.c, p + D + row*f.d, true);
         };
         iq_raw w[3];
@@ -1566,71 +1619,109 @@ DS_FN void ds_f3(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32_t 
     }
     VM_L int * const ID = (VM_L int *) (L + D_ID);
     VM_L float * const WT = (VM_L float *) (L + D_ID + 24);
-    VM_L int * const HP = (VM_L int *) (L + D_FU + 8192), * const HI = HP + 8; // places of the experts of this card, their numbers in the list
+    // experts of this card: place, number in the list; missing ones: place, number in the list, first share and shares of this node; counts
+    VM_L int * const HP = (VM_L int *) (L + D_FU + 8192), * const HI = HP + 6, * const FP = HP + 12, * const FI = HP + 18, * const FL = HP + 24, * const FN = HP + 30, * const HN = HP + 36;
     if (t == 0) {
         float s = 1e-20f;
 #pragma unroll
         for (int i = 0; i < DS_USED; i++) {
             s += WT[i];
+            FN[i] = 0;
         }
-        int nh = 0;
+        int nh = 0, nm = 0, S[2] = { 0, 0 };
         uint32_t src = 0;
 #pragma unroll
         for (int i = 0; i < DS_USED; i++) {
             WT[i] = WT[i]*1.5f/s;
-            const int c = ((VM_L const int8_t *) (L + D_TB + 3072))[ID[i]];
-            src |= 1u << c;
+            const int e = ID[i], c = ((VM_L const int8_t *) (L + D_TB + 3072))[e], at = ((VM_L const int *) (L + D_TB + 1536))[e];
             if (c == A.k) {
-                HP[nh] = ((VM_L const int *) (L + D_TB + 1536))[ID[i]];
+                HP[nh] = at;
                 HI[nh] = i;
                 nh++;
             }
+            if (c < DS_CARDS) {
+                src |= 1u << c;
+            } else {
+                const int l = iq_first(e, 1), n = A.k & 2 ? IQ_SH - l : l;
+                FP[nm] = at;
+                FI[nm] = i;
+                FL[nm] = A.k & 2 ? l : 0;
+                FN[nm] = n;
+                S[0] += l;
+                S[1] += IQ_SH - l;
+                nm++;
+            }
         }
-        HP[6] = nh;
-        HP[7] = (int) src;
+        const int c0 = (int) (A.cpu[S[0] >> 4] >> ((S[0] & 15)*4)) & 15, c1 = (int) (A.cpu[S[1] >> 4] >> ((S[1] & 15)*4)) & 15;
+        HN[0] = nh*IQ_SH;
+        HN[1] = A.k & 2 ? S[1] - c1 : S[0] - c0;
+        HN[2] = (int) (src | (S[0] > c0 ? 16u : 0u) | (S[1] > c1 ? 32u : 0u) | (c0 > 0 ? 64u : 0u) | (c1 > 0 ? 128u : 0u) | (nm > 0 ? 256u : 0u));
     }
     q4_lsync();
     q4_check_dead();
-    const int      nh  = __builtin_amdgcn_readfirstlane(HP[6]);
-    const uint32_t src = __builtin_amdgcn_readfirstlane(HP[7]);
-    if (b == 0 && (A.k & 1) == 0 && (src >> 4) != 0 && t < 4) { // the CPU of this node: numbers and weights, 1/rms of the input
+    const int      nl  = __builtin_amdgcn_readfirstlane(HN[0]), nf = __builtin_amdgcn_readfirstlane(HN[1]);
+    const uint32_t src = __builtin_amdgcn_readfirstlane(HN[2]); // cards that have experts, pairs that fetch, CPUs that compute, something is missing
+    ds_jobs const J = (ds_jobs) (L + D_TB);
+    if (t < nl + nf) {
+        const int e = t/IQ_SH;
+        ds_job    j = {};
+        if (t < nl) {
+            j.base = Y.base + (uint64_t) (uint32_t) HP[e]*256 + (uint32_t) (t - e*IQ_SH)*Y.share;
+            j.w    = WT[HI[e]];
+        } else {
+            int q = t - nl, m = 0, x = 0;
+            j.base = A.far + (uint64_t) ((uint32_t) q*Y.share);
+#pragma unroll
+            for (int i = 0; i < DS_USED - 1; i++) {
+                const int n = FN[i];
+                const bool on = m == i && q >= n;
+                q -= on ? n : 0;
+                m += on ? 1 : 0;
+            }
+            x = FL[m] + q;
+            j.from = Y.fbase + (uint64_t) (uint32_t) FP[m]*256 + (uint32_t) x*Y.share;
+            j.w    = WT[FI[m]];
+        }
+        ((VM_L vm_u4 *) (L + D_TB))[2*t]     = (vm_u4) { (uint32_t) j.base, (uint32_t) (j.base >> 32), (uint32_t) j.from, (uint32_t) (j.from >> 32) };
+        ((VM_L vm_u4 *) (L + D_TB))[2*t + 1] = (vm_u4) { __float_as_uint(j.w), 0, 0, 0 };
+    }
+    if (b == 0 && (A.k & 1) == 0 && (src >> 8) != 0 && t < 4) { // the CPU of this node: numbers and weights, 1/rms of the input
         const float r = ((VM_L const float *) (L + D_MX))[24];
         const vm_u4 v = t < 3 ? (vm_u4) { (uint32_t) ID[2*(t < 3 ? t : 0)], (__float_as_uint(WT[2*(t < 3 ? t : 0)]) & 0xFFFFFF00u) | tok, (uint32_t) ID[2*(t < 3 ? t : 0) + 1], (__float_as_uint(WT[2*(t < 3 ? t : 0) + 1]) & 0xFFFFFF00u) | tok }
                               : (vm_u4) { __float_as_uint(r), tok, 0, tok };
         vm_st16(A.hx[0] + DS_X_RQ + (uint32_t) (il*4 + t)*16, v);
     }
+    q4_lsync();
     if (A.dump && b == 0 && t < 12 && A.k == 0) {
         ((VM_G int *) A.dumpi)[il*12 + t] = ((VM_L const int *) (L + D_ID))[t];
     }
     ds_mark(A, il, 12);
-    if (nh > 0) {
+    if (nf > 0) {
+        ds_fetch(A, ds_lay(Y), nf, J + nl, tok);
+    }
+    if (nl + nf > 0) {
         switch (Y.tgu) {
-            case IQ_1S:   ds_hidden<IQ_1S>  (A, L, Y, nh, HP, tok); break;
-            case IQ_2XXS: ds_hidden<IQ_2XXS>(A, L, Y, nh, HP, tok); break;
-            case IQ_2XS:  ds_hidden<IQ_2XS> (A, L, Y, nh, HP, tok); break;
-            default:      ds_hidden<IQ_2S>  (A, L, Y, nh, HP, tok); break;
+            case IQ_1S:   ds_hidden<IQ_1S>  (A, L, Y, nl, nf, J, tok); break;
+            case IQ_2XXS: ds_hidden<IQ_2XXS>(A, L, Y, nl, nf, J, tok); break;
+            case IQ_2XS:  ds_hidden<IQ_2XS> (A, L, Y, nl, nf, J, tok); break;
+            default:      ds_hidden<IQ_2S>  (A, L, Y, nl, nf, J, tok); break;
         }
         ds_mark(A, il, 13);
-        VM_L int * const HQ = (VM_L int *) (L + D_TB); // the places move out of the way
-        if (t < 16) {
-            HQ[t] = HP[t];
-        }
-        q4_lsync();
-        const int M = nh*288;
+        const int M = (nl + nf)*32; // 8 units each
         ds_lu4 const HU = (ds_lu4) (L + D_HU);
+        auto at = [&](int c) DS_INL { return A.x + (uint32_t) (c < nl*32 ? DS_X_HE + c*16 : c < M ? DS_X_HF + (c - nl*32)*16 : DS_X_HF); };
         vm_u4 v[4];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
-            const int c = t + 512*k;
-            v[k] = q4_ld16(q4_rsrc(A.x + DS_X_HE, (uint32_t) M*16), (uint32_t) c*16, 0);
+            v[k] = vm_ld16(at(t + 512*k));
         }
 #pragma unroll
         for (int k = 0; k < 4; k++) {
             const int  c  = t + 512*k;
             const bool on = c < M;
-            ds_poll<2, 57>(v[k], A.x + DS_X_HE + (uint32_t) (on ? c : 0)*16, tok, on);
+            ds_poll<2, 57>(v[k], at(c), tok, on);
             if (on) {
-                const float w = WT[HQ[8 + c/288]];
+                const float w = J[c >> 5].w;
                 v[k].y = __float_as_uint(q5_f(v[k].y & 0xFFFFFF00u)*w);
                 v[k].w = __float_as_uint(q5_f(v[k].w & 0xFFFFFF00u)*w);
                 HU[c] = v[k];
@@ -1640,11 +1731,11 @@ DS_FN void ds_f3(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32_t 
         q4_check_dead();
         ds_mark(A, il, 14);
         switch (Y.td) {
-            case IQ_2XXS: ds_down<IQ_2XXS>(A, L, Y, nh, HQ, tok); break;
-            case IQ_2XS:  ds_down<IQ_2XS> (A, L, Y, nh, HQ, tok); break;
-            case IQ_2S:   ds_down<IQ_2S>  (A, L, Y, nh, HQ, tok); break;
-            case IQ_3XXS: ds_down<IQ_3XXS>(A, L, Y, nh, HQ, tok); break;
-            default:      ds_down<IQ_2K>  (A, L, Y, nh, HQ, tok); break;
+            case IQ_2XXS: ds_down<IQ_2XXS>(A, L, Y, nl, nf, J, tok); break;
+            case IQ_2XS:  ds_down<IQ_2XS> (A, L, Y, nl, nf, J, tok); break;
+            case IQ_2S:   ds_down<IQ_2S>  (A, L, Y, nl, nf, J, tok); break;
+            case IQ_3XXS: ds_down<IQ_3XXS>(A, L, Y, nl, nf, J, tok); break;
+            default:      ds_down<IQ_2K>  (A, L, Y, nl, nf, J, tok); break;
         }
     }
     // own rows of the shared expert
@@ -1658,11 +1749,13 @@ DS_FN void ds_f3(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32_t 
     ds_rows8<144>(Y.shd, 1280, n, (ds_lu4) (L + D_SH), P, row, false, s);
     ds_rows8<144>(Y.shd, 1280, n, (ds_lu4) (L + D_SH), P, row, true, s);
     ds_mark(A, il, 16);
+    // who has sums for the dimensions of this card: cards with experts, of the pairs that fetch the card with this half, CPUs
+    const uint32_t give = (src & 15) | ((src >> 4) & 1)*(A.k & 2 ? 2u : 1u) | ((src >> 5) & 1)*(A.k & 2 ? 8u : 4u) | ((src >> 6) & 3) << 4;
     // sums of the other pair and of the CPU come through host memory
 #pragma unroll
     for (int j = 0; j < 2; j++) {
         const int c = (A.k & 2 ? 0 : 2) + j, i = b - 33 - 3*j;
-        if (((src >> c) & 1) && i >= 0 && i < 3 && ds_wave() == 7) {
+        if (((give >> c) & 1) && i >= 0 && i < 3 && ds_wave() == 7) {
             const int      x  = i*64 + (t & 63);
             const bool     on = x < 160;
             const uint32_t o  = DS_X_Y + (uint32_t) (c*640 + A.k*160 + (on ? x : 0))*16;
@@ -1673,7 +1766,7 @@ DS_FN void ds_f3(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32_t 
             }
         }
         const int h = b - 40 - 5*j;
-        if (((src >> (4 + j)) & 1) && h >= 0 && h < 5 && ds_wave() == 7) {
+        if (((give >> (4 + j)) & 1) && h >= 0 && h < 5 && ds_wave() == 7) {
             const uint32_t o = DS_X_YH + (uint32_t) (j*1280 + A.k*320 + h*64 + (t & 63))*16;
             vm_u4 v = vm_ld16(A.hx[0] + o);
             ds_poll<1, 60>(v, A.hx[0] + o, tok, true);
@@ -1684,7 +1777,7 @@ DS_FN void ds_f3(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32_t 
     ds_lf4 const Z = (ds_lf4) (L + D_HP);
     if (t < 64) {
         const int      c = t >> 3, u = t & 7;
-        const bool     on = c < 6 && u*4 < n && ((src >> c) & 1);
+        const bool     on = c < 6 && u*4 < n && ((give >> c) & 1);
         const int      unit = A.k*DS_U + u0 + u;
         const uint64_t p = A.x + (c < 4 ? DS_X_Y + (uint32_t) (c*1280 + (unit & ~1))*8 : DS_X_YH + (uint32_t) ((c - 4)*1280 + unit)*16);
         vm_f4 y = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -1754,6 +1847,18 @@ DS_FN void ds_start(const ds_args & A, q4_lds L, const VM_C ds_layer * prog) {
             const int s = c/6;
             ((ds_lu4) (L + D_NW))[c] = ds_get(A.norms + (uint64_t) ((s*Q4_NB + b)*6 + c - s*6)*16);
         }
+    }
+    if (b < 5) { // what not every layer has: no token of 255 layers ago
+        const int c = b*512 + t;
+        if (c >= 1280 && c < 1280 + (DS_X_SIZE - DS_X_HF)/16) {
+            vm_st16(A.x + DS_X_HF + (uint32_t) (c - 1280)*16, (vm_u4) { 0, 0, 0, 0 });
+        }
+        if (c < 640) {
+            vm_st16(A.x + DS_X_Y + (uint32_t) ((c/160)*640 + A.k*160 + c % 160)*16, (vm_u4) { 0, 0, 0, 0 });
+        } else if (c < 1280) {
+            vm_st16(A.x + DS_X_YH + (uint32_t) (((c - 640)/320)*1280 + A.k*320 + c % 320)*16, (vm_u4) { 0, 0, 0, 0 });
+        }
+        asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
     }
     if (t < 96) {
         ((VM_L v2_f2 *) (L + D_RT))[t] = ((const VM_G v2_f2 *) A.cs)[t];

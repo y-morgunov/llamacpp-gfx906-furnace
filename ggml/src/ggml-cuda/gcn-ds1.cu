@@ -1,5 +1,6 @@
 #include "gcn-ds1-kernel.cuh"
 #include "gcn-ds1.h"
+#include "gcn-ds1-host.h"
 #include "gcn-cards.cuh"
 #include "gcn-heads.cuh"
 #include "gcn-tier.cuh"
@@ -21,7 +22,7 @@ struct ds1_card {
     std::vector<ds_layer> L;
     ds_layer *   prog = nullptr;
     float *      norms = nullptr;
-    char *       wout = nullptr, * win = nullptr;
+    char *       wout = nullptr, * win = nullptr, * far = nullptr;
     uint32_t *   fin = nullptr;
     uint32_t     n_fin = 0;
 };
@@ -41,6 +42,8 @@ static struct {
     uint32_t   run = 0;
     int        last = -1;            // position of the last token here, -1: the copies of the caches are old
     bool       dirty = true;         // the tables have changed
+    std::unique_ptr<ds1_host> host;  // experts that are on no card
+    uint8_t    cpu[DS_FAR + 1] = {}; // see ds1_host::split()
 } D;
 
 static constexpr size_t DS1_IN = 5120 + DS_ENG*6144 + 3*64;
@@ -69,6 +72,7 @@ static size_t ds1_layout(int k, char * base) {
     c.win   = (char *) place((size_t) nl*DS1_WIN*1024);
     c.wout  = (char *) place(ggml_cuda_repack_q8_0_size(5120, DS_VOCAB/4));
     c.fin   = (uint32_t *) place(64);
+    c.far   = (char *) place((size_t) DS_FAR*iq_share(IQ_2S, IQ_3XXS)); // the largest ones
     for (int il = 0; il < nl; il++) {
         const ggml_ds1_layer & l = D.layers[il];
         ds_layer & y = c.L[il];
@@ -284,6 +288,84 @@ static void ds1_caches(const ggml_ds1_layer * layers) {
 }
 
 // addresses of the other modules
+// false: the CPU cannot do its part
+static bool ds1_host_layer_set(const int il, const ggml_cuda_tier_view & t) {
+    const bool any = std::any_of(t.where, t.where + MOE_TIER_EXPERTS, [](const int8_t c) { return c >= DS_CARDS; });
+    if (any && !D.host) {
+        if (!ds1_host::supported()) {
+            return false;
+        }
+        static_assert(DS1_NODES == IQ_SIDES, "");
+        ds1_host_area a[DS1_NODES];
+        for (int j = 0; j < DS1_NODES; j++) {
+            a[j] = { j, (uint32_t *) (D.hx[j] + DS_X_F), (uint32_t *) (D.hx[j] + DS_X_RQ), (float *) (D.hx[j] + DS_X_YH), D.hx[j] + DS_X_Y, DS_X_RQ - DS_X_Y };
+        }
+        D.host = std::make_unique<ds1_host>(D.s.n_layer, a);
+        const char * f = getenv("DS1_CPU"); // part of the CPU
+        for (int n = 0; n <= DS_FAR; n++) {
+            D.cpu[n] = (uint8_t) std::min(15, (int) lrint(n*(f ? atof(f) : 0.3)));
+        }
+        D.host->split(D.cpu);
+    }
+    for (int j = 0; D.host && j < DS1_NODES; j++) {
+        ds1_host_layer l;
+        l.gate_up = t.gate_up;
+        l.down    = t.down;
+        l.limit   = t.limit;
+        for (int e = 0; e < MOE_TIER_EXPERTS; e++) {
+            if (t.where[e] >= DS_CARDS) {
+                if (t.host[j][e] == nullptr) {
+                    return false;
+                }
+                l.expert[e] = t.host[j][e];
+            }
+        }
+        D.host->layer(j, il, l);
+    }
+    return true;
+}
+
+// places of the missing experts in host memory: where share 0 would be; what card k fetches of a share
+static bool ds1_far(const int k, ds_layer & y, ggml_cuda_tier_view & t) {
+    if (t.side != k/2) {
+        return false;
+    }
+    const uint32_t  row = iq_row(t.gate_up), half = k & 1;
+    const iq_fmt    f   = iq_format(t.down);
+    const uint32_t  o[6] = { half*128*row, (256 + half*128)*row, 0, 0, 0, 0 }, n[6] = { 128*row, 128*row, 0, 0, 0, 0 }, w[4] = { 8u*f.a, 8u*f.b, 8u*f.c, (uint32_t) f.d };
+    uint32_t at = 512*row;
+    y.fk[0] = 0;
+    for (int i = 0; i < 6; i++) {
+        y.fo[i] = i < 2 ? o[i] : at + half*(IQ_NE/2)*w[i - 2];
+        const uint32_t bytes = i < 2 ? n[i] : IQ_NE/2*w[i - 2];
+        at += i < 2 ? 0 : IQ_NE*w[i - 2];
+        GGML_ASSERT(bytes % 1024 == 0);
+        y.fk[i + 1] = y.fk[i] + bytes/1024;
+    }
+    const uint8_t * low = nullptr;
+    for (int e = 0; e < MOE_TIER_EXPERTS; e++) {
+        const uint8_t * h = t.where[e] >= DS_CARDS ? t.host[t.side][e] : nullptr;
+        low = h && (!low || h < low) ? h : low;
+    }
+    if (!low) {
+        return true;
+    }
+    void * dev = nullptr;
+    if (hipHostGetDevicePointer(&dev, (void *) low, 0) != hipSuccess) {
+        return false;
+    }
+    const uint32_t share = iq_share(t.gate_up, t.down);
+    y.fbase = (uint64_t) dev - IQ_SH*share;
+    for (int e = 0; e < MOE_TIER_EXPERTS; e++) {
+        if (t.where[e] >= DS_CARDS) {
+            const int64_t p = t.host[t.side][e] - low + (int64_t) (IQ_SH - iq_first(e, t.side))*share;
+            GGML_ASSERT(p % 256 == 0);
+            t.place[e] = (int32_t) (p/256);
+        }
+    }
+    return true;
+}
+
 static bool ds1_tables() {
     for (int k = 0; k < DS_CARDS; k++) {
         ds1_card & c = D.card[k];
@@ -312,6 +394,12 @@ static bool ds1_tables() {
             y.td    = t.down;
             y.share = iq_share(t.gate_up, t.down);
             y.down  = 512*iq_row(t.gate_up);
+            if (k == 0 && !ds1_host_layer_set(il, t)) {
+                return false;
+            }
+            if (!ds1_far(k, y, t)) {
+                return false;
+            }
             ds1_to((void *) y.slots, t.place, sizeof(t.place));
             ds1_to((void *) y.cards, t.where, sizeof(t.where));
             const bool home = l.home == k;
@@ -395,6 +483,9 @@ static bool ds1_run(const ggml_ds1_token * t) {
     static const char * debug = getenv("DS1_DEBUG"); // the exchange areas of the first token behind DS1_LAYERS layers go to this file
     static const int   nl     = debug && getenv("DS1_LAYERS") ? atoi(getenv("DS1_LAYERS")) : D.s.n_layer;
     const uint32_t run = ++D.run;
+    if (D.host) {
+        D.host->start(run);
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     for (int k = 0; k < DS_CARDS; k++) {
         ds1_card & c = D.card[k];
@@ -417,6 +508,11 @@ static bool ds1_run(const ggml_ds1_token * t) {
         A.norms    = (uint64_t) c.norms;
         A.cs       = (uint64_t) cs;
         A.wout     = (uint64_t) c.wout;
+        A.far      = (uint64_t) c.far;
+        A.cpu[0]   = A.cpu[1] = 0;
+        for (int n = 0; n <= DS_FAR; n++) {
+            A.cpu[n/16] |= (uint64_t) D.cpu[n] << (n%16*4);
+        }
         A.logits   = t->logits && !debug ? (uint64_t) D.logits : 0;
         A.dump     = D.dump_to ? (uint64_t) D.dump : 0;
         A.dumpi    = (uint64_t) D.dumpi;
@@ -451,6 +547,9 @@ static bool ds1_run(const ggml_ds1_token * t) {
             }
         }
     }
+    if (D.host) {
+        D.host->finish();
+    }
     if (D.word[16]) {
         GGML_ABORT("ds1: token %d: a wave has waited too long at place %u", t->pos, D.word[16]);
     }
@@ -477,6 +576,7 @@ static bool ds1_run(const ggml_ds1_token * t) {
 }
 
 static void ds1_free() {
+    D.host.reset();
     for (ds1_card & c : D.card) {
         if (c.base) {
             ggml_cuda_set_device(c.device);
@@ -486,7 +586,14 @@ static void ds1_free() {
             c = ds1_card {};
         }
     }
-    D.s.n_layer = 0;
+    for (void * p : { (void *) D.hx[0], (void *) D.hx[1], (void *) D.word, (void *) D.in, (void *) D.logits, (void *) D.stage, (void *) D.cells, (void *) D.dump, (void *) D.dumpi }) {
+        if (p) {
+            CUDA_CHECK(cudaFreeHost(p));
+        }
+    }
+    const uint32_t run = D.run;
+    D     = {};
+    D.run = run;
 }
 
 static void ds1_dump(float * streams, int32_t * experts) {

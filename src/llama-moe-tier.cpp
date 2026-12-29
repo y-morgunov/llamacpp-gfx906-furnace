@@ -127,16 +127,26 @@ struct llama_moe_tier::impl {
         const ggml_moe_tier_iface * api = get();
 
         ggml_moe_tier_setup s = {};
+        int node[MOE_TIER_CARDS] = {};
         s.n_cards = (int) backends.size();
         std::stringstream ss(getenv("LLAMA_MOE_TIER"));
         std::string x;
         for (int k = 0; k < s.n_cards; ++k) {
             s.backend[k] = backends[k];
-            s.node[k]    = std::max(0, node_of(backends[k]));
+            node[k]      = std::max(0, node_of(backends[k]));
             if (std::getline(ss, x, ',')) {
                 s.arena[k] = (size_t) (atof(x.c_str())*1024*1024);
             } else {
                 s.arena[k] = s.arena[k - 1];
+            }
+        }
+        // the cards of the first memory node get one part of an expert, the others the other one
+        const bool one = std::all_of(node, node + s.n_cards, [&](int n) { return n == node[0]; });
+        int side_node[MOE_TIER_SIDES] = { node[0], node[0] };
+        for (int k = 0; k < s.n_cards; ++k) {
+            s.side[k] = one ? k % 2 : node[k] != node[0];
+            if (s.side[k] == 1) {
+                side_node[1] = node[k];
             }
         }
         s.ring      = (size_t) (tier_env("LLAMA_MOE_TIER_RING", 1600)*1024*1024);
@@ -187,7 +197,7 @@ struct llama_moe_tier::impl {
             }
             const double sum = std::max(1e-9, std::accumulate(counts[il].begin(), counts[il].end(), 0.0));
             for (int e = 0; e < n_expert; ++e) {
-                t.card[e] = t.node[e] = -1;
+                t.card[e] = -1;
                 counts[il][e] /= sum;
                 items.push_back({ (float) (counts[il][e]/t.size), (int16_t) il, (int16_t) e });
             }
@@ -254,31 +264,29 @@ struct llama_moe_tier::impl {
             n_card, items.size(), (std::accumulate(used.begin(), used.end(), (size_t) 0) - used_shared)/1024.0/1024.0/1024.0,
             100.0*on_card/std::count_if(home.begin(), home.end(), [](int h) { return h >= 0; }), rest/1024.0/1024.0/1024.0);
 
-        // host memory: a half of the experts of each layer next to each half of the cards
-        const int n_node = std::max(1, *std::max_element(s.node, s.node + s.n_cards) + 1);
+        // host memory: a part of each expert next to each half of the cards
         struct range { size_t at, n; int node; };
-        std::vector<range> ranges, areas; // by node; by node and layer, a copy has to stay in one pinned area
+        std::vector<range> ranges, areas; // by side; by side and layer, a copy has to stay in one pinned area
         const size_t huge = (size_t) 2 << 20;
-        std::vector<std::vector<size_t>> at(layers.size(), std::vector<size_t>(n_expert, 0));
-        for (int node = 0; node < n_node; ++node) {
+        std::vector<std::vector<size_t>> at[MOE_TIER_SIDES];
+        for (int side = 0; side < MOE_TIER_SIDES; ++side) {
             const size_t first = size;
+            at[side].assign(layers.size(), std::vector<size_t>(n_expert, 0));
             for (size_t il = 0; il < layers.size(); ++il) {
-                int n = 0;
                 const size_t a = size;
                 for (int e = 0; e < n_expert && home[il] >= 0; ++e) {
-                    if (layers[il].card[e] < 0 && (int) ((n++ + il) % n_node) == node) {
-                        layers[il].node[e] = (int8_t) node;
-                        at[il][e] = size;
-                        size += layers[il].size;
+                    if (layers[il].card[e] < 0) {
+                        at[side][il][e] = size;
+                        size += f->side_size(layers[il].gate_up, layers[il].down, e, side);
                     }
                 }
                 size = GGML_PAD(size, 4096);
                 if (size > a) {
-                    areas.push_back({ a, size - a, node });
+                    areas.push_back({ a, size - a, side_node[side] });
                 }
             }
             size = GGML_PAD(size, huge);
-            ranges.push_back({ first, size - first, node });
+            ranges.push_back({ first, size - first, side_node[side] });
         }
         const size_t marks = size;
         size += huge; // the key and a mark for each layer
@@ -287,7 +295,8 @@ struct llama_moe_tier::impl {
         auto mix = [&](uint64_t v) { key = (key ^ v)*1099511628211ull; };
         for (size_t il = 0; il < layers.size(); ++il) {
             for (int e = 0; e < n_expert && home[il] >= 0; ++e) {
-                mix(at[il][e]*2 + (layers[il].card[e] >= 0));
+                mix(at[0][il][e]*2 + (layers[il].card[e] >= 0));
+                mix(at[1][il][e]);
             }
             if (home[il] >= 0) {
                 uint64_t v[8];
@@ -378,7 +387,15 @@ struct llama_moe_tier::impl {
             for (int e : todo) {
                 (t.card[e] >= 0 ? stay : away).push_back(e);
             }
-            run(away.size(), [&](size_t j) { pack(away[j], base + at[il][away[j]]); });
+            run(away.size(), [&](size_t j) {
+                static thread_local std::vector<uint8_t> whole;
+                whole.resize(t.size);
+                const int e = away[j];
+                pack(e, whole.data());
+                const size_t n = f->side_size(t.gate_up, t.down, e, 0);
+                memcpy(base + at[0][il][e], whole.data(), n);
+                memcpy(base + at[1][il][e], whole.data() + n, t.size - n);
+            });
             for (size_t j = 0; j < stay.size(); j += n_stage) {
                 const size_t n = std::min(n_stage, stay.size() - j);
                 run(n, [&](size_t i) { pack(stay[j + i], stage.data() + i*stage_size); });
@@ -392,7 +409,9 @@ struct llama_moe_tier::impl {
                 madvise((void *) a, b - a, MADV_DONTNEED);
             }
             for (int e = 0; e < n_expert; ++e) {
-                t.host[e] = t.card[e] >= 0 ? nullptr : base + at[il][e];
+                for (int side = 0; side < MOE_TIER_SIDES; ++side) {
+                    t.host[side][e] = t.card[e] >= 0 ? nullptr : base + at[side][il][e];
+                }
             }
         }
         for (const range & r : areas) {

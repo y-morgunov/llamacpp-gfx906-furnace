@@ -5,7 +5,7 @@
 // Expert FFN (gate, up, SiLU, down) of deepseek41 for gfx906 with the low-bit formats of the GGUF.
 
 struct iq_tile {
-    uint32_t place, count, store, pad; // of the expert, tokens, row where its activations and outputs start
+    uint32_t place, count, store, shares; // of the expert, tokens, row where its activations and outputs start; first share | end << 8
 };
 
 // A pass computes some of the experts, those with a place. Its assignments (token, expert) go in windows of n_win rows: activations and outputs of
@@ -16,6 +16,7 @@ struct ggml_cuda_iq_args {
     const int32_t *  ids;     // [n_used, T]
     const float *    w;       // [n_used, T] weights of the experts
     const int32_t *  slot_of; // places of the experts in units of 256 bytes from base, < 0: not in this pass
+    int32_t          side;    // only these shares of the experts, see iq_first(), the place is that of share 0 all the same; -1: all
     int32_t          T, n_win;
     float            limit;   // gate is at most this, up at most this in size
     const uint8_t *  base;

@@ -70,6 +70,7 @@ static __global__ void __launch_bounds__(IQ_NEXP) iq_route(const ggml_cuda_iq_ar
         const uint32_t n = q < rem ? sz + 1 : sz, w = f/win;
         iq_tile * d = &a.tiles[w*wt + atomicAdd(&hist[w][IQ_TN - n], 1u)];
         d->place = place; d->count = n; d->store = f - w*win + to + q - first[w];
+        d->shares = a.side < 0 ? IQ_SH << 8 : iq_first(t, a.side) | iq_first(t, a.side + 1) << 8;
         f += n;
     }
     for (int i = t; i < A; i += IQ_NEXP) {
@@ -159,7 +160,6 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     const auto ka = (const __attribute__((address_space(4))) ggml_cuda_iq_args *) __builtin_amdgcn_kernarg_segment_ptr();
 #define IQ_ARG(f) (*(const volatile __attribute__((address_space(4))) decltype(ggml_cuda_iq_args::f) *) &ka->f) // SGPRs are scarce in the inner loop
     constexpr int K     = DOWN ? IQ_FF : IQ_NE, KS = K/64;
-    constexpr int NSTEP = DOWN ? 2*KS : KS;                  // steps of a wave
     constexpr int NG    = DOWN ? IQ_NE/64/4 : IQ_FF/64;      // groups of a tile
     constexpr uint32_t RS = iq_row(F);
     __shared__ uint32_t lds[iq_words<F>()];
@@ -169,22 +169,28 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     if (p >= moe_sload<uint32_t>((moe_sptr) (uintptr_t) (IQ_ARG(n_tiles) + win))) {
         return;
     }
+    const moe_i4   tile  = moe_sload<moe_i4>((moe_sptr) (uintptr_t) (IQ_ARG(tiles) + win*wt + p));
+    const uint32_t sh0   = tile.w & 255, sh1 = (uint32_t) tile.w >> 8;
+    if (!DOWN && (part/4 < sh0 || part/4 >= sh1)) {
+        return;
+    }
     iq_fill<F>(lds, threadIdx.x, 128);
     __syncthreads();
-    const moe_i4   tile  = moe_sload<moe_i4>((moe_sptr) (uintptr_t) (IQ_ARG(tiles) + win*wt + p));
     const uint32_t store = tile.z;
     const int      cnt   = tile.y, even = (cnt + 1) & ~1, n_pairs = even >> 1;
     const int      lane  = threadIdx.x & 63, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
     const uint32_t row0  = DOWN ? (part*2 + wave)*128 : part*64;
     const uint32_t share = IQ_ARG(share);
     const moe_gptr w0    = (moe_gptr) IQ_ARG(base) + (size_t) (uint32_t) tile.x*256 + (size_t) (DOWN ? IQ_ARG(down) : part/4*share + (wave*256 + part%4*64)*RS);
-    const moe_sptr xb    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qc) : IQ_ARG(xc)) + (size_t) store*(KS*64));
-    const moe_sptr db    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qx) : IQ_ARG(xs)) + (size_t) store*(KS*4));
+    const int      c0    = DOWN ? sh0*4 : 0, KN = DOWN ? (sh1 - sh0)*4 : KS, n_step = DOWN ? 2*KN : KN; // columns / 64 of the shares, steps of a wave
+    const moe_sptr xb    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qc) : IQ_ARG(xc)) + ((size_t) store*KS + c0*even)*64);
+    const moe_sptr db    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qx) : IQ_ARG(xs)) + ((size_t) store*KS + c0*even)*4);
 
     iq_raw next = {};
     auto load = [&](const int s) MOE_INL {
         if constexpr (DOWN) {
-            iq_load_cols<F>(next, w0 + (size_t) (s%KS/4*share), row0 + s/KS*64, s%4);
+            const int c = c0 + (s < KN ? s : s - KN);
+            iq_load_cols<F>(next, w0 + (size_t) (c/4*share), row0 + (s < KN ? 0 : 64), c%4);
         } else {
             iq_load_row<F>(next, w0, s);
         }
@@ -199,18 +205,18 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
         acc[j] = 0.0f;
     }
 #pragma unroll 1
-    for (int s = 0; s < NSTEP; s++) {
+    for (int s = 0; s < n_step; s++) {
         iq_raw now = next;
-        if (s + 1 < NSTEP) {
+        if (s + 1 < n_step) {
             load(s + 1);
         }
         iq_weights k;
         iq_decode<F>(k, now, (iq_lds) lds);
-        const bool last = DOWN && s%KS == KS - 1;
+        const bool last = DOWN && (s == KN - 1 || s == 2*KN - 1);
         st.template step<F>(acc, k, n_pairs, last, xb, db);
 
         if (last) {
-            char * o = (char *) IQ_ARG(out) + (size_t) store*(IQ_NE*4) + (row0 + s/KS*64)*4;
+            char * o = (char *) IQ_ARG(out) + (size_t) store*(IQ_NE*4) + (row0 + (s < KN ? 0 : 64))*4;
             const uint32_t vr = lane*4;
             auto flush = [&](auto J) MOE_INL {
                 constexpr int j = decltype(J)::value;
