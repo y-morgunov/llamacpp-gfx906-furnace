@@ -833,6 +833,45 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     return ubatch_add(idxs, n_seqs, true);
 }
 
+llama_ubatch llama_batch_allocr::split_long(const uint32_t n_ubatch, const uint32_t n_keep_tail) {
+    if (has_cpl || seq_set_map.size() < 2) { // shared tokens have to stay in order
+        return {};
+    }
+
+    std::set<const idx_vec_t *> seen;
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (used[i]) {
+            continue;
+        }
+        const auto & all = seq_set_map[seq_set[i]];
+        if (!seen.insert(&all).second) {
+            continue;
+        }
+
+        // the tokens of a sequence are used in order
+        const size_t   first = std::lower_bound(all.begin(), all.end(), i) - all.begin();
+        const uint32_t left  = all.size() - first;
+        if (left <= n_ubatch/2) {
+            continue;
+        }
+
+        uint32_t n = std::min(left, n_ubatch);
+        if (left > n && left - n < n_keep_tail) {
+            n = left - n_keep_tail;
+        }
+
+        const std::vector<int32_t> idxs(all.begin() + first, all.begin() + first + n);
+        for (const int32_t idx : idxs) {
+            used[idx] = true;
+        }
+        n_used += n;
+
+        return ubatch_add(idxs, 1, true);
+    }
+
+    return {};
+}
+
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
     // find the first unused token
     uint32_t cur_idx = 0;
