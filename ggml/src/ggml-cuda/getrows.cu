@@ -315,7 +315,11 @@ static void get_rows_cuda_float(
             (((uintptr_t) src0_d) % 16 == 0) && (((uintptr_t) dst_d) % 16 == 0);
 
         if (can_vec) {
-            const int block_num_y = vec_block_num_y;
+            int64_t block_num_y = vec_block_num_y;
+#if defined(GGML_USE_HIP)
+            // a launch of more than about 2000 waves can end 65536 clocks too late
+            block_num_y = std::min(block_num_y, std::max<int64_t>(480/(ne10*ne11*ne12), 1));
+#endif
             const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
             ggml_cuda_kernel_launch(k_get_rows_float_vec<dst_t>, launch_params,
