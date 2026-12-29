@@ -687,6 +687,8 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            common_speculative_flush(spec, id);
+
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough

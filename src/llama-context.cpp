@@ -246,6 +246,14 @@ llama_context::llama_context(
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
 
+    if (model.arch == LLM_ARCH_NEMOCHONK && model.output == nullptr) {
+        const llama_model * parent = ctx_parent ? llama_get_model(ctx_parent) : nullptr;
+        if (parent == nullptr || parent->output == nullptr || parent->output->ne[0] != hparams.n_embd) {
+            throw std::runtime_error("this NemoChonk MTP head has no output matrix and needs the target context");
+        }
+        const_cast<llama_model &>(model).output = parent->output; // the target outlives the draft
+    }
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {

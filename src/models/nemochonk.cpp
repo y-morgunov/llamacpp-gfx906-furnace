@@ -87,8 +87,8 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     const auto nf = nextn_flags(ml);
+    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, nf.trunk ? TENSOR_NOT_REQUIRED : 0); // a head can use that of the target
     if (nf.trunk && !ml.load_mtp) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
     }

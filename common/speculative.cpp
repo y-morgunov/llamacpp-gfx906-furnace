@@ -213,6 +213,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // (optional) finish the work that was put off until the next draft
+    virtual void flush(llama_seq_id /*seq_id*/) {}
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -2001,6 +2004,38 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // the catch-up of a short verification batch of the only sequence waits for the next draft and goes in the same decode
+    static constexpr int32_t N_LATE = 4;
+    const int32_t n_tail = getenv("LLAMA_MTP_TAIL") ? atoi(getenv("LLAMA_MTP_TAIL")) : 512;
+    struct late_token {
+        llama_token        id;
+        llama_pos          pos;
+        std::vector<float> h; // target row of the token before
+    };
+    std::vector<late_token> late;
+
+    void late_add() {
+        for (const auto & t : late) {
+            const int32_t idx = batch.add(t.id, t.pos, 0, false);
+            batch.set_embd_state(idx, { t.h.data(), 1, (size_t) n_embd });
+        }
+    }
+
+    void flush(llama_seq_id seq_id) override {
+        if (seq_id != 0 || late.empty()) {
+            return;
+        }
+        if (late[0].pos == llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), 0) + 1) {
+            batch.clear();
+            late_add();
+            const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 0) {
+                SPC_ERR("llama_process(ctx_dft) failed rc=%d (pos=%d)\n", (int) rc, (int) late[0].pos);
+            }
+        }
+        late.clear();
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2140,6 +2175,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const int32_t n_tokens = batch_in.size();
 
+        while (!late.empty() && late.back().pos >= batch_in.tokens[0].pos[0]) {
+            late.pop_back(); // removed since then
+        }
+        flush(0);
+
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
@@ -2159,6 +2199,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
+        // the middle of a prompt: nothing to wait for, the head starts at the first batch that is not full
+        if (n_tail > 0 && dev_rows && n_seq == 1 && n_tokens > n_tail && n_tokens == n_batch_tgt &&
+                std::none_of(batch_in.tokens.begin(), batch_in.tokens.end(), [](const common_batch::token & t) { return t.output; })) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, -1, -1);
+            verify_h_rows[0] = 0;
+            std::fill(pending_h[0].begin(), pending_h[0].end(), 0.0f);
+            return true;
+        }
+
+        const bool wait = dev_rows && n_seq == 1 && n_tokens <= N_LATE && std::all_of(batch_in.tokens.begin(), batch_in.tokens.end(),
+                [](const common_batch::token & t) { return t.output && t.id != LLAMA_TOKEN_NULL; });
+        if (wait) {
+            auto & h = verify_h[0];
+            h.resize((size_t) n_tokens * n_embd);
+            llama_get_embeddings_nextn_rows(ctx_tgt, 0, n_tokens, h.data());
+            for (int k = 0; k < n_tokens; ++k) {
+                const float * row = k == 0 ? pending_h[0].data() : h.data() + (size_t) (k - 1) * n_embd;
+                late.push_back({ batch_in.tokens[k].id, batch_in.tokens[k].pos[0], std::vector<float>(row, row + n_embd) });
+            }
+            verify_h_rows[0] = n_tokens;
+            std::memcpy(pending_h[0].data(), h.data() + (size_t) (n_tokens - 1) * n_embd, row_bytes);
+            return true;
+        }
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
@@ -2181,7 +2245,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
-            for (int k = 0; k < n_tokens; ++k) {
+            // of a long batch of the only sequence the head reads just the end, the reading of a prompt would take a third longer
+            const int k0 = n_tail > 0 && dev_rows && n_seq == 1 && n_tokens > n_tail ? n_tokens - n_tail : 0;
+            if (k0 > 0) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, -1, -1);
+            }
+
+            for (int k = k0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
@@ -2309,10 +2379,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            const bool pad = params.n_max == 1 && late.size() == 1;
+            if (!late.empty()) {
+                late_add();
+                late.clear();
+            }
+
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
 
             i_last[seq_id] = idx;
+
+            if (pad) { // the same graph after a rejected and an accepted draft, the caller removes the positions from pos0 on
+                batch.set_embd_state(batch.add(dp.id_last, dp.pos0 + 1, seq_id, false), { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
@@ -2454,7 +2534,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
-        if (dev_rows) {
+        const bool on_host = !late.empty();
+        if (on_host && late.size() > (size_t) i_h + 1) {
+            late.resize(i_h + 1);
+        }
+        if (dev_rows && !on_host) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
@@ -3882,6 +3966,16 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->flush(seq_id);
+    }
 }
 
 void common_speculative_draft(common_speculative * spec) {
