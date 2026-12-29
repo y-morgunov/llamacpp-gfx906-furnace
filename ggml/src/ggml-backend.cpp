@@ -1369,7 +1369,9 @@ struct ggml_backend_sched {
 // the wait for the older one is on the device, so more copies would only take memory
 static bool ggml_backend_sched_two_copies(ggml_backend_sched_t sched, const struct ggml_tensor * src) {
     // not by the size of the batch: another number of copies than in the reserved graph would allocate the graph anew
-    return sched->n_copies >= 4 && sched->n_copies % 2 == 0 && ggml_nrows(src) > 1 && ggml_row_size(src->type, src->ne[0]) >= 8192 &&
+    // nor by the used part of the context, which is the width of an attention mask
+    const bool mask = (src->flags & GGML_TENSOR_FLAG_INPUT) && (src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_F32);
+    return sched->n_copies >= 4 && sched->n_copies % 2 == 0 && ggml_nrows(src) > 1 && (mask || ggml_row_size(src->type, src->ne[0]) >= 8192) &&
         (src->buffer == NULL || ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 }
 

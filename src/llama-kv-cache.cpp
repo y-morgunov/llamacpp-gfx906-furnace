@@ -1348,7 +1348,7 @@ bool llama_kv_cache::get_seen_cells(const slot_info & sinfo, const llama_ubatch 
 }
 
 uint32_t llama_kv_cache::get_n_kv_min_prompt() const {
-    // the scheduler keeps two copies of a mask with rows of 8 KB and more, as in the reserved graph
+    // short and long prompts get graphs of the same shape
     return model.arch == LLM_ARCH_NEMOCHONK ? GGML_PAD(hparams.indexer_top_k + 1, 4096) : 0;
 }
 
