@@ -2906,6 +2906,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (moe_tier) {
             moe_tier->more((int64_t) n_tokens_all - n_tokens_prev - ubatch.n_tokens);
         }
+        if (model.embd_rows && ubatch.n_tokens < n_tokens_all) {
+            const int64_t window = 4*cparams.n_ubatch, end = n_tokens_prev + ubatch.n_tokens;
+            model.batch_ahead(balloc->get_batch(), n_tokens_prev == 0 ? end : n_tokens_prev + window, std::min<int64_t>(end + window, n_tokens_all));
+        }
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 

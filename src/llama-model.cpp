@@ -1,5 +1,7 @@
 #include "llama-model.h"
 
+#include "llama-rows.h"
+
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
@@ -1534,6 +1536,8 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
     }
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
 }
+
+void llama_model::batch_ahead(const llama_batch &, int64_t, int64_t) const {}
 
 llama_model::~llama_model() {
     for (auto * lora : loras) {

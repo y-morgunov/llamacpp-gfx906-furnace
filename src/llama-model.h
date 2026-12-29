@@ -1039,6 +1039,12 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+    // per_layer_tok_embd left in its file, read by rows
+    std::unique_ptr<struct llama_rows> embd_rows;
+
+    // the tokens [first, last) of the batch come next: start reading what they need
+    virtual void batch_ahead(const llama_batch & batch, int64_t first, int64_t last) const;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
