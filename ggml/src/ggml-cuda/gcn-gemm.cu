@@ -1,3 +1,4 @@
+#include "gcn-nsp.cuh"
 #include "gcn-gemm.cuh"
 #include "gcn-q8.cuh"
 
@@ -380,7 +381,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(64))) __launch_bounds__(64
     auto locate = [&]() MOE_INL {
         uint32_t rg, st, nst;
         place(lt, rg, st, nst);
-        const uint32_t KP = GQ_ARG(K)/64, R = GQ_ARG(R), nsub = 2*KP, nsp = (nsub & (nsub - 1)) == 0 ? nsub + 1 : nsub;
+        const uint32_t KP = GQ_ARG(K)/64, R = GQ_ARG(R), nsub = 2*KP, nsp = ggml_cuda_repack_nsp(nsub);
         const uint32_t pass = MIX && ls >= KP ? 1 : 0, lk = ls - pass*KP;
         const uint32_t r = MIX ? (2*pass + (row >> 6))*GQ_E + rg*64 + lane : min(rg*GQ_RN + row, R - 1);
         vq = r*(nsp*32) + part*8;

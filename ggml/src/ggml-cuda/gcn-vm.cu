@@ -1,3 +1,4 @@
+#include "gcn-nsp.cuh"
 #include "gcn-vm.cuh"
 #include "gcn-df.cuh"
 #include "repack-gcn.cuh"
@@ -284,7 +285,7 @@ static void vm_copy_inputs(ggml_backend_cuda_context & ctx) {
 
 static int64_t vm_nsp(int64_t K) {
     const int64_t n = K/32;
-    return (n & (n - 1)) == 0 ? n + 1 : n;
+    return ggml_cuda_repack_nsp(n);
 }
 static size_t vm_sm_off(int64_t rows, int64_t K) { return (size_t) rows*vm_nsp(K)*16; }
 static size_t vm_dd_off(int64_t rows, int64_t K) { return ((size_t) rows*vm_nsp(K)*18 + 3) & ~(size_t) 3; }

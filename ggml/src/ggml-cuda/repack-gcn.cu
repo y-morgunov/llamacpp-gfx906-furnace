@@ -1,3 +1,4 @@
+#include "gcn-nsp.cuh"
 #include <atomic>
 #include <mutex>
 #include "gcn-gemm.cuh"
@@ -32,7 +33,7 @@
 // all repacked types.
 static __host__ __device__ inline int64_t repack_q4k_nsp(const int64_t ne0) {
     const int64_t n_sub = ne0 / 32;
-    return (n_sub & (n_sub - 1)) == 0 ? n_sub + 1 : n_sub;
+    return ggml_cuda_repack_nsp(n_sub);
 }
 
 // Plane bytes per type:
@@ -717,7 +718,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
 
     const size_t     plane = (size_t) ne1 * nsp;
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
@@ -872,7 +873,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5k_repacked(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
 
     const size_t     plane = (size_t) ne1 * nsp;
@@ -1010,7 +1011,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_nib_repacked(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint16_t * dp  = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 16);
 
@@ -1078,7 +1079,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_nib_repacked_glu(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint8_t * wb[2] = { wup, wgate };
 
     float acc[2][ROWS] = {};
@@ -1164,7 +1165,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
 
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint32_t * qhp = reinterpret_cast<const uint32_t *>(wbase + (size_t) ne1 * nsp * 16);
@@ -1280,7 +1281,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_seg(
     }
     constexpr int ROWS_PER_BLOCK = 256 / SEG;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
 
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint32_t * qhp = reinterpret_cast<const uint32_t *>(wbase + (size_t) ne1 * nsp * 16);
@@ -1340,7 +1341,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_pack(
         GGML_UNUSED_VARS(ids_src1, expert_stride, xs_id, dst_s1);
     }
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t rpb   = 256u / n_sub; // rows per group
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint32_t * qhp = reinterpret_cast<const uint32_t *>(wbase + (size_t) ne1 * nsp * 16);
@@ -1425,7 +1426,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q5_1_repacked_down_red
 #if defined(GGML_USE_HIP) && defined(GCN)
     __shared__ float red[R][256];
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t tid = threadIdx.x;
     const uint32_t e   = tid / n_sub;
     const uint32_t sb  = tid - e * n_sub;
@@ -1510,7 +1511,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_pack(
     y     += (size_t) a * dst_s1;
 
     const uint32_t n_sub   = ne0 >> 5;
-    const uint32_t nsp     = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp     = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
     const uint32_t rpb     = 256u / n_sub;
     const size_t   plane   = (size_t) ne1 * nsp;
@@ -1728,7 +1729,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q6k_repacked(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
 
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
@@ -1871,7 +1872,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q3k_repacked(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
 
     const uint2    * lo2p = reinterpret_cast<const uint2 *>(wbase);
@@ -1974,7 +1975,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_seg(
     }
     constexpr int ROWS_PER_BLOCK = 256 / SEG;
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
 
     const int4     * qs4     = reinterpret_cast<const int4 *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
@@ -2020,7 +2021,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_splitk(
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
 
@@ -2120,7 +2121,7 @@ static __global__ void __launch_bounds__(64) mul_mat_vec_q8_0_repacked_rowu(
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
     const int lane = threadIdx.x % LANES;
@@ -2181,7 +2182,7 @@ static __global__ void __launch_bounds__(64) mul_mat_vec_q8_0_repacked_multi(
     const uint32_t  row   = blockIdx.x - args.start[t];
 
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
     const int lane = threadIdx.x;
@@ -2227,7 +2228,7 @@ static __global__ void __launch_bounds__(64) mul_mat_vec_q8_0_repacked_multi_u(
     const uint32_t  row   = blockIdx.x - args.start[t];
 
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
     const uint32_t lane   = threadIdx.x;
@@ -2312,7 +2313,7 @@ static __global__ void __launch_bounds__(64 * NWAVES) mul_mat_vec_q8_0_repacked(
         GGML_UNUSED_VARS(ids_src1, ids_dst, expert_bounds, n_expert, expert_stride, xs_id, dst_s1);
     }
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
 
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(
@@ -2423,7 +2424,7 @@ static __global__ void __launch_bounds__(256, MIN_BLOCKS) mul_mat_vec_q4k_repack
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
 
     const uint8_t * wb[2] = { wup, wgate };
@@ -2542,7 +2543,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_glu(
         const uint32_t ne0, const uint32_t ne1, const int glu_op) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
 
     const uint8_t * wb[2] = { wup, wgate };
 
@@ -2611,7 +2612,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_glu_u(
         const uint32_t ne0, const uint32_t ne1, const int glu_op) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const uint8_t * wb[2] = { wup, wgate };
     const uint32_t wave = threadIdx.x >> 6;
     const uint32_t lane = threadIdx.x & 63;
@@ -2680,7 +2681,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked_glu16(
         const size_t expert_stride, const uint32_t xs_id, const uint32_t dst_s1) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     constexpr uint32_t n_sub   = LANES * ITERS;
-    constexpr uint32_t nsp     = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    constexpr uint32_t nsp     = ggml_cuda_repack_nsp(n_sub);
     constexpr uint32_t n_super = n_sub / 8;
     const uint32_t a = blockIdx.y;
     const uint32_t e = (uint32_t) ids[a];
@@ -2750,7 +2751,7 @@ static __global__ void __launch_bounds__(512) mul_mat_vec_q4k_repacked_glu16_q8(
         block_q8_1 * __restrict__ yq, const uint32_t yq_stride) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     constexpr uint32_t n_sub   = LANES * ITERS;
-    constexpr uint32_t nsp     = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    constexpr uint32_t nsp     = ggml_cuda_repack_nsp(n_sub);
     constexpr uint32_t n_super = n_sub / 8;
     constexpr int ROWS = 512 / LANES;
     static_assert(ROWS == QK8_1, "one q8_1 block of outputs per launch block");
@@ -2840,7 +2841,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q4k_repacked_glu16_ded
         return;
     }
     constexpr uint32_t n_sub   = LANES * ITERS;
-    constexpr uint32_t nsp     = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    constexpr uint32_t nsp     = ggml_cuda_repack_nsp(n_sub);
     constexpr uint32_t n_super = n_sub / 8;
     const uint8_t * wb[2] = { wup + (size_t) e * expert_stride, wgate + (size_t) e * expert_stride };
 
@@ -2991,7 +2992,7 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
     }
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
     const size_t     plane = (size_t) ne1 * nsp;
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
@@ -3153,7 +3154,7 @@ mmq_gemm_q4k_repacked_id_w1(
     wbase += (te >> 12) * expert_stride;
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
     const size_t     plane = (size_t) ne1 * nsp;
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
@@ -3310,7 +3311,7 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
     }
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
     const size_t     plane = (size_t) ne1 * nsp;
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
@@ -3468,7 +3469,7 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
     }
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint32_t * qhp = reinterpret_cast<const uint32_t *>(wbase + (size_t) ne1 * nsp * 16);
     const half2    * dmp = reinterpret_cast<const half2 *>(wbase + (size_t) ne1 * nsp * 20);
@@ -3635,7 +3636,7 @@ static __global__ void __launch_bounds__(GEMM_SG_WG) mmq_gemm_repacked_sgpr(
     const uint32_t tok0 = (blockIdx.x % gy) * GEMM_SG_TOKS + wave * GEMM_SG_TN;
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
 
     const int      lr   = t / GEMM_SG_KB;
     const int      lk   = t % GEMM_SG_KB;
@@ -3742,7 +3743,7 @@ static __global__ void __launch_bounds__(256, 2) mmq_gemm_nib_repacked(
     const uint32_t tok0 = blockIdx.y * (16 * TN_);
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint16_t * dp  = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 16);
 
@@ -3863,7 +3864,7 @@ static __global__ void __launch_bounds__(256, 2) mmq_gemm_q6k_repacked(
     }
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
     const uint4    * nib = reinterpret_cast<const uint4 *>(wbase);
     const uint2    * h2p = reinterpret_cast<const uint2 *>(
@@ -4036,7 +4037,7 @@ static __global__ void __launch_bounds__(256, 2) mmq_gemm_q3k_repacked(
     }
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
     const uint2    * lo2p = reinterpret_cast<const uint2 *>(wbase);
     const uint32_t * hi1p = reinterpret_cast<const uint32_t *>(
@@ -4208,7 +4209,7 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? 2 : 3) mmq_gemm_q8_0_rep
     }
 
     const uint32_t n_sub = ne0 >> 5;
-    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp   = ggml_cuda_repack_nsp(n_sub);
     const uint4    * qsp = reinterpret_cast<const uint4 *>(wbase);
     const uint16_t * dp  = reinterpret_cast<const uint16_t *>(
         wbase + (size_t) ne1 * nsp * 32);
@@ -4431,7 +4432,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_splitk_n
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1, const uint32_t x_stride) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
 
@@ -4485,7 +4486,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_flat_nc(
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1, const uint32_t x_stride) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const uint32_t nb  = ne0 >> 5;
-    const uint32_t nsp = ((nb & (nb - 1u)) == 0u) ? (nb + 1u) : nb;
+    const uint32_t nsp = ggml_cuda_repack_nsp(nb);
     const int4     * qs4     = reinterpret_cast<const int4 *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
     const uint32_t R    = 256 / nb;
@@ -4555,7 +4556,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_nc(
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1, const uint32_t x_stride) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
     const int lane = threadIdx.x % 64;
@@ -4645,7 +4646,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_multi_nc
     const uint8_t * __restrict__ wbase = args.w[t];
     float * __restrict__ y = args.y[t];
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(wbase);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(wbase + (size_t) ne1 * nsp * 32);
     const int lane = threadIdx.x % 64;
@@ -4735,7 +4736,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_lds_nc(
     const uint32_t ne1   = args.ne1[t];
     const bool wave_ok   = row0 < ne1; // an idle wave still joins the barriers
     const uint32_t n_blocks = ne0 >> 5;
-    const uint32_t nsp = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp = ggml_cuda_repack_nsp(n_blocks);
     const int      * qs_int  = reinterpret_cast<const int *>(args.w[t]);
     const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(args.w[t] + (size_t) ne1 * nsp * 32);
     const uint32_t n_half = n_blocks * 2;
@@ -4863,7 +4864,7 @@ static __global__ void __launch_bounds__(64 * WAVES) mul_mat_vec_q8_0_repacked_l
         }
     }
     __syncthreads();
-    const uint32_t nsp  = ((n_blocks & (n_blocks - 1u)) == 0u) ? (n_blocks + 1u) : n_blocks;
+    const uint32_t nsp  = ggml_cuda_repack_nsp(n_blocks);
     const int      lane = threadIdx.x % 64;
     const uint32_t step = gridDim.x * WAVES;
 
@@ -5027,7 +5028,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_kq_repacked_nc(
     const int lane = threadIdx.x & 63;
     const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
     const uint32_t n_sub   = ne0 >> 5;
-    const uint32_t nsp     = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint32_t nsp     = ggml_cuda_repack_nsp(n_sub);
     const uint32_t n_super = n_sub >> 3;
     const size_t   plane   = (size_t) ne1 * nsp;
 

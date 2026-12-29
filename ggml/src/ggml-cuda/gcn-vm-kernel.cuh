@@ -2,6 +2,8 @@
 
 // persistent decode kernel for gfx906: one launch per card runs a whole token graph
 
+#include "gcn-nsp.cuh"
+
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
@@ -311,7 +313,7 @@ static __device__ __forceinline__ void vm_op_mv_q4k(const VM_C vm_ins & I, uint8
     constexpr int P = 4;
     const int tid = threadIdx.x, qw = tid >> 4, l = tid & 15;
     const int rows = I.n[0], K = I.n[1], cap = I.n[2];
-    const int nsub = K >> 5, G = nsub >> 4, nsp = (nsub & (nsub - 1)) ? nsub : nsub + 1, nsup = nsub >> 3;
+    const int nsub = K >> 5, G = nsub >> 4, nsp = ggml_cuda_repack_nsp(nsub), nsup = nsub >> 3;
     const uint64_t host = I.p[5];
 
     uint8_t  * xl   = lds;

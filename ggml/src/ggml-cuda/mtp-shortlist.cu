@@ -1,3 +1,4 @@
+#include "gcn-nsp.cuh"
 #include "mtp-shortlist.cuh"
 #include "repack-gcn.cuh"
 
@@ -23,7 +24,7 @@ static constexpr int MTP_MAX_K         = 65504; // keeps normalized FP16 sum bou
 
 static __host__ __device__ inline int64_t mtp_repack_nsp(const int64_t K) {
     const int64_t n_sub = K / 32;
-    return (n_sub & (n_sub - 1)) == 0 ? n_sub + 1 : n_sub;
+    return ggml_cuda_repack_nsp(n_sub);
 }
 
 __device__ __forceinline__ ggml_cuda_thread_mask_t mtp_subwarp_mask() {
