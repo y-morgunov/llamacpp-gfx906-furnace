@@ -284,8 +284,10 @@ bool llama_step::takes(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_co
     if ((ubatch.n_tokens != 1 && pimpl->fb == nullptr) || ubatch.token == nullptr || ubatch.embd != nullptr || ubatch.pos == nullptr || ubatch.n_seq_id[0] != 1 || !pimpl->heads.takes(ubatch)) {
         return false;
     }
-    if (pimpl->cand >= 0 && ubatch.n_tokens == 1 && (ubatch.pos[0] + 1)/pimpl->ratio[pimpl->cand] > 16384) {
-        return false;
+    for (const int r : pimpl->ratio) {
+        if (ubatch.n_tokens == 1 && (ubatch.pos[0] + 1)/r > DS1_ROWS) {
+            return false;
+        }
     }
     for (const auto * p : { &mctx.get_csa_plan(), &mctx.get_hca_plan() }) {
         if (!p->state_restore_src_idxs.empty() || !p->state_snapshot_src_idxs.empty()) {

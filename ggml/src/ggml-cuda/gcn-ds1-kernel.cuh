@@ -63,6 +63,7 @@ enum : int { // LDS
     D_NR  = D_K + 1024,                 // the new compressed row, fp16 [640]
     D_Y   = D_NR + 1280,                // output of the half layer [24]
     D_ID  = D_Y + 96,                   // experts [6], weights [6]
+    D_BL  = D_ID + 48,                  // blocks of 8 compressed rows to pick from: number, then a byte for each of the own ones
     D_W   = 12288,                      // work area, up to Q4_L_DEAD
     // rows of the experts
     D_TB  = D_W,                        // bias [384], places [384], cards [384 bytes]
@@ -75,7 +76,8 @@ enum : int { // LDS
     D_HU  = D_GR,                       // hidden units of the experts
     D_HP  = D_HU + 27648,
 };
-static_assert(D_ID + 48 <= D_W && D_FP + 4096 <= Q4_L_DEAD && D_HP + 2560 <= Q4_L_DEAD, "");
+static constexpr int DS_BLOCKS = 2048; // of the rows, that an index layer picks for the ones behind it
+static_assert(D_BL + 4 + 256 <= D_W && D_FP + 4096 <= Q4_L_DEAD && D_HP + 2560 <= Q4_L_DEAD, "");
 
 #ifdef GCN
 #ifdef DS_PROF
@@ -886,7 +888,12 @@ DS_FN uint32_t ds_select(const ds_args & A, VM_L const uint32_t * SC, VM_L uint3
 DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32_t tok, uint32_t tsel) {
     DS_PART("index");
     const int t = v2_tid(), b = q4_bid(), l = t & 63, wv = ds_wave(), vis = A.vis[Y.src], fresh = A.row[Y.src];
-    const int n = vis > b ? (vis - b + Q4_NB - 1)/Q4_NB : 0; // rows b, b + 60, ...
+    const int  nb   = (vis + 7) >> 3, own_b = nb > b ? (nb - b + Q4_NB - 1)/Q4_NB : 0; // blocks of 8 rows b, b + 60, ...
+    const bool many = vis > DS_BLOCKS*8, few = many && (Y.choose & 4);                 // few: only the blocks that an earlier layer has picked
+    VM_L uint32_t * const BN = (VM_L uint32_t *) (L + D_BL);
+    VM_L uint8_t *  const BL = (VM_L uint8_t *) (BN + 1);
+    const int  n    = 8*(few ? (int) BN[0] : own_b);
+    auto row_of = [&](int i) DS_INL { const int j = i >> 3; return ((few ? (int) BL[j & 255] : j)*Q4_NB + b)*8 + (i & 7); };
     VM_L v2_u2 * const Q = (VM_L v2_u2 *) (L + D_W);  // fp16 [32][128]
     VM_L float * const W = (VM_L float *) (L + D_W + 8192);
     VM_L uint32_t * const SC = (VM_L uint32_t *) (L + D_W + 8192 + 128), * const HS = SC + 2048;
@@ -898,8 +905,8 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
     const float w = W[l & 31];
 #pragma clang loop unroll(disable)
     for (int i0 = wv*64; i0 < n; i0 += 512) {
-        const int  i   = i0 + l, row = b + Q4_NB*i;
-        const bool ok  = i < n, own = row == fresh;
+        const int  i   = i0 + l, row = row_of(i);
+        const bool ok  = i < n && row < vis, own = row == fresh;
         const uint64_t p = Y.rows + (uint64_t) (ok ? row : 0)*DS_ROW + 1024;
         float acc[32];
 #pragma unroll
@@ -940,9 +947,42 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
         if (ok) {
             const uint32_t u = (uint32_t) (o ^ ((o >> 31) & 0x7fffffff)) ^ 0x80000000u;
             SC[i] = u == 0 ? 1u : u;
+        } else if (i < n) {
+            SC[i] = 0;
         }
     }
     q4_lsync();
+    if (many && (Y.choose & 2)) { // the blocks with the best rows and the newest one
+        VM_L uint32_t * const BM = (VM_L uint32_t *) (L + D_W);
+        if (t < 256) {
+            uint32_t x = 0;
+            if (t < own_b) {
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const uint32_t y = SC[t*8 + j];
+                    x = y > x ? y : x;
+                }
+                x = t*Q4_NB + b == (vis - 1) >> 3 ? 0xFFFFFFFFu : x;
+            }
+            BM[t] = x;
+        }
+        q4_lsync();
+        const bool     take = ds_select(A, BM, HS, own_b, DS_BLOCKS, tsel + 5) & 1;
+        const uint64_t mb   = __builtin_amdgcn_ballot_w64(take);
+        q4_lsync();
+        if (l == 0) {
+            HS[t >> 6] = __builtin_popcountll(mb);
+        }
+        q4_lsync();
+        int sum, at = q4_before(HS, sum);
+        if (take) {
+            BL[at + q4_mbcnt(mb)] = (uint8_t) t;
+        }
+        if (t == 0) {
+            BN[0] = (uint32_t) sum;
+        }
+        q4_lsync();
+    }
     const uint32_t sel = ds_select(A, SC, HS, n, DA_TOP, tsel);
     // places in the list: the blocks one after another
     uint64_t m[4];
@@ -978,7 +1018,7 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
     for (int k = 0; k < 4; k++) {
         if ((sel >> k) & 1) {
             const int o = before + at + q4_mbcnt(m[k]);
-            ds_st8(A.x + DS_X_TOP + (uint32_t) o*8, (uint32_t) (b + Q4_NB*(t + 512*k)), tt);
+            ds_st8(A.x + DS_X_TOP + (uint32_t) o*8, (uint32_t) row_of(t + 512*k), tt);
         }
         at += __builtin_popcountll(m[k]);
     }
@@ -1929,7 +1969,7 @@ static __global__ void __launch_bounds__(Q4_NT, 1) __attribute__((amdgpu_num_vgp
         if (Y.choose) {
             if (A.vis[Y.src] > 0) {
                 ds_index(A, L, ds_lay(Y), tok, tsel);
-                tsel += 5;
+                tsel += (Y.choose & 2) ? 10 : 5;
             }
             ttop = tok;
         }

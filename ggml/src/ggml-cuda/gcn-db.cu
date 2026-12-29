@@ -766,9 +766,13 @@ static void db_dump(const int n) {
     }
     static FILE * f = fopen(name, "wb");
     static const int step = getenv("DB_DUMP_STEP") ? atoi(getenv("DB_DUMP_STEP")) : 64;
+    static const int from = getenv("DB_DUMP_FROM") ? atoi(getenv("DB_DUMP_FROM")) : 0;
     std::vector<float> v(20480);
     for (int i = 0; i < n; i++) {
         db_lane & l = B.lane[i];
+        if (l.pos + l.T <= from) {
+            continue;
+        }
         for (int t = 0; t < l.T; t++) {
             if ((l.first + t) % step != step - 1) {
                 continue;

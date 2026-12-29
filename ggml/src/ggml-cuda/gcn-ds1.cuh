@@ -84,7 +84,7 @@ struct ds_layer { // addresses are on the card itself
     uint64_t cw;                            // fp16: inputs of a compressed row, rows of 5120
     int32_t  nc;                            // their number / 4: 0, 32 or 64
     int32_t  ratio;
-    int32_t  fresh, choose;                 // makes a row, picks rows
+    int32_t  fresh, choose;                 // makes a row; 1: picks rows, + 2: and the blocks for the layers behind, + 4: from these blocks
     uint64_t iw;                            // fp16 8 x 5120: weights of the index heads
     uint64_t qb;                            // Q8_0 8192 x 1280
     uint64_t ib;                            // fp16 4096 x 1280, turned: [64 groups][8][20][64 rows]
