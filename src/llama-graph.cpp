@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-tier.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1776,6 +1777,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    moe_tier         (params.moe_tier),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2635,6 +2637,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
+
+    if (moe_tier != nullptr && type_op == LLM_FFN_SILU && !weight_before_ffn && !post_exp_norm && !up_exps_b && !gate_exps_b && !down_exps_b && loras->empty()) {
+        if (ggml_tensor * res = moe_tier->build(*this, il, cur, selected_experts, weights)) {
+            cb(res, "ffn_moe_out", il);
+            return res;
+        }
+    }
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :

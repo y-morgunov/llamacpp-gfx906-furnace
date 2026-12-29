@@ -229,6 +229,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
         // the wave of gate finishes the even tokens, that of up the odd ones, half of the tile at a time
         const size_t l0 = (size_t) store*IQ_QK + part*even + wave;
         char * o = IQ_ARG(qc) + l0*64, * od = IQ_ARG(qx) + l0*4;
+        const float limit = IQ_ARG(limit);
         auto part_of = [&](auto H) MOE_INL {
             constexpr int a0 = decltype(H)::value*(IQ_TN/4);
             __syncthreads();
@@ -243,7 +244,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
                 const float mine = wave ? acc[j + 1] : acc[j], other = xf[wave ^ 1][i][lane];
                 const float g = wave ? other : mine, u = wave ? mine : other;
                 uint32_t dd;
-                const uint32_t q = moe_quant64(ggml_cuda_op_silu_single(g)*u, dd);
+                const uint32_t q = moe_quant64(ggml_cuda_op_swiglu_clamp_single(g, u, limit), dd);
                 if ((lane & 3) == 0) {
                     *(uint32_t *) (o + j*64 + lane) = q;
                 }

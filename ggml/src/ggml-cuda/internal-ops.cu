@@ -3,6 +3,7 @@
 #include "gcn-gdp.cuh"
 #include "gcn-tka.cuh"
 #include "gcn-n6.cuh"
+#include "gcn-tier.cuh"
 #include "repack-gcn.cuh"
 
 #include <algorithm>
@@ -730,6 +731,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_tka",          ggml_cuda_tka_supported,                   ggml_cuda_tka                   },
     { "ggml_internal_hcs",          ggml_cuda_hcs_supported,                   ggml_cuda_hcs                   },
     { "ggml_internal_n6",           ggml_cuda_n6_supported,                    ggml_cuda_n6                    },
+    { "ggml_internal_moe_tier",     ggml_cuda_tier_supported,                  ggml_cuda_tier                  },
 #endif
     { "ggml_internal_mtp_sign_build",      ggml_cuda_internal_mtp_sign_build_supported,      ggml_cuda_internal_mtp_sign_build      },
     { "ggml_internal_mtp_sign_shortlist",  ggml_cuda_internal_mtp_sign_shortlist_supported,  ggml_cuda_internal_mtp_sign_shortlist  },

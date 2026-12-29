@@ -17,6 +17,7 @@ struct ggml_cuda_iq_args {
     const float *    w;       // [n_used, T] weights of the experts
     const int32_t *  slot_of; // places of the experts in units of 256 bytes from base, < 0: not in this pass
     int32_t          T, n_win;
+    float            limit;   // gate is at most this, up at most this in size
     const uint8_t *  base;
     uint32_t         share, down; // bytes of a share, where its columns of down start
     float *          y;       // [NE, T] sum of the experts
@@ -46,6 +47,7 @@ struct ggml_cuda_iq1_args {
     const float *   xd;
     const iq1_job * jobs;
     int32_t         n_jobs;
+    float           limit;
     uint32_t        down;   // where the columns of down start in a share
     int8_t *        hq;     // [n_jobs][256], the scales have the weight of the job
     float *         hd;     // [n_jobs][8]

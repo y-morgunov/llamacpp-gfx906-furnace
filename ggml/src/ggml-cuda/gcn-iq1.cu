@@ -97,7 +97,7 @@ static __global__ void __launch_bounds__(256) iq1_rows(const ggml_cuda_iq1_args 
     part[wave][lane] = acc;
     __syncthreads();
     if (wave == 0) {
-        const float v = ggml_cuda_op_silu_single(part[0][lane] + part[2][lane])*(part[1][lane] + part[3][lane]), m = warp_reduce_max<32>(fabsf(v)), d = m/127.0f;
+        const float v = ggml_cuda_op_swiglu_clamp_single(part[0][lane] + part[2][lane], part[1][lane] + part[3][lane], a.limit), m = warp_reduce_max<32>(fabsf(v)), d = m/127.0f;
         const uint32_t w = moe_pack_quad(m == 0.0f ? 0 : (int) roundf(v/d));
         const int o = (ij*4 + un)*64 + lane;
         if ((lane & 3) == 0) {
