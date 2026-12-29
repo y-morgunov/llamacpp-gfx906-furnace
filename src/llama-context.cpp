@@ -2595,7 +2595,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // prompt-sized batches get the worst-case allocator plan back, see sched_restore_worst_case()
-    if (batch_inp.tokens.size() >= 64) {
+    if (batch_inp.tokens.size() >= 8) {
         sched_restore_worst_case();
     }
 
@@ -2869,7 +2869,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // a reallocation earlier in this batch (a multi-sequence decode ubatch ahead of the prompt tokens)
         // re-planned the allocator for that shape; every prompt ubatch after it would reallocate again
-        if (ubatch.n_tokens >= 64) {
+        if (ubatch.n_tokens >= 8) {
             sched_restore_worst_case();
         }
 

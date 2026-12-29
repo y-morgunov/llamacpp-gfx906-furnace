@@ -262,7 +262,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
 
 ggml_tensor * llama_model_nemochonk::graph::build_trunk_steps(llm_graph_input_mem_hybrid * inp, ggml_tensor * x) {
     static const bool plain = getenv("LLAMA_NEMOCHONK_PLAIN") != nullptr || getenv("LLAMA_NEMOCHONK_NO_STEPS") != nullptr;
-    if (plain || n_tokens < 48 || cparams.training || n_embd != 3072) {
+    if (plain || n_tokens < 2 || cparams.training || n_embd != 3072) {
         return nullptr;
     }
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), n_embd, 3, n_tokens, 1);

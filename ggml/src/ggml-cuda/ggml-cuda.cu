@@ -3725,7 +3725,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     static const bool no_f32_nc = getenv("GGML_CUDA_NO_F32_NC") != nullptr;
     // 2..16 columns (and chunked up to 128 for few-row gates or 32 for routers): each weight row
     // read once per chunk, avoiding rocBLAS's 25x slowdown on skinny F32 shapes (e.g. 2048x1).
-    const int64_t f32_nc_max = (ne01 <= 16 && ne00 >= 2048) ? 128 : (ne01 <= 1024 ? 32 : 16);
+    // The tiled kernel split over K is faster from 9 columns of a wide router.
+    const int64_t f32_nc_max = (ne01 <= 16 && ne00 >= 2048) ? 128 : (ne01 <= 1024 ? (ne01 >= 256 && ne00 >= 2048 ? 8 : 32) : 16);
     if (!no_f32_nc && GGML_CUDA_CC_IS_GCN(cc) && src0->type == GGML_TYPE_F32 && ne11 >= 2 && ne11 <= f32_nc_max && ne00 >= 1024 &&
             ne00 % 4 == 0 && ne01 <= 16384 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             nb00 == sizeof(float) && nb10 == sizeof(float) && nb01 % 16 == 0 && nb11 % 16 == 0 && nb0 == sizeof(float) &&

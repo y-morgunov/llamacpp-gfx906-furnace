@@ -5217,10 +5217,12 @@ static bool repack_route_cache_usable(ggml_backend_cuda_context & ctx, cudaStrea
 void ggml_cuda_drop_graphs(ggml_backend_cuda_context & ctx);
 static bool repack_rc_reserve(ggml_backend_cuda_context & ctx, ggml_cuda_repack_route_cache & rc, void ** buf, size_t * cap, size_t need, bool capturing);
 
+#define GQ_MIN_T 6 // tokens from which the kernel of gcn-gemm.cu is faster
+
 // prompt batches of Q8_0 matrices for the dense kernel of gcn-gemm.cu: columns at equal distances, all slices as one batch
 bool ggml_cuda_gq_takes(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     static const bool    off   = getenv("GGML_CUDA_NO_GQ_GEMM") != nullptr;
-    static const int64_t min_t = getenv("GGML_CUDA_GQ_MIN_T") ? atoll(getenv("GGML_CUDA_GQ_MIN_T")) : 48;
+    static const int64_t min_t = getenv("GGML_CUDA_GQ_MIN_T") ? atoll(getenv("GGML_CUDA_GQ_MIN_T")) : GQ_MIN_T;
     const ggml_tensor * a = dst->src[0];
     const ggml_tensor * x = dst->src[1];
     return !off && ggml_cuda_info().devices[ctx.device].warp_size == 64 && dst->op == GGML_OP_MUL_MAT && a->type == GGML_TYPE_Q8_0 &&
@@ -5367,7 +5369,7 @@ void ggml_cuda_hcs(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         y.data  = a.y[j];
         y.ne[0] = K; y.ne[1] = T; y.ne[2] = y.ne[3] = 1;
         y.nb[1] = K*sizeof(float); y.nb[2] = y.nb[3] = T*y.nb[1];
-        a.q[j]  = ggml_cuda_gq_reserve(ctx, &y, dst);
+        a.q[j]  = T >= GQ_MIN_T ? ggml_cuda_gq_reserve(ctx, &y, dst) : nullptr;
     }
     ggml_cuda_gq_hcs(a, ctx.stream());
 }
