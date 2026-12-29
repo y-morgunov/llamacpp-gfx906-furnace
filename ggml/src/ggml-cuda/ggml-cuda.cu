@@ -1305,50 +1305,96 @@ static ggml_cuda_bounce_buffer * ggml_cuda_get_bounce(int device) {
     return &b;
 }
 
-bool ggml_cuda_bounce_h2d(int device, void * dst, const void * src, size_t size) {
+struct ggml_cuda_piece {
+    void * dst; const void * src; size_t size;
+};
+
+// n pieces, packed into the halves of the buffer
+template <typename F>
+static bool ggml_cuda_bounce_h2d_n(int device, size_t n, const F & piece) {
     ggml_cuda_bounce_buffer * b = ggml_cuda_get_bounce(device);
     if (b == nullptr) {
         return false;
     }
     constexpr size_t C = ggml_cuda_bounce_buffer::CHUNK;
     std::lock_guard<std::mutex> lock(b->mtx);
-    for (size_t off = 0, k = 0; off < size; off += C, ++k) {
-        const size_t n = std::min(C, size - off);
-        char * h = b->host + (k & 1) * C;
-        if (k >= 2) {
-            CUDA_CHECK(cudaEventSynchronize(b->ev[k & 1])); // DMA out of this half is done
+    char * host = b->host;
+    size_t used = 0, k = 0;
+    for (size_t i = 0; i < n; i++) {
+        const ggml_cuda_piece p = piece(i);
+        for (size_t off = 0; off < p.size;) {
+            if (used == C) {
+                CUDA_CHECK(cudaEventRecord(b->ev[k & 1], cudaStreamPerThread));
+                used = 0;
+                if (++k >= 2) {
+                    CUDA_CHECK(cudaEventSynchronize(b->ev[k & 1])); // DMA out of this half is done
+                }
+            }
+            char * h = host + (k & 1)*C + used;
+            const size_t m = std::min(C - used, p.size - off);
+            memcpy(h, (const char *) p.src + off, m);
+            CUDA_CHECK(cudaMemcpyAsync((char *) p.dst + off, h, m, cudaMemcpyHostToDevice, cudaStreamPerThread));
+            off += m;
+            used = std::min<size_t>(C, GGML_PAD(used + m, 64));
         }
-        memcpy(h, (const char *) src + off, n);
-        CUDA_CHECK(cudaMemcpyAsync((char *) dst + off, h, n, cudaMemcpyHostToDevice, cudaStreamPerThread));
-        CUDA_CHECK(cudaEventRecord(b->ev[k & 1], cudaStreamPerThread));
     }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     return true;
 }
 
-static bool ggml_cuda_bounce_d2h(int device, void * dst, const void * src, size_t size) {
+template <typename F>
+static bool ggml_cuda_bounce_d2h_n(int device, size_t n, const F & piece) {
     ggml_cuda_bounce_buffer * b = ggml_cuda_get_bounce(device);
     if (b == nullptr) {
         return false;
     }
     constexpr size_t C = ggml_cuda_bounce_buffer::CHUNK;
     std::lock_guard<std::mutex> lock(b->mtx);
-    const size_t n_chunks = (size + C - 1) / C;
-    // DMA chunk k while copying chunk k-1 out of the other half
-    for (size_t k = 0; k <= n_chunks; ++k) {
-        if (k < n_chunks) {
-            const size_t off = k * C;
-            CUDA_CHECK(cudaMemcpyAsync(b->host + (k & 1) * C, (const char *) src + off, std::min(C, size - off),
-                cudaMemcpyDeviceToHost, cudaStreamPerThread));
-            CUDA_CHECK(cudaEventRecord(b->ev[k & 1], cudaStreamPerThread));
+    char * host = b->host;
+    std::vector<ggml_cuda_piece> parts[2];
+    size_t used = 0;
+    int    k    = 0;
+    auto drain = [&](const int half) {
+        if (!parts[half].empty()) {
+            CUDA_CHECK(cudaEventSynchronize(b->ev[half]));
+            for (const auto & p : parts[half]) {
+                memcpy(p.dst, p.src, p.size);
+            }
+            parts[half].clear();
         }
-        if (k > 0) {
-            const size_t j = k - 1, off = j * C;
-            CUDA_CHECK(cudaEventSynchronize(b->ev[j & 1]));
-            memcpy((char *) dst + off, b->host + (j & 1) * C, std::min(C, size - off));
+    };
+    // one half fills while the other one is copied out
+    auto flip = [&]() {
+        CUDA_CHECK(cudaEventRecord(b->ev[k], cudaStreamPerThread));
+        k ^= 1;
+        used = 0;
+        drain(k);
+    };
+    for (size_t i = 0; i < n; i++) {
+        const ggml_cuda_piece p = piece(i);
+        for (size_t off = 0; off < p.size;) {
+            if (used == C) {
+                flip();
+            }
+            char * h = host + k*C + used;
+            const size_t m = std::min(C - used, p.size - off);
+            CUDA_CHECK(cudaMemcpyAsync(h, (const char *) p.src + off, m, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+            parts[k].push_back({ (char *) p.dst + off, h, m });
+            off += m;
+            used = std::min<size_t>(C, GGML_PAD(used + m, 64));
         }
     }
+    flip();
+    drain(k ^ 1);
     return true;
+}
+
+bool ggml_cuda_bounce_h2d(int device, void * dst, const void * src, size_t size) {
+    return ggml_cuda_bounce_h2d_n(device, 1, [&](size_t) { return ggml_cuda_piece { dst, src, size }; });
+}
+
+static bool ggml_cuda_bounce_d2h(int device, void * dst, const void * src, size_t size) {
+    return ggml_cuda_bounce_d2h_n(device, 1, [&](size_t) { return ggml_cuda_piece { dst, src, size }; });
 }
 #endif // defined(GGML_USE_HIP)
 
@@ -1386,6 +1432,12 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_vm_settle();
 
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_bounce_h2d_n(ctx->device, n_copies, [&](size_t i) {
+            return ggml_cuda_piece { (char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size }; })) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1397,6 +1449,12 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_vm_settle();
 
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_bounce_d2h_n(ctx->device, n_copies, [&](size_t i) {
+            return ggml_cuda_piece { (char *) data + i*stride_data, (const char *) tensor->data + offset + i*stride_tensor, size }; })) {
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1407,6 +1465,12 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_vm_settle();
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_bounce_h2d_n(ctx->device, n_tensors, [&](size_t i) {
+            return ggml_cuda_piece { (char *) tensors[i]->data + offsets[i], data[i], sizes[i] }; })) {
+        return;
+    }
+#endif
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1433,6 +1497,12 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_vm_settle();
     ggml_cuda_set_device(ctx->device);
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_bounce_d2h_n(ctx->device, n_tensors, [&](size_t i) {
+            return ggml_cuda_piece { data[i], (const char *) tensors[i]->data + offsets[i], sizes[i] }; })) {
+        return;
+    }
+#endif
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
