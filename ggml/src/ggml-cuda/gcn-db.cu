@@ -898,6 +898,36 @@ static void db_free() {
         CUDA_CHECK(cudaFree(B.base[k]));
         B.base[k] = nullptr;
     }
+    auto drop = [](auto *& p) {
+        if (p) {
+            CUDA_CHECK(cudaFreeHost(p));
+            p = nullptr;
+        }
+    };
+    for (db_lane & l : B.lane) {
+        for (int j = 0; j < DX_KINDS; j++) {
+            for (int w = 0; w < DS_CARDS; w++) {
+                for (int k = 0; k < DS_CARDS; k += 2) {
+                    char *& a = l.x[j].host[w][k], *& b = l.x[j].host[w][k + 1];
+                    if (b == a) {
+                        b = nullptr;
+                    }
+                    drop(a);
+                    drop(b);
+                }
+            }
+        }
+        for (char *& p : l.embd) {
+            drop(p);
+        }
+        drop(l.lists);
+    }
+    for (char *& p : B.eng) {
+        drop(p);
+    }
+    for (float *& p : B.logits) {
+        drop(p);
+    }
     B.n_tokens = 0;
 }
 #endif

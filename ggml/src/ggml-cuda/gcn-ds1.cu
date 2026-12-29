@@ -145,7 +145,9 @@ static bool ds1_init(ggml_ds1_setup * s) {
     }
     for (int k = 0; k < DS_CARDS; k++) { // a pair writes to each other
         ggml_cuda_set_device(D.card[k].device);
-        if (hipDeviceEnablePeerAccess(D.card[k ^ 1].device, 0) != hipSuccess) {
+        const hipError_t e = hipDeviceEnablePeerAccess(D.card[k ^ 1].device, 0);
+        (void) cudaGetLastError();
+        if (e != hipSuccess && e != hipErrorPeerAccessAlreadyEnabled) {
             GGML_LOG_ERROR("%s: card %d has no access to card %d\n", __func__, D.card[k].device, D.card[k ^ 1].device);
             return false;
         }
