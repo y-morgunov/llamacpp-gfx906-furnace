@@ -3,6 +3,8 @@
 #include "ggml.h"
 #include "rope.cuh"
 
+#include <algorithm>
+
 struct rope_corr_dims {
     float v[2];
 };
@@ -885,6 +887,64 @@ static __global__ void rms_norm_mul_rope_f32(
     }
 }
 
+#if defined(GGML_USE_HIP)
+// The same for many rows of P*128 values on gfx906, a wave per row. NEOX pairs, mul is one row
+template <int P, typename D>
+static __global__ void __launch_bounds__(64) rms_norm_mul_rope_rows(const float * x, D * dst, const int64_t s01, const int64_t s02, const int64_t s1, const int64_t s2,
+        const uint32_t nrows, const uint32_t nchannels, const float eps, const float * mul, const int n_dims, const int32_t * pos, const float freq_scale, const float attn_factor,
+        const float theta_scale, const int64_t * row_indices, const int set_rows_stride, const int mrope, const mrope_sections sections) {
+    const int lane = threadIdx.x;
+    float m0[P], m1[P], pw[P];
+    int   at[P], i0[P], i1[P];
+#pragma unroll
+    for (int j = 0; j < P; j++) {
+        const int  k   = lane*P + j;
+        const bool rot = k < n_dims/2;
+        int p = 0;
+        if (mrope == 2) {
+            const int sector = k % (sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3]);
+            p = sector % 3 == 1 && sector < 3*sections.v[1] ? 1 : sector % 3 == 2 && sector < 3*sections.v[2] ? 2 : sector % 3 == 0 && sector < 3*sections.v[0] ? 0 : 3;
+        }
+        at[j] = nchannels*p;
+        pw[j] = rot ? powf(theta_scale, (float) k) : 0.0f; // the angle of the others is 0
+        i0[j] = rot ? k : 2*k;
+        i1[j] = rot ? k + n_dims/2 : 2*k + 1;
+        m0[j] = mul[i0[j]];
+        m1[j] = mul[i1[j]];
+    }
+    for (uint32_t r = blockIdx.x; r < nrows*nchannels; r += gridDim.x) {
+        const uint32_t channel = r/nrows, row = r - channel*nrows;
+        const float * xc = x + channel*s02 + row*s01;
+        D * dstc = dst + (set_rows_stride ? row*s1 + row_indices[channel]*set_rows_stride : channel*s2 + row*s1);
+        float x0[P], x1[P], s = 0.0f;
+        int   ps[P];
+#pragma unroll
+        for (int j = 0; j < P; j++) {
+            x0[j] = xc[i0[j]];
+            x1[j] = xc[i1[j]];
+            ps[j] = pos[channel + at[j]];
+        }
+#pragma unroll
+        for (int j = 0; j < P; j++) {
+            s += x0[j]*x0[j] + x1[j]*x1[j];
+        }
+#pragma unroll
+        for (int d = 1; d < 64; d *= 2) {
+            s += ggml_cuda_shfl_xor(s, d, 64);
+        }
+        const float scale = rsqrtf(s*(1.0f/(P*128)) + eps);
+#pragma unroll
+        for (int j = 0; j < P; j++) {
+            const float a = scale*x0[j]*m0[j], b = scale*x1[j]*m1[j];
+            float c, d;
+            rope_yarn<true>(ps[j]*pw[j], freq_scale, {}, 0, 0.0f, attn_factor, c, d);
+            dstc[i0[j]] = rope_store_cast<D>(a*c - b*d);
+            dstc[i1[j]] = rope_store_cast<D>(a*d + b*c);
+        }
+    }
+}
+#endif
+
 template <typename D>
 static void rms_norm_mul_rope_cuda(
         const float * x, D * dst,
@@ -907,6 +967,18 @@ static void rms_norm_mul_rope_cuda(
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
 
     const float theta_scale = powf(freq_base, -2.0f/n_dims);
+
+#if defined(GGML_USE_HIP)
+    if ((ncols == 128 || ncols == 256) && (n_dims == ncols || (n_dims < ncols && attn_factor == 1.0f)) && is_neox && mrope != 1 && freq_factors == nullptr && ext_factor == 0.0f && nsamples == 1 &&
+            mul_ncols == (uint32_t) ncols && mul_nrows*mul_nchannels*mul_nsamples == 1 && (int64_t) nrows*nchannels >= 128 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 64) {
+        const auto kernel = ncols == 128 ? rms_norm_mul_rope_rows<1, D> : rms_norm_mul_rope_rows<2, D>;
+        kernel<<<std::min(nrows*nchannels, 1440), 64, 0, stream>>>(x, dst, s01, s02, s1, s2, nrows, nchannels, eps, mul, n_dims, pos, freq_scale, attn_factor,
+            theta_scale, row_indices, set_rows_stride, mrope, sections);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
 
     const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
     const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);
