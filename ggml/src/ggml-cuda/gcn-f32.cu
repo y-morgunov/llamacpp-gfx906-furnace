@@ -169,7 +169,8 @@ static gf_args gf_make(const float * A, const float * B, float * C, const int M,
 size_t ggml_cuda_gcn_f32_scratch(const float * A, const float * B, const int64_t M, const int64_t N, const int64_t K, const int64_t lda, const int64_t ldb) {
     static const bool off = getenv("GGML_CUDA_NO_GCN_F32") != nullptr;
     if (off || M < 64 || N < 64 || K < 256 || K%GF_KS || lda%4 || ldb%4 || (uintptr_t) A%16 || (uintptr_t) B%16 ||
-            N > 16384 || (M + GF_ROWS)*lda*4 >= INT32_MAX || M*K*4 >= INT32_MAX || GF_TN*ldb*4 >= INT32_MAX || (M/GF_ROWS + 1)*(N/GF_TN + 1)*(K/GF_KS) >= INT32_MAX) {
+            M*N > 3 << 19 || // the kernel with a tile per group is faster there
+            (M + GF_ROWS)*lda*4 >= INT32_MAX || M*K*4 >= INT32_MAX || GF_TN*ldb*4 >= INT32_MAX || (M/GF_ROWS + 1)*(N/GF_TN + 1)*(K/GF_KS) >= INT32_MAX) {
         return 0;
     }
     const gf_args a = gf_make(A, B, nullptr, M, N, K, lda, ldb, M, nullptr);
