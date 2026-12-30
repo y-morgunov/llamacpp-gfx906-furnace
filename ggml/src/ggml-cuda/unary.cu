@@ -3,6 +3,8 @@
 #include "repack-gcn.cuh"
 #include "convert.cuh"
 
+#include <algorithm>
+
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
 }
@@ -116,22 +118,29 @@ static __device__ __forceinline__ float op_trunc(float x) {
     return trunc(x);
 }
 
+// Groups for k values, each thread goes through its share. On gfx906 a launch of more than about 2000 waves can end
+// 65536 clocks too late
+static int64_t unary_blocks(const int64_t k, const int block_size) {
+    const int64_t n = (k + block_size - 1) / block_size;
+#if defined(GGML_USE_HIP)
+    return std::min<int64_t>(n, 480*256/block_size);
+#else
+    return n;
+#endif
+}
+
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
     ggml_cuda_pdl_lc();
-    const int i = blockDim.x*blockIdx.x + threadIdx.x;
-
-    if (i >= k) {
-        return;
-    }
-
     ggml_cuda_pdl_sync();
-    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[i])));
+    for (int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x; i < k; i += int64_t(blockDim.x)*gridDim.x) {
+        dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[i])));
+    }
 }
 
 template <float (*op)(float), typename T>
 static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
-    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const int num_blocks = unary_blocks(k, CUDA_NEG_BLOCK_SIZE);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel<op, T>, launch_params, x, dst, k);
 }
@@ -324,18 +333,15 @@ void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 template <float (*op)(float), typename T>
 static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
     ggml_cuda_pdl_lc();
-    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
-
-    if (i >= k) {
-        return;
-    }
-
-    // perform base op and multiply with gate (either offset in same tensor or a separate one)
-    const int64_t j0 = (i / n) * o0 + (i % n);
-    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
-
     ggml_cuda_pdl_sync();
-    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
+    for (int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x; i < k; i += int64_t(blockDim.x)*gridDim.x) {
+        // perform base op and multiply with gate (either offset in same tensor or a separate one)
+        const bool    flat = o0 == n && o1 == n; // the division takes longer than the rest
+        const int64_t j0 = flat ? i : (i / n) * o0 + (i % n);
+        const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+
+        dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
+    }
 }
 
 // float unary*mul that also writes the result as q8_1 blocks for a repacked matvec consumer
@@ -343,21 +349,20 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
 template <float (*op)(float)>
 static __global__ void unary_gated_q8_kernel(const float * x, const float * g, float * dst, const int64_t k, const int64_t n,
         const int64_t o0, const int64_t o1, block_q8_1 * yq) {
-    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
-    if (i >= k) {
-        return;
-    }
-    const int64_t j0 = (i / n) * o0 + (i % n);
-    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
-    const float v = op(x[j0]) * g[j1];
-    dst[i] = v;
+    for (int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x; i < k; i += int64_t(blockDim.x)*gridDim.x) {
+        const bool    flat = o0 == n && o1 == n; // the division takes longer than the rest
+        const int64_t j0 = flat ? i : (i / n) * o0 + (i % n);
+        const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+        const float v = op(x[j0]) * g[j1];
+        dst[i] = v;
 
-    ggml_cuda_emit_q8_1(yq, i, v);
+        ggml_cuda_emit_q8_1(yq, i, v);
+    }
 }
 
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
-    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const int64_t num_blocks = unary_blocks(k, CUDA_GLU_BLOCK_SIZE);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
 }
@@ -777,7 +782,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
         void * yq = (k % QK8_1 == 0 && ggml_is_contiguous(mul_node)) ?
             ggml_cuda_repack_xq_emit_target(ctx, ctx.cur_cgraph, mul_node) : nullptr;
         if (yq != nullptr) {
-            const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+            const int64_t num_blocks = unary_blocks(k, CUDA_GLU_BLOCK_SIZE);
             unary_gated_q8_kernel<op><<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
                 (const float *) unary_src->data, (const float *) other_src->data, (float *) mul_node->data, k, nc,
                 unary_stride / sizeof(float), other_stride / sizeof(float), (block_q8_1 *) yq);

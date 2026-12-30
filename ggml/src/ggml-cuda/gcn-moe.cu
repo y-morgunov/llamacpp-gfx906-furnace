@@ -295,31 +295,33 @@ void ggml_cuda_moe_ffn(ggml_cuda_moe_args a, void * scratch, cudaStream_t stream
     CUDA_CHECK(cudaGetLastError());
 }
 
-// router-weighted sum of 8 experts, four values per lane
-static __global__ void __launch_bounds__(256) moe_reduce(const float * __restrict__ experts, const float * __restrict__ weights, float * __restrict__ dst) {
+// router-weighted sum of 8 experts, four values per lane; a group takes half of a token
+static __global__ void __launch_bounds__(256) moe_reduce(const float * __restrict__ experts, const float * __restrict__ weights, float * __restrict__ dst, const uint32_t n) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     typedef float f4 __attribute__((ext_vector_type(4)));
     typedef float f8 __attribute__((ext_vector_type(8), aligned(4)));
-    const size_t t   = blockIdx.x;
-    const size_t col = (blockIdx.y*256 + threadIdx.x)*4;
-    const f8 w = moe_sload<f8>((moe_sptr) (uintptr_t) (weights + t*8));
-    const float * e = experts + t*8*MOE_NE + col;
-    f4 x[8];
+    for (uint32_t u = blockIdx.x; u < n; u += gridDim.x) {
+        const size_t t   = u/(MOE_NE/1024);
+        const size_t col = (u%(MOE_NE/1024)*256 + threadIdx.x)*4;
+        const f8 w = moe_sload<f8>((moe_sptr) (uintptr_t) (weights + t*8));
+        const float * e = experts + t*8*MOE_NE + col;
+        f4 x[8];
 #pragma unroll
-    for (int i = 0; i < 8; i++) {
-        x[i] = *(const f4 *) (e + i*MOE_NE);
-    }
-    f4 s = x[0]*w[0];
-#pragma unroll
-    for (int i = 1; i < 8; i++) {
-#pragma unroll
-        for (int k = 0; k < 4; k++) {
-            s[k] = fmaf(x[i][k], w[i], s[k]);
+        for (int i = 0; i < 8; i++) {
+            x[i] = *(const f4 *) (e + i*MOE_NE);
         }
+        f4 s = x[0]*w[0];
+#pragma unroll
+        for (int i = 1; i < 8; i++) {
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+                s[k] = fmaf(x[i][k], w[i], s[k]);
+            }
+        }
+        *(f4 *) (dst + t*MOE_NE + col) = s;
     }
-    *(f4 *) (dst + t*MOE_NE + col) = s;
 #else
-    GGML_UNUSED(experts); GGML_UNUSED(weights); GGML_UNUSED(dst);
+    GGML_UNUSED(experts); GGML_UNUSED(weights); GGML_UNUSED(dst); GGML_UNUSED(n);
     NO_DEVICE_CODE;
 #endif
 }
@@ -330,7 +332,8 @@ bool ggml_cuda_moe_reduce(const float * experts, const float * weights, float * 
     if (off || n_embd != MOE_NE || n_used != 8 || ((uintptr_t) experts | (uintptr_t) dst) % 16 != 0) {
         return false;
     }
-    moe_reduce<<<dim3(n_tokens, MOE_NE/1024), 256, 0, stream>>>(experts, weights, dst);
+    const uint32_t n = n_tokens*(MOE_NE/1024);
+    moe_reduce<<<std::min(n, 480u), 256, 0, stream>>>(experts, weights, dst, n); // see unary_blocks about the limit
     CUDA_CHECK(cudaGetLastError());
     return true;
 #else

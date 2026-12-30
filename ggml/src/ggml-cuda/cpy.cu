@@ -1,6 +1,9 @@
 #include "cpy.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
+
+#include <algorithm>
+
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
@@ -40,6 +43,16 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne
     ggml_cuda_pdl_sync();
     cpy_1(cx + x_offset, cdst + dst_offset);
 }
+
+#if defined(GGML_USE_HIP)
+// rows of w*16 bytes to a contiguous tensor, n*16 bytes in all. No more than 2000 waves: a larger launch can end 65536 clocks too late
+static __global__ void cpy_rows(const char * src, char * dst, const size_t spitch, const uint32_t w, const uint32_t n) {
+    for (uint32_t i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x) {
+        const uint32_t row = i/w, col = i - row*w;
+        ((float4 *) dst)[i] = ((const float4 *) (src + row*spitch))[col];
+    }
+}
+#endif
 
 template <typename T>
 static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const int64_t ne,
@@ -426,6 +439,34 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     return spitch >= width && dpitch >= width;
 }
 
+#if defined(GGML_USE_HIP)
+// contiguous rows at equal distances to a contiguous tensor of any shape
+static bool ggml_cuda_cpy_as_rows(const ggml_tensor * src0, const ggml_tensor * src1, size_t & width, size_t & height, size_t & spitch) {
+    if (src0->type != src1->type || ggml_blck_size(src0->type) != 1 || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    width  = ggml_element_size(src0);
+    height = 1;
+    spitch = 0;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (src0->ne[d] == 1) {
+            continue;
+        }
+        if (height == 1 && src0->nb[d] == width) {
+            width *= src0->ne[d];
+        } else if (height == 1) {
+            spitch = src0->nb[d];
+            height = src0->ne[d];
+        } else if (src0->nb[d] == height*spitch) {
+            height *= src0->ne[d];
+        } else {
+            return false;
+        }
+    }
+    return height > 1 && spitch > width && (((uintptr_t) src0->data | (uintptr_t) src1->data | width | spitch) & 15) == 0 && width/16*height < (1u << 31);
+}
+#endif
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
@@ -474,6 +515,12 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         {
             CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
         }
+#if defined(GGML_USE_HIP)
+    } else if (ggml_cuda_cpy_as_rows(src0, src1, mc_width, mc_height, mc_spitch)) {
+        const uint32_t n = mc_width/16*mc_height;
+        cpy_rows<<<std::min((n + 255)/256, 480u), 256, 0, main_stream>>>(src0_ddc, src1_ddc, mc_spitch, mc_width/16, n);
+        CUDA_CHECK(cudaGetLastError());
+#endif
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
