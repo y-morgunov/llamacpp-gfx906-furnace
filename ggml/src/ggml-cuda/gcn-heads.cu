@@ -174,7 +174,11 @@ static size_t hd_layout(hd_card & c, char * base) {
     }
     place(c.sinks, (size_t) s.n_layer*HD_NH*4);
     for (int i = 0; i < s.n_src; i++) {
-        place(c.rows[i], (size_t) s.n_rows[i]*HD_ROW + 4096);
+        if (&c == &H.card[s.home[i]]) {
+            c.rows[i] = (char *) s.rows[i];
+        } else {
+            place(c.rows[i], (size_t) s.n_rows[i]*HD_ROW + 4096);
+        }
     }
     place(c.xq,    ggml_cuda_gq_x_size(HD_Q, T) + 4096);
     place(c.xi,    ggml_cuda_di_x_size(T) + 4096);
@@ -348,8 +352,10 @@ static void hd_refill(hd_card & h, const int src, const char * comp, const int64
         tier_to_host(H.stage, comp + i*HD_ROW, n, h.down);
         CUDA_CHECK(cudaStreamSynchronize(h.down));
         for (hd_card & c : H.card) {
-            ggml_cuda_set_device(c.device);
-            hd_fetch(H.stage, c.rows[src] + i*HD_ROW, n, c.down);
+            if (c.rows[src] != comp) {
+                ggml_cuda_set_device(c.device);
+                hd_fetch(H.stage, c.rows[src] + i*HD_ROW, n, c.down);
+            }
         }
         for (hd_card & c : H.card) {
             ggml_cuda_set_device(c.device);
@@ -504,7 +510,7 @@ static void heads_run(const int kh, const int il, const float * qr, const int64_
                 hd_fetch(r.rows, c.rows[L.src] + first*HD_ROW, n_new*HD_ROW, s);
             }
             r.x_got[k].record(s);
-        } else if (n_new > 0) {
+        } else if (n_new > 0 && c.rows[L.src] != comp) {
             CUDA_CHECK(cudaMemcpyAsync(c.rows[L.src] + first*HD_ROW, comp + first*HD_ROW, n_new*HD_ROW, cudaMemcpyDeviceToDevice, s));
         }
         if (choose) {

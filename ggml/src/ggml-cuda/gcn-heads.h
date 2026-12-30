@@ -26,6 +26,8 @@ struct ggml_heads_setup {
     ggml_backend_t backend[HEADS_CARDS];
     int            n_tokens;           // the largest batch
     int64_t        n_rows[HEADS_SRC];
+    int            home[HEADS_SRC];    // card with the cache of these rows
+    void *         rows[HEADS_SRC];    // the cache: its card needs no copy
     const ggml_heads_layer * layers;
     size_t         size;               // out: bytes of a card
 };

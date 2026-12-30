@@ -118,7 +118,7 @@ static size_t ds1_layout(int k, char * base) {
 static void ds1_to(void * dst, const void * src, size_t n) { CUDA_CHECK(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice)); }
 
 static bool ds1_init(ggml_ds1_setup * s) {
-    static_assert(DS1_ROWS == Q4_NB*2048, "keys of a block of the kernel");
+    static_assert(DS1_ROWS == Q4_NB*4096, "keys of a block of the kernel");
     GGML_ASSERT(D.s.n_layer == 0 && s->n_layer <= DS_LAYERS && s->n_src <= DS_SRC);
     D.s = *s;
     D.layers.assign(s->layers, s->layers + s->n_layer);
@@ -410,7 +410,7 @@ static bool ds1_tables() {
             ds1_to((void *) y.cards, t.where, sizeof(t.where));
             const bool home = l.home == k;
             y.gwin  = home ? (uint64_t) l.window : 0;
-            y.grows = home && l.fresh ? (uint64_t) l.rows : 0;
+            y.grows = home && l.fresh && (uint64_t) l.rows != y.rows ? (uint64_t) l.rows : 0;
             y.gkv   = home && l.fresh ? (uint64_t) l.state_kv : 0;
             y.gsc   = home && l.fresh ? (uint64_t) l.state_score : 0;
         }

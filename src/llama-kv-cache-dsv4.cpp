@@ -1,3 +1,4 @@
+#include "llama-heads.h"
 #include "llama-kv-cache-dsv4.h"
 
 #include "ggml-backend.h"
@@ -1315,7 +1316,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             continue;
         }
         comp_read[il] = src;
-        if (src == (int32_t) il || !offload || model.dev_layer(src) == model.dev_layer(il)) {
+        // LLAMA_HEADS has its own copy of the rows on every card
+        if (src == (int32_t) il || !offload || llama_heads::wanted() || model.dev_layer(src) == model.dev_layer(il)) {
             continue;
         }
         // the first layer of this source on this device holds the mirror
@@ -1369,13 +1371,14 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     };
 
     const bool unified_compressed = false;
+    const uint32_t n_spare = llama_heads::wanted() ? 256 : 0; // its kernels read a little beyond the last row
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_csa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_csa, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
+            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u) + n_spare, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
 
     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
@@ -1383,7 +1386,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     kv_hca = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams_hca, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
+            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u) + n_spare, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
 
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",

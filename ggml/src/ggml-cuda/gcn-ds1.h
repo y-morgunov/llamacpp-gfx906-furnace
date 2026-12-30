@@ -9,7 +9,7 @@
 #define DS1_SRC   4
 #define DS1_ENG   2
 #define DS1_WIN   128
-#define DS1_ROWS  122880  // compressed rows that a single token can look through
+#define DS1_ROWS  245760  // compressed rows that a single token can look through
 
 enum ggml_ds1_weight {
     // Q8_0

@@ -677,7 +677,11 @@ llama_context::llama_context(
             if (llama_heads::wanted()) {
                 llama_cparams cp = cparams;
                 cp.n_ubatch = graph_ubatch();
-                heads = std::make_unique<llama_heads>(model, cp, cards);
+                const auto * kv = dynamic_cast<const llama_kv_cache_dsv4 *>(memory.get());
+                if (kv == nullptr) {
+                    throw std::runtime_error("LLAMA_HEADS: no cache of this model");
+                }
+                heads = std::make_unique<llama_heads>(model, cp, cards, *kv);
             }
             if (llama_moe_tier::wanted()) {
                 moe_tier = std::make_unique<llama_moe_tier>(model, cards, graph_ubatch());

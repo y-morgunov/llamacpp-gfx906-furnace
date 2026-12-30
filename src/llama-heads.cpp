@@ -38,7 +38,7 @@ struct llama_heads::impl {
         }
     }
 
-    impl(const llama_model & model, const llama_cparams & cparams, const std::vector<ggml_backend_t> & be) : backends(be) {
+    impl(const llama_model & model, const llama_cparams & cparams, const std::vector<ggml_backend_t> & be, const llama_kv_cache_dsv4 & kv) : backends(be) {
         const int64_t t0 = ggml_time_us();
         const auto & hp = model.hparams;
         if (backends.size() != HEADS_CARDS || hp.n_embd != 5120 || hp.n_head() != 64 || hp.n_embd_head_k() != 512 || hp.n_rot() != 64 || hp.n_lora_q != 1280 ||
@@ -80,6 +80,12 @@ struct llama_heads::impl {
                     src_of[src]  = n;
                     s.n_rows[n]  = cparams.n_ctx_seq/r + 1;
                     ratio.push_back(r);
+                    const ggml_tensor * rows = (r == 2 ? kv.get_csa() : kv.get_hca())->get_k_storage(src);
+                    if (rows->type != GGML_TYPE_F16 || rows->nb[1] != 1280 || rows->ne[1] < s.n_rows[n] + 4) {
+                        throw std::runtime_error("LLAMA_HEADS: the cache has to be F16");
+                    }
+                    s.home[n] = home[src];
+                    s.rows[n] = rows->data;
                 }
                 l.src    = src_of[src];
                 l.fresh  = src == il;
@@ -143,8 +149,8 @@ struct llama_heads::impl {
     }
 };
 
-llama_heads::llama_heads(const llama_model & model, const llama_cparams & cparams, const std::vector<ggml_backend_t> & backends) :
-    pimpl(new impl(model, cparams, backends)) {
+llama_heads::llama_heads(const llama_model & model, const llama_cparams & cparams, const std::vector<ggml_backend_t> & backends, const llama_kv_cache_dsv4 & kv) :
+    pimpl(new impl(model, cparams, backends, kv)) {
 }
 
 llama_heads::~llama_heads() = default;

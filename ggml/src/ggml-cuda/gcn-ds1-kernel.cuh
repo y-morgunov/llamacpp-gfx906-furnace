@@ -63,8 +63,8 @@ enum : int { // LDS
     D_NR  = D_K + 1024,                 // the new compressed row, fp16 [640]
     D_Y   = D_NR + 1280,                // output of the half layer [24]
     D_ID  = D_Y + 96,                   // experts [6], weights [6]
-    D_BL  = D_ID + 48,                  // blocks of 8 compressed rows to pick from: number, then a byte for each of the own ones
-    D_W   = 12288,                      // work area, up to Q4_L_DEAD
+    D_BL  = D_ID + 48,                  // blocks of 8 compressed rows to pick from: number, then 16 bits for each of the own ones
+    D_W   = 12544,                      // work area, up to Q4_L_DEAD
     // rows of the experts
     D_TB  = D_W,                        // bias [384], places [384], cards [384 bytes]
     D_SH  = D_TB + 3456,                // hidden units of the shared expert
@@ -77,7 +77,7 @@ enum : int { // LDS
     D_HP  = D_HU + 27648,
 };
 static constexpr int DS_BLOCKS = 2048; // of the rows, that an index layer picks for the ones behind it
-static_assert(D_BL + 4 + 256 <= D_W && D_FP + 4096 <= Q4_L_DEAD && D_HP + 2560 <= Q4_L_DEAD, "");
+static_assert(D_BL + 4 + 1024 <= D_W && D_FP + 4096 <= Q4_L_DEAD && D_HP + 2560 <= Q4_L_DEAD, "");
 
 #ifdef GCN
 #ifdef DS_PROF
@@ -755,13 +755,13 @@ DS_FN void ds_a3(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32_t 
 }
 
 // bits of the rows of this lane: 1 for the ntop best ones, keys are integers, 0: none. See q4_select()
-DS_FN uint32_t ds_select(const ds_args & A, VM_L const uint32_t * SC, VM_L uint32_t * H, int n, uint32_t ntop, uint32_t tok) {
+template <int NK> DS_FN uint32_t ds_select(const ds_args & A, VM_L const uint32_t * SC, VM_L uint32_t * H, int n, uint32_t ntop, uint32_t tok) {
     DS_PART("select");
     const int t = v2_tid(), b = q4_bid();
     VM_L uint32_t * const G = H + 128, * const R = G + 64;
-    uint32_t key[4];
+    uint32_t key[NK]; // of 512*NK
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < NK; k++) {
         const int i = t + 512*k;
         key[k] = i < n ? SC[i] : 0u;
     }
@@ -775,7 +775,7 @@ DS_FN uint32_t ds_select(const ds_args & A, VM_L const uint32_t * SC, VM_L uint3
         }
         q4_lsync();
 #pragma unroll
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < NK; k++) {
             if (key[k] != 0 && (r == 0 || (key[k] >> (sft + 7)) == path)) {
                 (void) q4_ds_add(H + ((key[k] >> sft) & 127), 1);
             }
@@ -845,10 +845,10 @@ DS_FN uint32_t ds_select(const ds_args & A, VM_L const uint32_t * SC, VM_L uint3
             if (t == 0) {
                 R[2] = 0;
             }
-            uint64_t tie[4];
+            uint64_t tie[NK];
             uint32_t nt = 0;
 #pragma unroll
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < NK; k++) {
                 tie[k] = __builtin_amdgcn_ballot_w64(key[k] != 0 && (key[k] >> sft) == path);
                 nt += __builtin_popcountll(tie[k]);
             }
@@ -864,7 +864,7 @@ DS_FN uint32_t ds_select(const ds_args & A, VM_L const uint32_t * SC, VM_L uint3
             const int      quota = need > bf ? (int) (need - bf) : 0;
             int sum, rank = q4_before(H, sum);
 #pragma unroll
-            for (int k = 0; k < 4; k++) {
+            for (int k = 0; k < NK; k++) {
                 if (key[k] != 0) {
                     const uint32_t x = key[k] >> sft;
                     if (x > path || (x == path && rank + q4_mbcnt(tie[k]) < quota)) {
@@ -877,7 +877,7 @@ DS_FN uint32_t ds_select(const ds_args & A, VM_L const uint32_t * SC, VM_L uint3
     }
     if (all) {
 #pragma unroll
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < NK; k++) {
             sel |= key[k] != 0 ? 1u << k : 0;
         }
     }
@@ -891,12 +891,12 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
     const int  nb   = (vis + 7) >> 3, own_b = nb > b ? (nb - b + Q4_NB - 1)/Q4_NB : 0; // blocks of 8 rows b, b + 60, ...
     const bool many = vis > DS_BLOCKS*8, few = many && (Y.choose & 4);                 // few: only the blocks that an earlier layer has picked
     VM_L uint32_t * const BN = (VM_L uint32_t *) (L + D_BL);
-    VM_L uint8_t *  const BL = (VM_L uint8_t *) (BN + 1);
+    VM_L uint16_t * const BL = (VM_L uint16_t *) (BN + 1);
     const int  n    = 8*(few ? (int) BN[0] : own_b);
-    auto row_of = [&](int i) DS_INL { const int j = i >> 3; return ((few ? (int) BL[j & 255] : j)*Q4_NB + b)*8 + (i & 7); };
+    auto row_of = [&](int i) DS_INL { const int j = i >> 3; return ((few ? (int) BL[j & 511] : j)*Q4_NB + b)*8 + (i & 7); };
     VM_L v2_u2 * const Q = (VM_L v2_u2 *) (L + D_W);  // fp16 [32][128]
     VM_L float * const W = (VM_L float *) (L + D_W + 8192);
-    VM_L uint32_t * const SC = (VM_L uint32_t *) (L + D_W + 8192 + 128), * const HS = SC + 2048;
+    VM_L uint32_t * const SC = (VM_L uint32_t *) (L + D_W + 8192 + 128), * const HS = SC + 4096;
     const float r = ((VM_L const float *) (L + D_MX))[24]*(1.0f/64.0f); // sqrt(128*32)
     ds_take<8, false, 31>(A, DS_X_W, tok, [&](int c, bool on, vm_u4 v) DS_INL { if (on) { ((ds_lf4) W)[c] = __builtin_bit_cast(vm_f4, v)*r; } });
     ds_take<1024, false, 32>(A, DS_X_IQ, tok, [&](int c, bool on, vm_u4 v) DS_INL { if (on) { Q[c] = ds_half4(__builtin_bit_cast(vm_f4, v)); } });
@@ -954,7 +954,7 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
     q4_lsync();
     if (many && (Y.choose & 2)) { // the blocks with the best rows and the newest one
         VM_L uint32_t * const BM = (VM_L uint32_t *) (L + D_W);
-        if (t < 256) {
+        {
             uint32_t x = 0;
             if (t < own_b) {
 #pragma unroll
@@ -967,7 +967,7 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
             BM[t] = x;
         }
         q4_lsync();
-        const bool     take = ds_select(A, BM, HS, own_b, DS_BLOCKS, tsel + 5) & 1;
+        const bool     take = ds_select<1>(A, BM, HS, own_b, DS_BLOCKS, tsel + 5) & 1;
         const uint64_t mb   = __builtin_amdgcn_ballot_w64(take);
         q4_lsync();
         if (l == 0) {
@@ -976,19 +976,19 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
         q4_lsync();
         int sum, at = q4_before(HS, sum);
         if (take) {
-            BL[at + q4_mbcnt(mb)] = (uint8_t) t;
+            BL[at + q4_mbcnt(mb)] = (uint16_t) t;
         }
         if (t == 0) {
             BN[0] = (uint32_t) sum;
         }
         q4_lsync();
     }
-    const uint32_t sel = ds_select(A, SC, HS, n, DA_TOP, tsel);
+    const uint32_t sel = ds_select<8>(A, SC, HS, n, DA_TOP, tsel);
     // places in the list: the blocks one after another
-    uint64_t m[4];
+    uint64_t m[8];
     uint32_t cnt = 0;
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 8; k++) {
         m[k] = __builtin_amdgcn_ballot_w64((sel >> k) & 1);
         cnt += __builtin_popcountll(m[k]);
     }
@@ -1015,7 +1015,7 @@ DS_FN void ds_index(const ds_args & A, q4_lds L, const VM_C ds_layer & Y, uint32
     const int before = (int) HS[0], total = (int) HS[1];
     const uint32_t tt = tok;
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 8; k++) {
         if ((sel >> k) & 1) {
             const int o = before + at + q4_mbcnt(m[k]);
             ds_st8(A.x + DS_X_TOP + (uint32_t) o*8, (uint32_t) row_of(t + 512*k), tt);
