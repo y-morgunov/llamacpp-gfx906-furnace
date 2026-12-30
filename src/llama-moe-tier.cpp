@@ -322,6 +322,17 @@ struct llama_moe_tier::impl {
         }
         uint64_t * mark = (uint64_t *) (base + marks);
         if (mark[0] != key) {
+#ifdef MADV_POPULATE_WRITE
+            // in large pages while the memory is not yet in pieces: the links read small ones at two thirds of the speed
+            madvise(base, size, MADV_HUGEPAGE);
+            std::vector<std::thread> fill;
+            for (const range & r : ranges) {
+                fill.emplace_back([this, r]() { madvise(base + r.at, r.n, MADV_POPULATE_WRITE); });
+            }
+            for (auto & t : fill) {
+                t.join();
+            }
+#endif
             memset(mark, 0, huge);
             mark[0] = key;
         }
@@ -421,6 +432,7 @@ struct llama_moe_tier::impl {
                         if (pread(disk, stage.data() + i*stage_size, t.size, disk_at) != (ssize_t) t.size) {
                             throw std::runtime_error("LLAMA_MOE_TIER_DISK: the file is too short, remove it");
                         }
+                        posix_fadvise(disk, disk_at, t.size, POSIX_FADV_DONTNEED);
                     }
                 } else {
                     run(n, [&](size_t i) { pack(stay[j + i], stage.data() + i*stage_size); });
