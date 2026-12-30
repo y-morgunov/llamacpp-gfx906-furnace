@@ -364,6 +364,33 @@ static void tier_log_print() {
     }
 }
 
+struct tier_tick { int card; const void * s; const char * name; cudaEvent_t e; };
+static std::vector<tier_tick> g_tier_ticks;
+bool g_tier_prof = false;
+void ggml_cuda_tier_tick_(const char * name, cudaStream_t s) {
+    tier_tick t = { -1, (const void *) s, name, nullptr };
+    CUDA_CHECK(cudaGetDevice(&t.card));
+    tier_log_event(t.e, s);
+    g_tier_ticks.push_back(t);
+    static const bool alone = getenv("DB_ALONE") != nullptr; // nothing runs next to a stage
+    if (alone) {
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    }
+}
+void ggml_cuda_tier_ticks(const char * file) { // the queues have to be through
+    FILE * f = fopen(file, "w");
+    cudaEvent_t zero[GGML_CUDA_MAX_DEVICES] = {};
+    for (const tier_tick & t : g_tier_ticks) {
+        zero[t.card] = zero[t.card] ? zero[t.card] : t.e;
+        float a = 0;
+        ggml_cuda_set_device(t.card);
+        (void) hipEventElapsedTime(&a, zero[t.card], t.e);
+        fprintf(f, "%d %p %s %.3f\n", t.card, t.s, t.name, a);
+    }
+    fclose(f);
+    g_tier_ticks.clear();
+}
+
 // from the addresses of the experts in host memory to those for the cards. UINT64_MAX: the memory is not pinned
 static uint64_t tier_shift(tier_layer & x, const int side) {
     if (!x.shift_known[side]) {
@@ -587,7 +614,9 @@ void ggml_cuda_tier_card(const int k, const int il, ggml_cuda_tier_work * w, con
         tier_start(c, il, n_parts);
     }
     for (int i = 0; i < lanes && N.stay[k]; i++) {
+        ggml_cuda_tier_tick("w.0", w[i].stream);
         tier_run(c, L, w[i].a, L.here[k], -1, w[i].first, w[i].stream, w[i].scratch);
+        ggml_cuda_tier_tick("hot", w[i].stream);
     }
     for (int p = 0; p < n_parts; p++) {
         if (!N.blind) {
@@ -597,8 +626,10 @@ void ggml_cuda_tier_card(const int k, const int il, ggml_cuda_tier_work * w, con
         GGML_ASSERT(!N.blind || c.held[at] == c.first[il] + p);
         for (int i = 0; i < lanes; i++) {
             c.filled[at].wait(w[i].stream);
+            ggml_cuda_tier_tick("w.part", w[i].stream);
             tier_run(c, L, w[i].a, c.tabs + (size_t) (c.n_use % TIER_TABS)*IQ_NEXP, side, w[i].first, w[i].stream, w[i].scratch);
             c.used[at][i].record(w[i].stream);
+            ggml_cuda_tier_tick("cold", w[i].stream);
         }
         c.n_use++;
         if (N.blind) {

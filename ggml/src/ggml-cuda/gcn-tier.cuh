@@ -28,3 +28,13 @@ struct ggml_cuda_tier_work {
 };
 void ggml_cuda_tier_plan(int il, const int32_t * ids, int64_t n); // the experts in host memory, nullptr: all are needed
 void ggml_cuda_tier_card(int k, int il, ggml_cuda_tier_work * w, int lanes);
+
+// DB_PROF=<i>: times of the stages in batch i of a prompt, for /tmp/db.prof. A tick ends a stage of a queue
+extern bool g_tier_prof;
+void ggml_cuda_tier_tick_(const char * name, cudaStream_t s);
+void ggml_cuda_tier_ticks(const char * file);
+static inline void ggml_cuda_tier_tick(const char * name, cudaStream_t s) {
+    if (g_tier_prof) {
+        ggml_cuda_tier_tick_(name, s);
+    }
+}

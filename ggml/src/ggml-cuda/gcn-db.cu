@@ -271,6 +271,7 @@ static void db_used(db_lane & l, const int kind, const int k) {
     l.x[kind].used[k].record(l.card[k].s);
 }
 #define DB_OK CUDA_CHECK(cudaGetLastError())
+#define DB_TICK(name) ggml_cuda_tier_tick(name, c.s)
 
 // ---- stages, each for all cards
 
@@ -298,6 +299,7 @@ static void db_streams(db_lane & l, const int k, const int h, const bool next, c
         db_mix_args m = { c.H, w, c.ps, (float *) (c.x + (size_t) T*DB_XB), T };
         db_mix<<<std::min(240, (T + 63)/64), 256, 0, c.s>>>(m);
         DB_OK;
+        DB_TICK("streams");
         db_send(l, DX_X, k, c.x, (size_t) T*(DB_XB + DB_M*4));
     }
     DB_OK;
@@ -308,6 +310,7 @@ static void db_input(db_lane & l, const int k, const int h, const bool gq) {
     db_card & c = l.card[k];
     const int T = l.T;
     db_recv(l, DX_X, k, (size_t) T*(DB_XB + DB_M*4));
+    DB_TICK("w.x");
     db_mixes_args m = {};
     const char * x[DS_CARDS];
     for (int j = 0; j < DS_CARDS; j++) {
@@ -328,6 +331,7 @@ static void db_input(db_lane & l, const int k, const int h, const bool gq) {
     }
     DB_OK;
     db_used(l, DX_X, k);
+    DB_TICK("input");
 }
 
 struct db_src { int64_t first, n; int last; }; // new rows of a source; the last token that starts a pair, -1: none
@@ -341,11 +345,13 @@ static size_t db_rbytes(const db_lane & l, const ds_layer & y) {
 
 static void db_a1(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const ds_layer & y = B.d.L[k][il];
     const int T = l.T;
     db_input(l, k, 2*il, true);
     if (y.fresh) { // the state of the compressor
         B.ring[il][k].wait(c.s);
+        DB_TICK("w.ring");
     }
     float * r = (float *) c.tmp, * v = r + (size_t) T*DB_R;
     db_gemm(c, (const uint8_t *) y.wa, c.xg, r, DB_E, DB_R, T);
@@ -362,6 +368,7 @@ static void db_a1(db_lane & l, const int k, const int il) {
         db_pair<<<db_groups(n.n*128 + 256, 240), 256, 0, c.s>>>(p);
     }
     DB_OK;
+    DB_TICK("a1");
     db_send(l, DX_R, k, c.r, db_rbytes(l, y));
 }
 
@@ -374,10 +381,12 @@ static __global__ void __launch_bounds__(256) db_iw(const float * const a0, cons
 
 static void db_a2(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const ds_layer & y = B.d.L[k][il];
     const ggml_ds1_layer & L = B.d.layers[il];
     const int T = l.T;
     db_recv(l, DX_R, k, db_rbytes(l, y));
+    DB_TICK("w.r");
     const char * r[DS_CARDS];
     for (int j = 0; j < DS_CARDS; j++) {
         r[j] = db_slice(l, DX_R, k, j, c.r);
@@ -385,6 +394,7 @@ static void db_a2(db_lane & l, const int k, const int il) {
     float * qr = (float *) c.tmp, * iw = qr + (size_t) T*1280;
     char *  xi = (char *) (iw + (size_t) T*32);
     B.ring[il][k].wait(c.s);
+    DB_TICK("w.ring");
     db_window<<<32, 256, 0, c.s>>>((const char *) y.win, c.win, l.pos);
     db_qk_args a = {};
     for (int j = 0; j < DS_CARDS; j++) {
@@ -418,7 +428,7 @@ static void db_a2(db_lane & l, const int k, const int il) {
         b.ik   = (const char *) y.ik;
         b.cs   = c.cs[y.ratio == 2 ? 3 : 2];
         b.rows = (char *) y.rows + n.first*DS_ROW;
-        b.home = L.home == k ? (char *) L.rows + n.first*DS_ROW : nullptr;
+        b.home = L.home == k && L.rows != (void *) y.rows ? (char *) L.rows + n.first*DS_ROW : nullptr;
         b.n    = (int32_t) n.n;
         if (n.last >= 0) {
             b.state = (float *) y.cst;
@@ -433,6 +443,7 @@ static void db_a2(db_lane & l, const int k, const int il) {
     DB_OK;
     B.ring[il][k].record(c.s);
     db_used(l, DX_R, k);
+    DB_TICK("a2");
     const int vis = y.src >= 0 ? (l.pos + T)/y.ratio : 0;
     if (!y.choose || vis == 0) {
         return;
@@ -469,11 +480,13 @@ static void db_a2(db_lane & l, const int k, const int il) {
         ggml_cuda_di_run(d, c.s);
         t += n;
     }
+    DB_TICK("index");
     db_send(l, DX_T, k, (const char *) (c.top + (size_t) t0*DA_TOP), (size_t) std::max(1, t1 - t0)*DA_TOP*4);
 }
 
 static void db_a3(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const ds_layer & y = B.d.L[k][il];
     const ggml_cuda_heads_view & h = B.h[k][il];
     const int T = l.T, r = std::max(1, y.ratio);
@@ -491,6 +504,7 @@ static void db_a3(db_lane & l, const int k, const int il) {
         x.here[k].record(c.up);
         x.here[k].wait(c.s);
     }
+    DB_TICK("w.t");
     float * q  = (float *) c.tmp, * oa = q + (size_t) DB_HCH*8192;
     char *  xa = (char *) (oa + (size_t) DB_HCH*1024), * mem = xa + ggml_cuda_gq_x_size(4096, DB_HCH);
     const size_t group = (size_t) (T + 7)/8*9216;
@@ -498,6 +512,7 @@ static void db_a3(db_lane & l, const int k, const int il) {
     for (int t = 0; t < T; t += DB_HCH) {
         const int n = std::min(T - t, DB_HCH);
         db_gemm(c, h.q_b, c.xq + (size_t) (t/8)*(20*576), q, 1280, 8192, n);
+        DB_TICK("q_b");
         ggml_cuda_da_args a = {};
         a.T     = n;
         a.nh    = 16;
@@ -519,12 +534,14 @@ static void db_a3(db_lane & l, const int k, const int il) {
             e.k1  = DS_ROW/DA_UNIT;
         }
         ggml_cuda_da_run(a, e, c.s);
+        DB_TICK("da");
         const size_t at = (size_t) (t/8)*9216, size = (size_t) ((n + 7)/8)*9216;
         for (int g = 0; g < 2; g++) {
             ggml_cuda_gq_quantize(q + g*4096, 8192, xa, 4096, n, c.s);
             db_gemm(c, h.o_a[g], xa, oa, 4096, 1024, n);
             ggml_cuda_gq_quantize(oa, 1024, c.g + g*group + at, 1024, n, c.s);
         }
+        DB_TICK("o_a");
         c.mark.record(c.s);
         c.mark.wait(c.down);
         for (const int to : { k, k ^ 2 }) {
@@ -540,8 +557,10 @@ static void db_a3(db_lane & l, const int k, const int il) {
 
 static void db_a4(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const int T = l.T, stripes = (T + 7)/8;
     db_recv(l, DX_G, k, (size_t) stripes*2*9216);
+    DB_TICK("w.g");
     const char * g[DS_CARDS];
     for (int j = 0; j < DS_CARDS; j++) {
         g[j] = db_slice(l, DX_G, k, j, c.g);
@@ -550,11 +569,13 @@ static void db_a4(db_lane & l, const int k, const int il) {
     DB_OK;
     db_used(l, DX_G, k);
     db_gemm(c, B.h[k][il].o_b, c.tmp, c.y, 8192, DB_OWN, T);
+    DB_TICK("o_b");
     db_streams(l, k, 2*il, true, true);
 }
 
 static void db_f1(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const ds_layer & y = B.d.L[k][il];
     const int T = l.T;
     db_input(l, k, 2*il + 1, true);
@@ -562,6 +583,7 @@ static void db_f1(db_lane & l, const int k, const int il) {
     db_dot16<<<db_groups((int64_t) (T + 63)/64*(96/DB_DR)*64, 240), 256, 0, c.s>>>((const char *) y.rt, c.q, c.qs, x, 96, T);
     db_top<<<db_groups(T, 60), 256, 0, c.s>>>(x, (const float *) y.bias + k*96, (float *) c.e, T, k*96);
     DB_OK;
+    DB_TICK("f1");
     db_send(l, DX_E, k, c.e, db_xsize(DX_E, T));
 }
 
@@ -574,9 +596,11 @@ static __global__ void __launch_bounds__(256) db_act(float * __restrict__ g, con
 
 static void db_f2(db_lane & l, const int k, const int il, ggml_cuda_tier_work & w) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const ggml_cuda_tier_view & v = B.t[k][il];
     const int T = l.T;
     db_recv(l, DX_E, k, db_xsize(DX_E, T));
+    DB_TICK("w.e");
     db_pick<<<db_groups(T, 60), 256, 0, c.s>>>(db_slice(l, DX_E, k, 0, c.e), db_slice(l, DX_E, k, 1, c.e), db_slice(l, DX_E, k, 2, c.e), db_slice(l, DX_E, k, 3, c.e), c.ids, c.w, T);
     DB_OK;
     db_used(l, DX_E, k);
@@ -593,6 +617,7 @@ static void db_f2(db_lane & l, const int k, const int il, ggml_cuda_tier_work & 
         ggml_cuda_gq_quantize(g, DB_SF, hg, DB_SF, n, c.s);
         db_gemm(c, sh + 2*v.shared_up, hg, y + (size_t) t*DB_E, DB_SF, DB_E, n);
     }
+    DB_TICK("shared");
     w = {};
     w.a.q     = (const int8_t *) c.q;
     w.a.qs    = c.qs;
@@ -608,18 +633,22 @@ static void db_f2(db_lane & l, const int k, const int il, ggml_cuda_tier_work & 
 
 static void db_f3(db_lane & l, const int k) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const int T = l.T;
     const float * y = (const float *) c.tmp;
     db_own<<<db_groups((int64_t) T*320, 480), 256, 0, c.s>>>(y, c.y, T, k);
     db_pack<<<db_groups((int64_t) T*160, 480), 256, 0, c.s>>>(y, c.sum, T, k);
     DB_OK;
+    DB_TICK("f3");
     db_send(l, DX_S, k, c.sum, (size_t) T*DB_SB);
 }
 
 static void db_f4(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const int T = l.T;
     db_recv(l, DX_S, k, (size_t) T*DB_SB);
+    DB_TICK("w.s");
     const char * a[3];
     int n = 0;
     for (int j = 0; j < DS_CARDS; j++) {
@@ -652,6 +681,7 @@ static __global__ void __launch_bounds__(256) db_q5k(const char * __restrict__ b
 
 static void db_e1(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     const ds_layer & y = B.d.L[k][il];
     char *  raw = c.tmp;
     float * v   = (float *) (raw + GGML_PAD((size_t) DB_ECH*DB_EROW, 4096)), * kv = v + (size_t) DB_ECH*6144;
@@ -666,11 +696,14 @@ static void db_e1(db_lane & l, const int k, const int il) {
         DB_OK;
     }
     B.eng_read[y.engram][&l - B.lane][k].record(c.s);
+    DB_TICK("e1");
     db_send(l, DX_N, k, c.n, (size_t) l.T*64);
 }
 static void db_e2(db_lane & l, const int k, const int il) {
     db_card & c = l.card[k];
+    DB_TICK("w.0");
     db_recv(l, DX_N, k, (size_t) l.T*64);
+    DB_TICK("w.n");
     auto part = [&](const int j) { return (const float *) db_slice(l, DX_N, k, j, c.n); };
     db_gate<<<std::min(480, l.T), 256, 0, c.s>>>(part(0), part(1), part(2), part(3), c.y, c.H, l.T);
     DB_OK;
@@ -761,6 +794,7 @@ static void db_begin(db_lane & l, const ggml_ds1_batch & b) {
         }
         db_start<<<db_groups((int64_t) T*40, 240), 256, 0, c.s>>>(c.tmp, c.H, c.M, T);
         DB_OK;
+        DB_TICK("begin");
     }
 }
 
@@ -828,6 +862,10 @@ static bool db_batch(const ggml_ds1_batch * b) {
         return false;
     }
     B.n_state = std::max(1, b->n_state);
+    static const int prof = getenv("DB_PROF") ? atoi(getenv("DB_PROF")) : -1;
+    static int       turn = 0;
+    turn = b->pos == 0 ? 0 : turn + 1;
+    g_tier_prof = turn == prof && N >= 1024;
     for (int k = 0; k < DS_CARDS; k++) {
         for (int il = 0; il < B.d.n_layer; il++) {
             if (!ggml_cuda_heads_get_view(k, il, B.h[k][il]) || !ggml_cuda_tier_get_view(k, il, B.t[k][il])) {
@@ -906,8 +944,12 @@ static bool db_batch(const ggml_ds1_batch * b) {
         }
     }
     B.busy = true;
-    if (!b->more || b->n_out > 0) {
+    if (!b->more || b->n_out > 0 || g_tier_prof) {
         db_sync();
+    }
+    if (g_tier_prof) {
+        g_tier_prof = false;
+        ggml_cuda_tier_ticks("/tmp/db.prof");
     }
     ggml_cuda_ds1_end(b->pos + N - 1);
     return true;
