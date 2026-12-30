@@ -326,6 +326,17 @@ struct llama_moe_tier::impl {
             mark[0] = key;
         }
 
+        // LLAMA_MOE_TIER_DISK: the packed experts of the cards one after another, hard disks are slow to pick them from the model
+        const char * disk_path = getenv("LLAMA_MOE_TIER_DISK");
+        const int    disk      = disk_path != nullptr && *disk_path != '\0' ? open(disk_path, O_RDWR | O_CREAT, 0600) : -1;
+        uint64_t     disk_key  = 0;
+        bool         disk_good = disk >= 0;
+        size_t       disk_at   = 4096;
+        const bool   on_disk   = disk_good && pread(disk, &disk_key, sizeof(disk_key), 0) == (ssize_t) sizeof(disk_key) && disk_key == key;
+        if (disk_good && !on_disk) {
+            disk_good = ftruncate(disk, 0) == 0;
+        }
+
         // read the layers one after another, all threads pack
         const unsigned n_threads = std::max(1u, std::thread::hardware_concurrency()/2);
         const size_t   n_stage   = 32;
@@ -344,7 +355,7 @@ struct llama_moe_tier::impl {
             const bool ready = mark[1 + il] == key;
             std::vector<int> todo;
             for (int e = 0; e < n_expert; ++e) {
-                if (!ready || t.card[e] >= 0) {
+                if (!ready || (t.card[e] >= 0 && !on_disk)) {
                     todo.push_back(e);
                 }
             }
@@ -385,7 +396,14 @@ struct llama_moe_tier::impl {
             };
             std::vector<int> stay, away;
             for (int e : todo) {
-                (t.card[e] >= 0 ? stay : away).push_back(e);
+                if (t.card[e] < 0) {
+                    away.push_back(e);
+                }
+            }
+            for (int e = 0; e < n_expert; ++e) {
+                if (t.card[e] >= 0) {
+                    stay.push_back(e);
+                }
             }
             run(away.size(), [&](size_t j) {
                 static thread_local std::vector<uint8_t> whole;
@@ -398,7 +416,18 @@ struct llama_moe_tier::impl {
             });
             for (size_t j = 0; j < stay.size(); j += n_stage) {
                 const size_t n = std::min(n_stage, stay.size() - j);
-                run(n, [&](size_t i) { pack(stay[j + i], stage.data() + i*stage_size); });
+                if (on_disk) {
+                    for (size_t i = 0; i < n; ++i, disk_at += t.size) {
+                        if (pread(disk, stage.data() + i*stage_size, t.size, disk_at) != (ssize_t) t.size) {
+                            throw std::runtime_error("LLAMA_MOE_TIER_DISK: the file is too short, remove it");
+                        }
+                    }
+                } else {
+                    run(n, [&](size_t i) { pack(stay[j + i], stage.data() + i*stage_size); });
+                    for (size_t i = 0; i < n && disk_good; ++i, disk_at += t.size) {
+                        disk_good = pwrite(disk, stage.data() + i*stage_size, t.size, disk_at) == (ssize_t) t.size;
+                    }
+                }
                 for (size_t i = 0; i < n; ++i) {
                     f->put(t.card[stay[j + i]], t.at[stay[j + i]], stage.data() + i*stage_size, t.size);
                 }
@@ -413,6 +442,12 @@ struct llama_moe_tier::impl {
                     t.host[side][e] = t.card[e] >= 0 ? nullptr : base + at[side][il][e];
                 }
             }
+        }
+        if (disk >= 0) {
+            if (disk_good && !on_disk && fdatasync(disk) == 0 && pwrite(disk, &key, sizeof(key), 0) != (ssize_t) sizeof(key)) {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_TIER_DISK: %s\n", __func__, strerror(errno));
+            }
+            close(disk);
         }
         for (const range & r : areas) {
             if (!pin(base + r.at, r.n)) {
