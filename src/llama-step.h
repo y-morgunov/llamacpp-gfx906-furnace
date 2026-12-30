@@ -29,11 +29,13 @@ public:
     bool takes(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx) const;
 
     // the cards have nothing else to do and the cells of the tokens are applied. logits: [n_outputs][n_vocab] or nullptr
-    void run(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits);
+    // more: another batch comes next, a batch without outputs may still be on its way then
+    void run(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits, bool more = false);
+    void finish(); // before anything else reads the caches or uses the cards
     void reset();
 
 private:
-    void run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits);
+    void run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits, bool more);
 
     struct impl;
     std::unique_ptr<impl> pimpl;

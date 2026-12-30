@@ -297,7 +297,7 @@ bool llama_step::takes(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_co
     return true;
 }
 
-void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits) {
+void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits, const bool more) {
     impl & d = *pimpl;
     const int64_t t0 = ggml_time_us();
     const auto & model = d.model;
@@ -329,6 +329,7 @@ void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv
     b.out     = out.data();
     b.logits  = logits;
     b.n_blind = 1024;
+    b.more    = more;
     if (model.hparams.ple_n_heads > 0) {
         std::vector<llama_token> prev;
         mctx.get_raw()->get_prev_tokens(ubatch, model.hparams.ple_ngram_size - 1, prev);
@@ -366,12 +367,13 @@ void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv
     d.tb_run  += ggml_time_us() - t0;
 }
 
-void llama_step::run(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits) {
+void llama_step::run(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits, const bool more) {
     impl & d = *pimpl;
     if (ubatch.n_tokens > 1) {
-        run_batch(ubatch, mctx, logits);
+        run_batch(ubatch, mctx, logits, more);
         return;
     }
+    finish();
     const int64_t t0 = ggml_time_us();
     const auto & model = d.model;
     d.bind(mctx);
@@ -457,6 +459,13 @@ void llama_step::run(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_cont
     }
 }
 
+void llama_step::finish() {
+    if (pimpl->fb != nullptr) {
+        pimpl->fb->sync();
+    }
+}
+
 void llama_step::reset() {
+    finish();
     pimpl->f->reset();
 }

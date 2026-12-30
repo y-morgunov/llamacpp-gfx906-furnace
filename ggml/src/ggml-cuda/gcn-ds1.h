@@ -61,13 +61,15 @@ struct ggml_ds1_batch {
     const int32_t * out;                 // tokens with an output, ascending
     float *         logits;              // [n_out][vocab], nullptr: not needed
     int32_t         n_blind;             // a batch of fewer tokens looks up its experts before they are fetched
+    int32_t         more;                // the next one is a batch too: batch() without outputs does not wait for the cards, see sync()
 };
 
 struct ggml_ds1_batch_iface {
     bool   (*init)(int n_tokens, int lanes); // tokens of a lane; after ggml_ds1_iface::init() and the other modules
     size_t (*size)();                        // bytes of a card
     void * (*rows)(int e);                   // host memory for the rows of n-gram table e, Q5_K [tokens][24][256], to be filled before batch()
-    bool   (*batch)(const ggml_ds1_batch * b); // returns when all is done; false: nothing has been computed
+    bool   (*batch)(const ggml_ds1_batch * b); // returns when all is done unless there is more; false: nothing has been computed
+    void   (*sync)();                        // all batches are done
     void   (*free)();
 };
 

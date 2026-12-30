@@ -66,6 +66,7 @@ struct db_lane {
     int       T = 0, pos = 0, first = 0;     // tokens; of the first one: position, place in the batch
     std::vector<int32_t> out;                // tokens of the lane with an output
     size_t    out_at = 0;
+    tier_event begun[DS_CARDS];              // the card has read the lists and embeddings
 };
 
 static struct {
@@ -74,6 +75,8 @@ static struct {
     db_lane   lane[DB_LANES];
     char *    base[DS_CARDS] = {};
     char *    eng[DS_ENG] = {};
+    tier_event eng_read[DS_ENG][DB_LANES][DS_CARDS];
+    bool      busy = false;                  // the last batch may not be through
     float *   logits[DS_CARDS] = {};
     tier_event ring[DS_LAYERS][DS_CARDS];    // the window of the lane in front is complete
     ggml_cuda_ds1_shared d = {};
@@ -662,6 +665,7 @@ static void db_e1(db_lane & l, const int k, const int il) {
         db_engram<<<std::min(480, n), 256, 0, c.s>>>(kv, c.H + (size_t) t*DB_E, (const float *) y.egate + k*DB_OWN, (float *) c.n + (size_t) t*16, c.y + (size_t) t*DB_OWN, n);
         DB_OK;
     }
+    B.eng_read[y.engram][&l - B.lane][k].record(c.s);
     db_send(l, DX_N, k, c.n, (size_t) l.T*64);
 }
 static void db_e2(db_lane & l, const int k, const int il) {
@@ -710,6 +714,9 @@ static void db_output(db_lane & l, float * logits) {
 
 static void db_begin(db_lane & l, const ggml_ds1_batch & b) {
     const int T = l.T;
+    for (const tier_event & e : l.begun) {
+        e.sync();
+    }
     int32_t * const p = l.lists;
     auto list = [&](const int i) { return p + i*B.stride; };
     for (int j = 0; j < T + DA_WIN - 1; j++) {
@@ -744,6 +751,7 @@ static void db_begin(db_lane & l, const ggml_ds1_batch & b) {
         db_on(k, nullptr);
         db_copy((const char *) p, (char *) c.lists, B.stride*DL_N*4, c.s);
         db_copy(l.embd[k], c.tmp, (size_t) T*40*34, c.s);
+        l.begun[k].record(c.s);
         for (int i = 0; i < 4; i++) {
             const ggml_heads_layer * h = kind[i > 0];
             if (h) {
@@ -788,6 +796,30 @@ static void db_dump(const int n) {
         }
     }
     fflush(f);
+}
+
+static void * db_eng(const int e) {
+    for (const auto & lane : B.eng_read[e]) {
+        for (const tier_event & r : lane) {
+            r.sync();
+        }
+    }
+    return B.eng[e];
+}
+
+static void db_sync() {
+    if (!B.busy) {
+        return;
+    }
+    for (int i = 0; i < B.n_lanes; i++) {
+        for (int k = 0; k < DS_CARDS; k++) {
+            db_on(k, nullptr);
+            for (cudaStream_t s : { B.lane[i].card[k].s, B.lane[i].card[k].down, B.lane[i].card[k].up }) {
+                CUDA_CHECK(cudaStreamSynchronize(s));
+            }
+        }
+    }
+    B.busy = false;
 }
 
 static bool db_batch(const ggml_ds1_batch * b) {
@@ -873,11 +905,10 @@ static bool db_batch(const ggml_ds1_batch * b) {
             db_output(B.lane[i], b->logits);
         }
     }
-    all([&](db_lane & l, int k, int) {
-        for (cudaStream_t s : { l.card[k].s, l.card[k].down, l.card[k].up }) {
-            CUDA_CHECK(cudaStreamSynchronize(s));
-        }
-    });
+    B.busy = true;
+    if (!b->more || b->n_out > 0) {
+        db_sync();
+    }
     ggml_cuda_ds1_end(b->pos + N - 1);
     return true;
 }
@@ -937,7 +968,7 @@ static void db_free() {
 
 const ggml_ds1_batch_iface * ggml_cuda_db_get() {
 #if defined(GGML_USE_HIP)
-    static const ggml_ds1_batch_iface f = { db_init, []() { return B.size; }, [](int e) { return (void *) B.eng[e]; }, db_batch, db_free };
+    static const ggml_ds1_batch_iface f = { db_init, []() { return B.size; }, db_eng, db_batch, db_sync, db_free };
     return &f;
 #else
     return nullptr;

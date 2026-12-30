@@ -2930,6 +2930,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (step->takes(ubatch, mc)) {
                 ggml_backend_sched_synchronize(sched.get());
                 if (!mctx->apply()) {
+                    step->finish();
                     return -3;
                 }
                 if (ubatch.n_tokens > 1) { // the experts and rows of the next one can be on their way
@@ -2939,11 +2940,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         model.batch_ahead(balloc->get_batch(), n_tokens_prev == 0 ? end : n_tokens_prev + window, std::min<int64_t>(end + window, n_tokens_all));
                     }
                 }
-                step->run(ubatch, mc, logits.data && n_outputs > 0 ? logits.data + n_outputs_prev*n_vocab : nullptr);
+                step->run(ubatch, mc, logits.data && n_outputs > 0 ? logits.data + n_outputs_prev*n_vocab : nullptr, (int64_t) n_tokens_all - n_tokens_prev - ubatch.n_tokens > 1);
                 n_outputs_prev += n_outputs;
                 n_tokens_prev  += ubatch.n_tokens;
                 continue;
             }
+            step->finish();
             GGML_ASSERT(ubatch.n_tokens <= graph_ubatch());
         }
 
