@@ -72,7 +72,10 @@ To find out which kernel causes a difference. Any value works unless noted.
 |---|---|
 | `GGML_CUDA_NO_GEMM_SGPR` | dense Q4_K and Q8_0 prompt kernels |
 | `GGML_CUDA_NO_GQ_GEMM` | dense Q8_0 prompt kernel with equal work for all units |
+| `GGML_CUDA_NO_GQ_SHEXP`, `GGML_CUDA_NO_GQ_NORM_GATE` | shared expert, output of the gated delta net |
 | `GGML_CUDA_NO_MOE_FFN`, `GGML_CUDA_NO_MOE4_FFN` | expert kernels for Q8_0, for Q4_K and Q5_1 |
+| `GGML_CUDA_NO_GCN_F32` | F32 products of prompt batches: expert router, gates |
+| `LLAMA_QWEN4_PLAIN_GDN` | gated delta net of prompt batches of Qwen4, back to the graph of regular operations |
 | `GGML_CUDA_NO_QSA_BATCH` | sparse attention of Qwen4 and Flash-Next |
 | `GGML_CUDA_NO_TKA` | sparse attention of Mistral |
 | `GGML_CUDA_NO_PLE_CONV`, `GGML_CUDA_NO_GDN_REG` | n-gram convolution, gated delta net |

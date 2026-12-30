@@ -10,7 +10,7 @@ parent fork.
 
 | Model | Weights | Prompt, t/s | Generation, t/s | Before: prompt / generation |
 |---|---|---:|---:|---:|
-| [Qwen4-35B-A3B](qwen4-35b.md) | Q8_0, 60 GB | 7840 | 183, with a drafter 215-315 | 995 / 52 |
+| [Qwen4-35B-A3B](qwen4-35b.md) | Q8_0, 60 GB | 8070 at 8k, 10020 at 64k tokens | 183, with a drafter 215-315 | 995 / 52 |
 | [Qwen3.8-Flash-Next 177B](flash-next.md) | UD-Q4_K_XL, 111 GB | 2370 at 30k, 3020 at 101k tokens | 94-123 with MTP | 101 / 14 |
 | [Muse Glimmer 1.5 30B](glimmer.md) | UD-Q4_K_XL, 15.7 GB | 1184 at 8k, 1263 at 30k tokens | 115-128 | 348 / 34 |
 | [Mistral 5 Nano (NemoChonk 95B-A7B)](mistral-5-nano.md) | MXFP4, 53 GB | 6400-7260 | 100-125 with MTP | 570-710 / 57 |
