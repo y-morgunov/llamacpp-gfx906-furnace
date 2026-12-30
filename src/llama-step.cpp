@@ -9,6 +9,12 @@
 #include "llama-kv-cache-dsv4.h"
 #include "llama-model.h"
 #include "llama-rows.h"
+
+#if defined(__linux__)
+#include <cerrno>
+#include <cstring>
+#include <sys/mman.h>
+#endif
 #include "models/models.h"
 
 #include "../ggml/src/ggml-cuda/gcn-ds1.h"
@@ -191,6 +197,14 @@ struct llama_step::impl {
         }
         put(-1, DS1_OUT_NORM, model.output_norm);
         put(-1, DS1_OUTPUT,   model.output);
+#if defined(__linux__)
+        if (ggml_backend_buffer_is_host(model.tok_embd->buffer)) { // from a disk every new token would wait for its row
+            const uintptr_t a = (uintptr_t) model.tok_embd->data/4096*4096;
+            if (mlock((void *) a, (uintptr_t) model.tok_embd->data + ggml_nbytes(model.tok_embd) - a) != 0) {
+                LLAMA_LOG_WARN("%s: the token table does not stay in memory: %s\n", __func__, strerror(errno));
+            }
+        }
+#endif
         embd.resize(5120);
         for (auto & e : eng) {
             e.resize(6144);
