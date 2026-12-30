@@ -129,7 +129,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(2
 #pragma unroll
             for (int i = 0; i < 8; i++) {
                 const int r = moe_gload<int>(ip + (i*16 + (lane >> 2))*4);
-                a[i] = kb + (int64_t) (r != DA_NONE ? r : 0)*64 + (lane & 3)*16;
+                a[i] = kb + (int64_t) (r != DA_NONE ? r : 0)*DA_UNIT + (lane & 3)*16;
             }
         }
         moe_sptr qp = (moe_sptr) (uintptr_t) DA_ARG(q) + (size_t) th*16384;
@@ -284,7 +284,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(84))) __launch_bounds__(25
         da_i8   ix = moe_sload_now<da_i8>(ip);
         moe_i16 x  = moe_sload_now<moe_i16>(pp);
         auto rows = [&](const int a, const int b) MOE_INL {
-            const moe_gptr r0 = kb + (int64_t) (a == DA_NONE ? 0 : a)*64, r1 = kb + (int64_t) (b == DA_NONE ? 0 : b)*64;
+            const moe_gptr r0 = kb + (int64_t) (a == DA_NONE ? 0 : a)*DA_UNIT, r1 = kb + (int64_t) (b == DA_NONE ? 0 : b)*DA_UNIT;
             return (moe_i4) { moe_gload<int>(r0 + lo), moe_gload<int>(r1 + lo), moe_gload<int>(r0 + 256 + lo), moe_gload<int>(r1 + 256 + lo) };
         };
         moe_i4 v = rows(ix[0], ix[1]);

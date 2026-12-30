@@ -7,11 +7,12 @@
 #define DA_WIN  128
 #define DA_TOP  512
 #define DA_NONE INT32_MIN
+#define DA_UNIT 256 // bytes, 32 bits reach 512 GiB: the buffers of a card can be far from each other
 
 struct ggml_cuda_da_args {
     float *         y;     // [nh*512, T] queries without rope; the result without rope
     char *          q;     // fp16 [T][nh/16][128 steps][16 heads][4 values]
-    int32_t *       idx;   // [T][nk] rows of the keys in units of 64 bytes from k, DA_NONE for none
+    int32_t *       idx;   // [T][nk] rows of the keys in units of DA_UNIT from k, DA_NONE for none
     const char *    k;     // fp16
     float *         s;     // [T][nh/16][nk/128][16 heads][2] largest score of 128 keys, sum of their weights
     char *          p;     // fp16 [T][nh/16][nk/2][16 heads][2 keys]
@@ -55,6 +56,11 @@ struct ggml_cuda_di_args {
     int32_t         T, n, row;
     int32_t         nb;       // bytes of cand for a token, a multiple of 8
 };
+
+static inline int32_t ggml_cuda_da_far(const int64_t bytes) {
+    GGML_ASSERT(bytes % DA_UNIT == 0 && bytes/DA_UNIT > DA_NONE && bytes/DA_UNIT < INT32_MAX/2);
+    return (int32_t) (bytes/DA_UNIT);
+}
 
 #if defined(GGML_USE_HIP)
 size_t ggml_cuda_di_plan(ggml_cuda_di_args & a, char * mem);

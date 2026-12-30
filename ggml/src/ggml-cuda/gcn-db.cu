@@ -507,13 +507,13 @@ static void db_a3(db_lane & l, const int k, const int il) {
         ggml_cuda_da_plan(a, mem);
         ggml_cuda_da_keys e = {};
         e.cells = c.lists + DL_WIN*B.stride + t;
-        e.kw    = 1024/64;
+        e.kw    = 1024/DA_UNIT;
         if (a.nk > DA_WIN) {
             e.top = c.top + (size_t) t*DA_TOP;
             e.vis = c.lists + (DL_VIS + y.src)*B.stride + t;
             e.st  = e.n_top = DA_TOP;
-            e.k0  = (int32_t) (((const char *) h.rows - c.win)/64);
-            e.k1  = DS_ROW/64;
+            e.k0  = ggml_cuda_da_far((const char *) h.rows - c.win);
+            e.k1  = DS_ROW/DA_UNIT;
         }
         ggml_cuda_da_run(a, e, c.s);
         const size_t at = (size_t) (t/8)*9216, size = (size_t) ((n + 7)/8)*9216;

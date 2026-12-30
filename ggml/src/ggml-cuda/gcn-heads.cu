@@ -411,13 +411,13 @@ static void hd_heads(hd_card & c, const ggml_heads_layer & L, const int k, const
         ggml_cuda_da_plan(a, c.scratch);
         ggml_cuda_da_keys q = {};
         q.cells = c.lists + hd_list(1) + t;
-        q.kw    = 1024/64;
+        q.kw    = 1024/DA_UNIT;
         if (a.nk > DA_WIN) {
             q.top   = c.top + (size_t) t*DA_TOP;
             q.vis   = c.lists + hd_list(3 + L.src) + t;
             q.st    = q.n_top = DA_TOP;
-            q.k0    = (int32_t) ((c.rows[L.src] - c.win)/64);
-            q.k1    = HD_ROW/64;
+            q.k0    = ggml_cuda_da_far(c.rows[L.src] - c.win);
+            q.k1    = HD_ROW/DA_UNIT;
         }
         ggml_cuda_da_run(a, q, s);
         const size_t at = (size_t) (t/8)*(HD_R/64)*HD_XS, size = (size_t) ((n + 7)/8)*(HD_R/64)*HD_XS;
