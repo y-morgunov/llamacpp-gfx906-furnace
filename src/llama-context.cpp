@@ -2790,7 +2790,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         draft_import();
     }
     const bool by_step = step && step_ready(has_samplers) && step->takes(balloc->get_batch());
-    uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : by_step ? cparams.n_ubatch : graph_ubatch();
+    uint32_t n_ubatch = !embd_all && n_tokens_all <= n_single ? 1 : by_step ? std::min<uint32_t>(cparams.n_ubatch, balloc->get_batch().embd ? 2048 : UINT32_MAX) : graph_ubatch();
 
     // LLAMA_UBATCH_TARGET: equal parts of about this size. A last part of another size makes the scheduler allocate its graph anew, which
     // drains the pipeline of the devices, and they are busy all the time when the uploads for a part take as long as its kernels

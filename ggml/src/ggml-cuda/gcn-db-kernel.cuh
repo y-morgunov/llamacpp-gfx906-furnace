@@ -351,6 +351,23 @@ static __global__ void __launch_bounds__(256) db_start(const char * __restrict__
 #endif
 }
 
+// the same for floats [T][DB_OWN]
+static __global__ void __launch_bounds__(256) db_start_vec(const float * __restrict__ x, float * __restrict__ H, float * __restrict__ M, const int T) {
+#ifdef GCN
+    for (int64_t i = blockIdx.x*blockDim.x + threadIdx.x; i < (int64_t) T*DB_OWN; i += gridDim.x*blockDim.x) {
+        const int   t = i/DB_OWN, k = i - (int64_t) t*DB_OWN;
+        const float v = x[i];
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            H[(size_t) t*DB_E + h*DB_OWN + k] = v;
+        }
+        if (k < 4) {
+            M[(size_t) t*DB_M + k] = k == 0 ? 1.0f : 0.0f;
+        }
+    }
+#endif
+}
+
 #ifdef GCN
 // two fp16 numbers from bytes 2h, 2h + 1
 template <int h> DB_FN uint32_t db_b2h(uint32_t x) {

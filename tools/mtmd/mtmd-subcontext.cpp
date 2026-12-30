@@ -176,7 +176,25 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
     return batch;
 }
 
+// the working buffers may be in memory that the text model leaves idle meanwhile
+struct mtmd_loan {
+    void (*fn)(bool) = nullptr;
+    explicit mtmd_loan(ggml_backend_t backend) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        fn = (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_loan");
+        if (fn) {
+            fn(true);
+        }
+    }
+    ~mtmd_loan() {
+        if (fn) {
+            fn(false);
+        }
+    }
+};
+
 void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
+    mtmd_loan loan(backends.backend);
     support_info_graph info;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO) {
@@ -610,6 +628,7 @@ bool mtmd_subcontext::encode_kokoro(mtmd_subctx_encode_params * params) {
 }
 
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+    mtmd_loan loan(backends.backend);
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 

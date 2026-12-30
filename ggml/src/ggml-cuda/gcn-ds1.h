@@ -9,6 +9,7 @@
 #define DS1_SRC   4
 #define DS1_ENG   2
 #define DS1_WIN   128
+#define DS1_VECS  2048    // tokens of a batch of embeddings
 #define DS1_ROWS  245760  // compressed rows that a single token can look through
 
 enum ggml_ds1_weight {
@@ -53,6 +54,7 @@ struct ggml_ds1_token {
 struct ggml_ds1_batch {
     int32_t         n_tokens, pos;
     const int32_t * token;
+    const float *   vec;                 // [n_tokens][5120] instead of the tokens: an image, at most DS1_VECS; no n-grams then
     const int32_t * cells;               // [127 + n_tokens] of the window cache for the positions pos - 127 .., -1: none
     const void *    embd;                // Q8_0 [vocab][5120]
     int32_t         n_state;             // rows of the compressor state

@@ -282,8 +282,14 @@ bool llama_step::batches() const {
     return pimpl->fb != nullptr;
 }
 
+// LLAMA_STEP_IMAGES=0: images go through the graph, for comparisons
+static bool step_images() {
+    static const bool on = getenv("LLAMA_STEP_IMAGES") == nullptr || atoi(getenv("LLAMA_STEP_IMAGES")) != 0;
+    return on;
+}
+
 bool llama_step::takes(const llama_batch & batch) const {
-    if (pimpl->fb == nullptr || batch.token == nullptr || batch.embd != nullptr || batch.pos == nullptr || batch.n_seq_id == nullptr) {
+    if ((batch.embd && !step_images()) || pimpl->fb == nullptr || (batch.token == nullptr) == (batch.embd == nullptr) || batch.pos == nullptr || batch.n_seq_id == nullptr) {
         return false;
     }
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -295,7 +301,7 @@ bool llama_step::takes(const llama_batch & batch) const {
 }
 
 bool llama_step::takes(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx) const {
-    if ((ubatch.n_tokens != 1 && pimpl->fb == nullptr) || ubatch.token == nullptr || ubatch.embd != nullptr || ubatch.pos == nullptr || ubatch.n_seq_id[0] != 1 || !pimpl->heads.takes(ubatch)) {
+    if ((ubatch.n_tokens != 1 && pimpl->fb == nullptr) || (ubatch.token == nullptr) == (ubatch.embd == nullptr) || (ubatch.embd && (!step_images() || pimpl->fb == nullptr || ubatch.is_mixed() || ubatch.n_tokens > DS1_VECS)) || ubatch.pos == nullptr || ubatch.n_seq_id[0] != 1 || !pimpl->heads.takes(ubatch)) {
         return false;
     }
     for (const int r : pimpl->ratio) {
@@ -320,6 +326,7 @@ void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv
     b.n_tokens = (int32_t) ubatch.n_tokens;
     b.pos      = ubatch.pos[0];
     b.token    = ubatch.token;
+    b.vec      = ubatch.embd;
     b.embd     = model.tok_embd->data;
     GGML_ASSERT(ggml_backend_buffer_is_host(model.tok_embd->buffer));
     std::vector<int32_t> cells, out;
@@ -345,7 +352,7 @@ void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv
     static const int n_blind = getenv("LLAMA_STEP_BLIND") ? atoi(getenv("LLAMA_STEP_BLIND")) : 2048;
     b.n_blind = n_blind;
     b.more    = more;
-    if (model.hparams.ple_n_heads > 0) {
+    if (model.hparams.ple_n_heads > 0 && ubatch.token) {
         std::vector<llama_token> prev;
         mctx.get_raw()->get_prev_tokens(ubatch, model.hparams.ple_ngram_size - 1, prev);
         std::vector<int32_t> ids[DS1_ENG];
@@ -384,7 +391,7 @@ void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv
 
 void llama_step::run(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context & mctx, float * logits, const bool more) {
     impl & d = *pimpl;
-    if (ubatch.n_tokens > 1) {
+    if (ubatch.n_tokens > 1 || ubatch.embd) {
         run_batch(ubatch, mctx, logits, more);
         return;
     }

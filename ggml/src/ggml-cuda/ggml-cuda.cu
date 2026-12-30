@@ -5,6 +5,7 @@
 #include "ggml-cuda/gcn-cards.cuh"
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/gcn-loan.h"
 #include "ggml-cuda/qsa-mask.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -229,9 +230,74 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+// Memory of a module for the working buffers of an image encoder: it is used only while the module has no work
+static struct ggml_cuda_loan {
+    char * base = nullptr;
+    size_t span = 0, size = 0; // size: 0 when it is not offered any more
+    void (*wait)() = nullptr;  // for the work of the module
+    std::map<size_t, size_t> used;
+} g_loan[GGML_CUDA_MAX_DEVICES];
+static std::mutex       g_loan_mutex;
+static thread_local int g_loan_on = 0;
+
+void ggml_cuda_loan_offer(int device, void * base, size_t size, void (*wait)()) {
+    std::lock_guard<std::mutex> lock(g_loan_mutex);
+    ggml_cuda_loan & l = g_loan[device];
+    l.size = size;
+    l.wait = wait;
+    if (base) {
+        l.base = (char *) base;
+        l.span = size;
+        l.used.clear();
+    }
+}
+
+static void ggml_backend_cuda_loan(bool on) {
+    for (const ggml_cuda_loan & l : g_loan) {
+        if (on && l.wait) {
+            l.wait();
+        }
+    }
+    g_loan_on += on ? 1 : -1;
+}
+
+static void * ggml_cuda_loan_malloc(int device, size_t size) {
+    std::lock_guard<std::mutex> lock(g_loan_mutex);
+    ggml_cuda_loan & l = g_loan[device];
+    size_t at = 0;
+    size = GGML_PAD(size, 4096);
+    for (const auto & [first, n] : l.used) {
+        if (first - at >= size) {
+            break;
+        }
+        at = first + n;
+    }
+    if (at + size > l.size) {
+        return nullptr;
+    }
+    l.used[at] = size;
+    return l.base + at;
+}
+
+static cudaError_t ggml_cuda_device_free(void * ptr) {
+    {
+        std::lock_guard<std::mutex> lock(g_loan_mutex);
+        for (ggml_cuda_loan & l : g_loan) {
+            if ((char *) ptr >= l.base && (char *) ptr < l.base + l.span) {
+                l.used.erase((char *) ptr - l.base);
+                return cudaSuccess;
+            }
+        }
+    }
+    return cudaFree(ptr);
+}
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
+    if (g_loan_on > 0 && (*ptr = ggml_cuda_loan_malloc(device, size)) != nullptr) {
+        return cudaSuccess;
+    }
     if (ggml_cuda_unified_memory_enabled()) {
         err = cudaMallocManaged(ptr, size);
 #if defined(GGML_USE_HIP)
@@ -583,7 +649,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
-                CUDA_CHECK(cudaFree(b.ptr));
+                CUDA_CHECK(ggml_cuda_device_free(b.ptr));
                 pool_size -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
@@ -682,7 +748,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(ptr));
+        CUDA_CHECK(ggml_cuda_device_free(ptr));
         pool_size -= size;
         invalidate_cuda_graphs();
     }
@@ -1129,7 +1195,7 @@ struct ggml_backend_cuda_buffer_context {
             release();
             return;
         }
-        CUDA_CHECK(cudaFree(dev_ptr));
+        CUDA_CHECK(ggml_cuda_device_free(dev_ptr));
     }
 };
 
@@ -12059,6 +12125,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_moe_area") == 0) {
         return (void *) ggml_backend_cuda_moe_area;
+    }
+    if (strcmp(name, "ggml_backend_cuda_loan") == 0) {
+        return (void *) ggml_backend_cuda_loan;
     }
     if (strcmp(name, "ggml_backend_side_event") == 0) {
         return (void *) ggml_backend_cuda_side_event;
