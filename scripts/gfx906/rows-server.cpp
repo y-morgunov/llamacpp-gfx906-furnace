@@ -1,7 +1,7 @@
-// Отдаёт строки таблицы из файла: клиент шлёт номера строк, в ответ идут сами строки в том же порядке.
-// rows-server <файл> <порт> [адрес, на котором слушать]
-// Приветствие клиента: "ROWS", u32 размер строки, u64 начало таблицы, u64 число строк; ответ u32 1.
-// Запрос: u32 n, n номеров i32; ответ n строк. Запросы можно слать, не дожидаясь ответов.
+// Serves rows of a table in a file: a client sends numbers of rows and gets the rows back in the same order.
+// rows-server <file> <port> [address to listen on]
+// Greeting of a client: "ROWS", u32 size of a row, u64 start of the table, u64 number of rows; answer u32 1.
+// Request: u32 n, n numbers i32; answer n rows. Requests may be sent before the answers arrive.
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
@@ -22,9 +22,9 @@
 #include <thread>
 #include <vector>
 
-static constexpr uint32_t MAX_ROWS = 1u << 16; // в запросе
-static constexpr uint32_t PART     = 8;        // строк в одном задании
-static constexpr int      WORKERS  = 128;      // чтений файла сразу
+static constexpr uint32_t MAX_ROWS = 1u << 16; // in a request
+static constexpr uint32_t PART     = 8;        // rows in one job
+static constexpr int      WORKERS  = 128;      // reads of the file at a time
 
 static int      g_fd;
 static uint64_t g_size;
@@ -39,7 +39,7 @@ struct answer {
 struct client {
     std::mutex m;
     std::condition_variable cv;
-    std::deque<std::shared_ptr<answer>> q; // по порядку запросов
+    std::deque<std::shared_ptr<answer>> q; // in the order of the requests
     bool stop = false;
 };
 
@@ -101,7 +101,7 @@ static void serve(int s) {
     }
     const uint32_t ok = 1;
     wr(s, &ok, 4);
-    const auto own = std::make_shared<client>(); // рабочие потоки держат его, пока не закончат
+    const auto own = std::make_shared<client>(); // the workers hold it until they are done
     client & c = *own;
     std::thread out([&] {
         for (;;) {
@@ -156,7 +156,7 @@ static void serve(int s) {
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "rows-server <файл> <порт> [адрес, на котором слушать]\n");
+        fprintf(stderr, "rows-server <file> <port> [address to listen on]\n");
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -180,7 +180,7 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < WORKERS; i++) {
         std::thread(worker).detach();
     }
-    printf("%s: %llu байт, порт %s\n", argv[1], (unsigned long long) g_size, argv[2]);
+    printf("%s: %llu bytes, port %s\n", argv[1], (unsigned long long) g_size, argv[2]);
     fflush(stdout);
     for (;;) {
         const int s = accept4(l, nullptr, nullptr, SOCK_CLOEXEC);

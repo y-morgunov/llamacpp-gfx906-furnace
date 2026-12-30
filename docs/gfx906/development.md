@@ -21,6 +21,8 @@
 | `gcn-tier.*`, `gcn-heads.*`, `gcn-da.*` | DeepSeek: experts and attention heads on four cards, attention kernels |
 | `gcn-ds1*`, `gcn-db*` | DeepSeek without a graph: single tokens, prompts |
 | `gcn-cards.cuh` | exchange of several cards through pinned host memory |
+| `gcn-loan.h` | idle memory of the prompt batches for the working buffers of an image encoder |
+| `fattn-tile-f32.cu` | attention of image encoders with fp32 sums |
 
 `src`: `llama-moe-cache.cpp` and `llama-moe-host.cpp` (experts of Flash-Next), `llama-moe-tier.cpp`, `llama-heads.cpp`,
 `llama-step.cpp` (DeepSeek), `llama-rows.cpp` (reader of the Engram table).
@@ -55,6 +57,9 @@ a power cycle helped. Since then every kernel is checked before its first run:
   values, see `gcn-nsp.cuh`. Rows of 6144 values have none, the token kernel of Flash-Next has a fixed stride for them.
 - Launches of 2020 waves and more sometimes end 37 us late. Stay at 2000 or below.
 - `v_dot2_f32_f16` is exact and twice as fast as `fma`.
+- The tile kernel of flash attention adds up in fp16 under HIP. Over thousands of patches the embeddings of an image were off by
+  4-9 % against the CPU. `fattn-tile-f32.cu` keeps the sums of 64 keys in fp16 and adds those in fp32: 0.3-0.5 %, same speed. It is used
+  for heads of 64 values without a mask. The image encoders of the other models have not been compared.
 - `s_not_b64` changes SCC, inline assembly has to list it as clobbered.
 - A persistent kernel larger than the instruction cache loses its code from L2. Reading the next stages as data
   beforehand helps.
@@ -65,6 +70,9 @@ a power cycle helped. Since then every kernel is checked before its first run:
 
 - Every `hipMemcpyAsync` from host memory loses one signal of about 500 bytes for good, and synchronizing the
   stream does not free it. Use a kernel for many small copies.
+- If a NUMA node has no free memory, HIP puts pinned memory on the other node without a message. The exchange between the cards
+  then crosses the sockets, prompts of DeepSeek ran at 754 t/s instead of 924.
+- A 32-bit offset in units of 64 bytes reaches 128 GiB here. Buffers of one process can be farther apart, `DA_UNIT` is 256.
 - amdgpu stops all queues of a process when Linux moves or evicts a page that a card can access.
 - The command processor has four pipes, and the driver deals the queues to them in turn. While a queue waits for a
   flag, the queues 4 and 8 places away in the order of creation stand still.

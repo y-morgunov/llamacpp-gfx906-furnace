@@ -56,13 +56,20 @@ These extend the [MoE cache](../moe-cache.md) (`--moe-cache-mib`).
 | `LLAMA_HEADS=1` | attention heads on all cards |
 | `LLAMA_MOE_TIER=MiB[,MiB...]` | experts on all cards, memory per card |
 | `LLAMA_MOE_TIER_COUNTS=file` | use of the experts, a line per layer: its number and a count for each expert |
-| `LLAMA_MOE_TIER_STORE=file` | file on tmpfs for the packed experts |
+| `LLAMA_MOE_TIER_STORE=file` | file on tmpfs for the packed experts of the host |
+| `LLAMA_MOE_TIER_DISK=file` | file on disk with the packed experts of the cards, written at the first start, makes later starts faster |
 | `LLAMA_MOE_TIER_RING=MiB` | part of that memory for uploads, default 1600 |
 | `LLAMA_MOE_TIER_BLIND=n` | batches from n tokens on upload all missing experts, default 1024 |
+| `LLAMA_STEP_BLIND=n` | the same for prompts without a graph, default 2048 |
 | `LLAMA_STEP_BATCH=0` | prompts go through the graph |
+| `LLAMA_STEP_IMAGES=0` | images go through the graph |
 | `LLAMA_STEP_LANES=n` | parts of a batch that overlap, default 1 to 4 by the size of `-ub` |
 | `LLAMA_STEP_GRAPH=n` | tokens of a batch for the graph that is left, default 512 |
 | `LLAMA_ROWS_MIB`, `LLAMA_ROWS_DEPTH` | cache and queue depth of the Engram reader, default 1024 and 256 |
+| `LLAMA_ROWS_HOST=host:port` | the Engram table is read from `rows-server` on another machine |
+| `DS1_CPU=x` | part of the missing experts of a single token that the CPU computes, default 0.3 |
+| `DB_PROF=n` | times of the stages in batch n of a prompt, written to `/tmp/db.prof` |
+| `GGML_CUDA_TIER_LOG=1` | logs when the experts travel |
 
 ## Turning parts off
 

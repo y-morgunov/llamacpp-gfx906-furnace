@@ -39,7 +39,7 @@ memory. Measured on 4x Radeon VII with one request:
 | [Qwen3.8-Flash-Next UD-Q4_K_XL](docs/gfx906/flash-next.md) | 3020 at 101k tokens | 94-123 |
 | [Muse Glimmer 1.5 30B UD-Q4_K_XL](docs/gfx906/glimmer.md) | 1263 | 115-128 |
 | [Mistral 5 Nano MXFP4](docs/gfx906/mistral-5-nano.md) | 6400-7260 | 100-125 |
-| [DeepSeek V4.1 Flash UD-IQ2_XXS](docs/gfx906/deepseek-v41-flash.md) | not run on the real weights yet | |
+| [DeepSeek V4.1 Flash UD-IQ2_XXS](docs/gfx906/deepseek-v41-flash.md), branch `gfx906-deepseek41` | 1620-1640 at 24k, 1407 at 239k tokens | 23-33 |
 
 Build, system settings and limits: [docs/gfx906](docs/gfx906/README.md). The sections below are those of the parent
 fork.

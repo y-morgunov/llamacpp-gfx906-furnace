@@ -14,13 +14,14 @@ parent fork.
 | [Qwen3.8-Flash-Next 177B](flash-next.md) | UD-Q4_K_XL, 111 GB | 2370 at 30k, 3020 at 101k tokens | 94-123 with MTP | 101 / 14 |
 | [Muse Glimmer 1.5 30B](glimmer.md) | UD-Q4_K_XL, 15.7 GB | 1184 at 8k, 1263 at 30k tokens | 115-128 | 348 / 34 |
 | [Mistral 5 Nano (NemoChonk 95B-A7B)](mistral-5-nano.md) | MXFP4, 53 GB | 6400-7260 | 100-125 with MTP | 570-710 / 57 |
-| [DeepSeek V4.1 Flash](deepseek-v41-flash.md) | UD-IQ2_XXS, 300 GB | not run yet | not run yet | |
+| [DeepSeek V4.1 Flash](deepseek-v41-flash.md) | UD-IQ2_XXS, 300 GB | 1620-1640 at 24k, 1407 at 239k tokens | 23-33 | |
 
 One request at a time, December 2026. "Before" is the first working setup of the same model on the same
 machine: the parent fork for Qwen4, Glimmer and Flash-Next, upstream master for Mistral. The numbers do not
 transfer to other machines without a measurement.
 
-DeepSeek V4.1 Flash has only been checked on a synthetic model with 8 layers in the same formats.
+The branch `gfx906-deepseek41` is `gfx906-engine` with the changes for the real DeepSeek V4.1 Flash. The other four
+models were measured on `gfx906-engine` and have not been run on this branch. For them use `gfx906-engine`.
 
 ## Machine
 
@@ -92,3 +93,4 @@ Scripts in `scripts/gfx906`:
 | `gguf-drop-tensors.py` | copy of a GGUF without some tensors, for the MTP head of Mistral 5 Nano |
 | `dflash2-from-safetensors.py` | DFlash2 drafter of Qwen4 as GGUF |
 | `expert-counts.py` | how often each expert was used, from an imatrix, for DeepSeek |
+| `rows-server.cpp` | serves the Engram table of DeepSeek from another machine |
