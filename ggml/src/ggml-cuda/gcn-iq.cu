@@ -4,6 +4,9 @@
 #include "unary.cuh"
 #include <algorithm>
 
+#ifndef IQ_GROUPS
+#define IQ_GROUPS 480 // of a product, twice what the cards run at once
+#endif
 static int iq_win_tiles(const int n_win) { return n_win/32 + IQ_NEXP + 2; } // tiles of experts with more than one have more than 32 tokens
 static int iq_win_rows (const int n_win) { return n_win + IQ_TN + iq_win_tiles(n_win); }
 
@@ -62,6 +65,7 @@ static __global__ void __launch_bounds__(IQ_NEXP) iq_route(const ggml_cuda_iq_ar
         hist[w][lane] = e;
         if (lane == 63 && w*win < (uint32_t) A) {
             a.n_tiles[w] = e + h;
+            a.n_next[w*2] = a.n_next[w*2 + 1] = 0;
         }
     }
     __syncthreads();
@@ -113,6 +117,9 @@ static __global__ void __launch_bounds__(256) iq_scatter(const ggml_cuda_iq_args
 #if defined(GGML_USE_HIP) && defined(GCN)
     constexpr uint32_t P = IQ_XK/16 + 1;
     const uint32_t lane = threadIdx.x & 63, N = a.T*P;
+    if (moe_sload<uint32_t>((moe_sptr) (uintptr_t) (a.n_tiles + win)) == 0) {
+        return;
+    }
     for (uint32_t u = blockIdx.x*4 + __builtin_amdgcn_readfirstlane(threadIdx.x >> 6); u < N; u += gridDim.x*4) {
         const uint32_t t = u/P, p = u - t*P;
         const moe_sptr l = (moe_sptr) (uintptr_t) (a.loc + (size_t) t*IQ_USED*2);
@@ -153,9 +160,10 @@ static __global__ void __launch_bounds__(256) iq_scatter(const ggml_cuda_iq_args
 }
 
 // A wave runs 64 weight rows, one per lane, against the tokens of a tile. gate/up: two waves, one per matrix; they swap half of the
-// sums at the end and write the quantized SiLU(gate)*up. down: a wave has 2 x 64 rows one after another
+// sums at the end and write the quantized SiLU(gate)*up. down: a wave has 2 x 64 rows one after another.
+// The groups take the parts of the tiles one after another: nobody knows how many there are when the kernel starts, a group per part would be mostly empty ones
 template <int F, bool DOWN>
-static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(128) iq_gemm(const ggml_cuda_iq_args, const uint32_t) {
+static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(128) iq_gemm(const ggml_cuda_iq_args, const uint32_t, const uint32_t) { // window, tiles of one at most
 #if defined(GGML_USE_HIP) && defined(GCN)
     const auto ka = (const __attribute__((address_space(4))) ggml_cuda_iq_args *) __builtin_amdgcn_kernarg_segment_ptr();
 #define IQ_ARG(f) (*(const volatile __attribute__((address_space(4))) decltype(ggml_cuda_iq_args::f) *) &ka->f) // SGPRs are scarce in the inner loop
@@ -165,16 +173,32 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     __shared__ uint32_t lds[iq_words<F>()];
     __shared__ float    xf[2][IQ_TN/4][DOWN ? 1 : 64];
 
-    const uint32_t p = blockIdx.x/NG, part = blockIdx.x%NG, win = *(const __attribute__((address_space(4))) uint32_t *) (ka + 1), wt = gridDim.x/NG;
-    if (p >= moe_sload<uint32_t>((moe_sptr) (uintptr_t) (IQ_ARG(n_tiles) + win))) {
+    const uint32_t win = *(const __attribute__((address_space(4))) uint32_t *) (ka + 1), first = win*(uint32_t) *(const __attribute__((address_space(4))) uint32_t *) ((const __attribute__((address_space(4))) uint32_t *) (ka + 1) + 1);
+    const uint32_t most = !DOWN && IQ_ARG(side) >= 0 ? (IQ_SH/2 + 1)*4 : NG; // parts of a tile, a side has 4 or 5 shares
+    const uint32_t n_parts = moe_sload<uint32_t>((moe_sptr) (uintptr_t) (IQ_ARG(n_tiles) + win))*most;
+    if (blockIdx.x >= n_parts) {
         return;
     }
-    const moe_i4   tile  = moe_sload<moe_i4>((moe_sptr) (uintptr_t) (IQ_ARG(tiles) + win*wt + p));
-    const uint32_t sh0   = tile.w & 255, sh1 = (uint32_t) tile.w >> 8;
-    if (!DOWN && (part/4 < sh0 || part/4 >= sh1)) {
-        return;
-    }
+    uint32_t * const job = (uint32_t *) &xf[0][0][0]; // LDS of its own would leave a group less on a CU
     iq_fill<F>(lds, threadIdx.x, 128);
+#pragma unroll 1
+  while (true) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *job = atomicAdd(IQ_ARG(n_next) + win*2 + (DOWN ? 1 : 0), 1u);
+    }
+    __syncthreads();
+    const uint32_t u = __builtin_amdgcn_readfirstlane(*job);
+    if (u >= n_parts) {
+        break;
+    }
+    const uint32_t p = u/most;
+    const moe_i4   tile  = moe_sload<moe_i4>((moe_sptr) (uintptr_t) (IQ_ARG(tiles) + first + p));
+    const uint32_t sh0   = tile.w & 255, sh1 = (uint32_t) tile.w >> 8;
+    const uint32_t part = u - p*most + (DOWN ? 0 : sh0*4);
+    if (!DOWN && part/4 >= sh1) {
+        continue;
+    }
     __syncthreads();
     const uint32_t store = tile.z;
     const int      cnt   = tile.y, even = (cnt + 1) & ~1, n_pairs = even >> 1;
@@ -186,13 +210,14 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
     const moe_sptr xb    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qc) : IQ_ARG(xc)) + ((size_t) store*KS + c0*even)*64);
     const moe_sptr db    = (moe_sptr) (uintptr_t) ((DOWN ? IQ_ARG(qx) : IQ_ARG(xs)) + ((size_t) store*KS + c0*even)*4);
 
-    iq_raw next = {};
+    iq_raw   next = {};
+    iq_ahead ahead = {};
     auto load = [&](const int s) MOE_INL {
         if constexpr (DOWN) {
             const int c = c0 + (s < KN ? s : s - KN);
-            iq_load_cols<F>(next, w0 + (size_t) (c/4*share), row0 + (s < KN ? 0 : 64), c%4);
+            iq_next_cols<F>(next, ahead, w0 + (size_t) (c/4*share), row0 + (s < KN ? 0 : 64), c%4);
         } else {
-            iq_load_row<F>(next, w0, s);
+            iq_next_row<F>(next, ahead, w0, s);
         }
     };
     load(0);
@@ -263,6 +288,7 @@ static __global__ void __attribute__((amdgpu_num_vgpr(128))) __launch_bounds__(1
         part_of(std::integral_constant<int, 0>{});
         part_of(std::integral_constant<int, 1>{});
     }
+  }
 #else
     NO_DEVICE_CODE;
 #endif
@@ -275,10 +301,13 @@ static __global__ void __launch_bounds__(256) iq_reduce(const ggml_cuda_iq_args 
     typedef float f4 __attribute__((ext_vector_type(4)));
     constexpr uint32_t P = IQ_NE/256;
     const uint32_t lane = threadIdx.x & 63, N = a.T*P;
+    if (!FIRST && moe_sload<uint32_t>((moe_sptr) (uintptr_t) (a.n_tiles + win)) == 0) {
+        return;
+    }
     for (uint32_t u = blockIdx.x*4 + __builtin_amdgcn_readfirstlane(threadIdx.x >> 6); u < N; u += gridDim.x*4) { // 256 values of a token
         const uint32_t t = u/P, col = (u - t*P)*256;
         const moe_sptr l = (moe_sptr) (uintptr_t) (a.loc + (size_t) t*IQ_USED*2), wp = (moe_sptr) (uintptr_t) (a.w + (size_t) t*IQ_USED);
-        f4 * d = (f4 *) (a.y + (size_t) t*IQ_NE + col + lane*4);
+        f4 * d = (f4 *) (a.y + (size_t) t*IQ_NE + col) + lane;
         f4   s = { 0.0f, 0.0f, 0.0f, 0.0f };
         bool any = FIRST;
 #pragma unroll 1
@@ -310,6 +339,7 @@ static size_t iq_layout(ggml_cuda_iq_args & a, void * scratch) {
     char * p = (char *) scratch;
     auto place = [&](const size_t size) { char * r = p; p += GGML_PAD(size, 256); return r; };
     a.n_tiles = (uint32_t *) place(IQ_WINS*4);
+    a.n_next  = (uint32_t *) place(IQ_WINS*8);
     a.tiles   = (iq_tile *)  place(nw*iq_win_tiles(a.n_win)*sizeof(iq_tile));
     a.loc     = (uint32_t *) place(n*2*sizeof(uint32_t));
     a.xc      = place((size_t) rows*IQ_XK*64);
@@ -328,14 +358,15 @@ size_t ggml_cuda_iq_scratch(const int64_t T, const int n_win) {
 }
 
 template <bool DOWN> static void iq_launch(const ggml_cuda_iq_args & a, const int type, const uint32_t w, cudaStream_t stream) {
-    const int n = iq_win_tiles(a.n_win)*(DOWN ? IQ_NE/64/4 : IQ_FF/64);
+    const uint32_t wt = iq_win_tiles(a.n_win);
+    const int      n  = std::min<int>(IQ_GROUPS, wt*(DOWN ? IQ_NE/64/4 : IQ_FF/64));
     switch (type) {
-        case IQ_1S:   iq_gemm<IQ_1S,   DOWN><<<n, 128, 0, stream>>>(a, w); break;
-        case IQ_2XXS: iq_gemm<IQ_2XXS, DOWN><<<n, 128, 0, stream>>>(a, w); break;
-        case IQ_2S:   iq_gemm<IQ_2S,   DOWN><<<n, 128, 0, stream>>>(a, w); break;
-        case IQ_2XS:  iq_gemm<IQ_2XS,  DOWN><<<n, 128, 0, stream>>>(a, w); break;
-        case IQ_3XXS: iq_gemm<IQ_3XXS, DOWN><<<n, 128, 0, stream>>>(a, w); break;
-        case IQ_2K:   iq_gemm<IQ_2K,   DOWN><<<n, 128, 0, stream>>>(a, w); break;
+        case IQ_1S:   iq_gemm<IQ_1S,   DOWN><<<n, 128, 0, stream>>>(a, w, wt); break;
+        case IQ_2XXS: iq_gemm<IQ_2XXS, DOWN><<<n, 128, 0, stream>>>(a, w, wt); break;
+        case IQ_2S:   iq_gemm<IQ_2S,   DOWN><<<n, 128, 0, stream>>>(a, w, wt); break;
+        case IQ_2XS:  iq_gemm<IQ_2XS,  DOWN><<<n, 128, 0, stream>>>(a, w, wt); break;
+        case IQ_3XXS: iq_gemm<IQ_3XXS, DOWN><<<n, 128, 0, stream>>>(a, w, wt); break;
+        case IQ_2K:   iq_gemm<IQ_2K,   DOWN><<<n, 128, 0, stream>>>(a, w, wt); break;
         default: GGML_ABORT("low-bit experts: unknown type");
     }
 }

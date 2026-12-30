@@ -35,6 +35,10 @@ struct iq_raw { // 64 weights of a row as they are in memory
     moe_i2   b;
     uint32_t c, d;
 };
+struct iq_ahead { // the small fields of four steps: a load for each step would miss the cache every time
+    moe_i4 b;
+    moe_i2 c;
+};
 
 // 64 weights: pa, pb, pc, pd are where the fields of the row of lane 0 are, sa .. sd bytes to the next row
 template <int F>
@@ -80,6 +84,63 @@ template <int F> static __device__ __forceinline__ void iq_load_cols(iq_raw & r,
     const uint32_t v = threadIdx.x & 63;
     iq_load<F>(r, cols + (size_t) (row*8*f.a + step*2*f.a), cols + (size_t) (B + row*8*f.b + step*2*f.b), cols + (size_t) (C + row*8*f.c + step*2*f.c),
         cols + (size_t) (D + row*f.d), v*(8*f.a), v*(8*f.b), v*(8*f.c), v*f.d, step == 0);
+}
+
+// the same step by step in a loop, the small fields come for four steps at once
+template <int F>
+static __device__ __forceinline__ void iq_next(iq_raw & r, iq_ahead & h, const int sub, const moe_gptr pa, const moe_gptr pb, const moe_gptr pc, const moe_gptr pd,
+        const uint32_t va, const uint32_t vb, const uint32_t vc, const uint32_t vd) {
+    const bool factors = sub == 0; // step of four, pb and pc are those of the first one
+    constexpr iq_fmt f = iq_format(F);
+    if constexpr (f.a == 8) {
+        r.a = *(const __attribute__((address_space(1))) moe_i4u2 *) (pa + va);
+    } else {
+        const moe_i2 v = *(const __attribute__((address_space(1))) moe_i2 *) (pa + va);
+        r.a.x = v.x;
+        r.a.y = v.y;
+    }
+    if constexpr (f.b == 4) {
+        r.b = *(const __attribute__((address_space(1))) moe_i2 *) (pb + vb);
+    } else if constexpr (f.b == 2) {
+        if (sub == 0) {
+            h.b = *(const __attribute__((address_space(1))) moe_i4u2 *) (pb + vb);
+        }
+        r.b.x = sub == 0 ? h.b.x : sub == 1 ? h.b.y : sub == 2 ? h.b.z : h.b.w;
+    } else if constexpr (f.b == 1) {
+        if (sub == 0) {
+            const moe_i2 v = *(const __attribute__((address_space(1))) moe_i2 *) (pb + vb);
+            h.b.x = v.x;
+            h.b.y = v.y;
+        }
+        r.b.x = (int) ((uint32_t) (sub < 2 ? h.b.x : h.b.y) >> ((sub & 1)*16));
+    }
+    if constexpr (f.c == 1) {
+        if (sub == 0) {
+            h.c = *(const __attribute__((address_space(1))) moe_i2 *) (pc + vc);
+        }
+        r.c = (uint32_t) (sub < 2 ? h.c.x : h.c.y) >> ((sub & 1)*16);
+    }
+    if (factors) {
+        if constexpr (f.d == 2) {
+            r.d = *(const __attribute__((address_space(1))) uint16_t *) (pd + vd);
+        } else {
+            r.d = *(const __attribute__((address_space(1))) uint32_t *) (pd + vd);
+        }
+    }
+}
+template <int F> static __device__ __forceinline__ void iq_next_row(iq_raw & r, iq_ahead & h, const moe_gptr row0, const int step) {
+    constexpr iq_fmt   f = iq_format(F);
+    constexpr uint32_t G = IQ_NE/32, B = G*f.a, C = B + G*f.b, D = C + G*f.c;
+    const uint32_t v = (threadIdx.x & 63)*iq_row(F);
+    const int g = f.b == 4 ? step : step & ~3;
+    iq_next<F>(r, h, step & 3, row0 + (size_t) (step*2*f.a), row0 + (size_t) (B + g*2*f.b), row0 + (size_t) (C + g*2*f.c), row0 + (size_t) (D + step/4*f.d), v, v, v, v);
+}
+template <int F> static __device__ __forceinline__ void iq_next_cols(iq_raw & r, iq_ahead & h, const moe_gptr cols, const uint32_t row, const int step) {
+    constexpr iq_fmt   f = iq_format(F);
+    constexpr uint32_t B = IQ_NE*8*f.a, C = B + IQ_NE*8*f.b, D = C + IQ_NE*8*f.c;
+    const uint32_t v = threadIdx.x & 63;
+    iq_next<F>(r, h, step, cols + (size_t) (row*8*f.a + step*2*f.a), cols + (size_t) (B + row*8*f.b + (f.b == 4 ? step*2*f.b : 0)), cols + (size_t) (C + row*8*f.c),
+        cols + (size_t) (D + row*f.d), v*(8*f.a), v*(8*f.b), v*(8*f.c), v*f.d);
 }
 
 template <int F> static constexpr __device__ bool iq_two() { return F == IQ_2XS || F == IQ_2S || F == IQ_2K; } // scales of 16 weights, else of 32

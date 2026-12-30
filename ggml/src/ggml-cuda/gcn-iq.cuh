@@ -29,6 +29,7 @@ struct ggml_cuda_iq_args {
     uint32_t *  loc;          // [assignment][2]: store of the tile | window << 24, place in it | even count << 8
     iq_tile *   tiles;        // [window][iq_win_tiles]
     uint32_t *  n_tiles;      // [window]
+    uint32_t *  n_next;       // [window][2] the next part of gate and up, of down
 };
 #define IQ_WINS 16 // at most
 
