@@ -6402,7 +6402,11 @@ static bool ggml_cuda_match_qsa_pool(const ggml_cgraph * cgraph, int i, ggml_cud
     if (gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || gr->ne[0] != 128 || i + 1 >= cgraph->n_nodes) {
         return false;
     }
-    if (!ggml_node_has_n_uses(cgraph, i, 1)) {
+    // ggml_node_has_n_uses() refuses views, and here every use of one is a node of the pattern
+    const auto used = [&](const int k, const int n) {
+        return ggml_node_get_use_count(cgraph, k) == n && !(cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT);
+    };
+    if (!used(i, 1)) {
         return false;
     }
     const ggml_tensor * mem = cgraph->nodes[i + 1];
@@ -6411,7 +6415,7 @@ static bool ggml_cuda_match_qsa_pool(const ggml_cgraph * cgraph, int i, ggml_cud
     }
     const int r = (int) mem->ne[1];
     // the pool kernel loads one member per lane of a 32-lane half
-    if (r < 2 || r > 32 || !ggml_node_has_n_uses(cgraph, i + 1, r)) {
+    if (r < 2 || r > 32 || !used(i + 1, r)) {
         return false;
     }
 
@@ -6426,12 +6430,17 @@ static bool ggml_cuda_match_qsa_pool(const ggml_cgraph * cgraph, int i, ggml_cud
         if (v->op != GGML_OP_VIEW || v->src[0] != mem || v->view_offs != (size_t) k*mem->nb[1] ||
                 v->ne[0] != 128 || v->ne[1] != mem->ne[2] || v->ne[2] != mem->ne[3] || v->ne[3] != 1 ||
                 v->nb[0] != mem->nb[0] || v->nb[1] != mem->nb[2] || v->nb[2] != mem->nb[3] ||
-                !ggml_node_has_n_uses(cgraph, j, 1)) {
+                !used(j, 1)) {
             return false;
         }
         j++;
         if (k == 0) {
             acc = v;
+            const ggml_tensor * cont = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+            if (cont && cont->op == GGML_OP_CONT && cont->src[0] == v && ggml_are_same_shape(cont, v) && used(j, 1)) {
+                acc = cont;
+                j++;
+            }
             continue;
         }
         if (j >= cgraph->n_nodes) {
@@ -6440,7 +6449,7 @@ static bool ggml_cuda_match_qsa_pool(const ggml_cgraph * cgraph, int i, ggml_cud
         const ggml_tensor * add = cgraph->nodes[j];
         if (add->op != GGML_OP_ADD || add->src[0] != acc || add->src[1] != v || add->type != GGML_TYPE_F32 ||
                 !(add->flags & GGML_TENSOR_FLAG_COMPUTE) ||
-                !ggml_is_contiguous(add) || !ggml_are_same_shape(add, v) || !ggml_node_has_n_uses(cgraph, j, 1)) {
+                !ggml_is_contiguous(add) || !ggml_are_same_shape(add, v) || !used(j, 1)) {
             return false;
         }
         acc = add;
@@ -6453,12 +6462,16 @@ static bool ggml_cuda_match_qsa_pool(const ggml_cgraph * cgraph, int i, ggml_cud
         if (j >= cgraph->n_nodes) {
             return false;
         }
+        if (k == 1 && cgraph->nodes[j]->op == GGML_OP_RMS_NORM) { // no reshape there
+            t[1] = t[0];
+            k++;
+        }
         t[k] = cgraph->nodes[j];
         const ggml_tensor * prev = k == 0 ? acc : t[k - 1];
         if (t[k]->op != tail[k] || (t[k]->src[0] != prev && t[k]->src[1] != prev) || !(t[k]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             return false;
         }
-        if (k < 5 && !ggml_node_has_n_uses(cgraph, j, 1)) {
+        if (k < 5 && !used(j, 1)) {
             return false;
         }
     }
