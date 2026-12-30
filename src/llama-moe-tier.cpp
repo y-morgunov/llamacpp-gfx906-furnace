@@ -152,7 +152,7 @@ struct llama_moe_tier::impl {
         s.ring      = (size_t) (tier_env("LLAMA_MOE_TIER_RING", 1600)*1024*1024);
         s.part      = (size_t) (tier_env("LLAMA_MOE_TIER_PART",  400)*1024*1024);
         s.n_tokens  = n_ubatch;
-        s.n_window  = (int) tier_env("LLAMA_MOE_TIER_WINDOW", 6144);
+        s.n_window  = std::min((int) tier_env("LLAMA_MOE_TIER_WINDOW", 6144), std::max(64, GGML_PAD(n_ubatch*6, 64))); // 6 experts of a token
         s.min_blind = min_blind = (int) tier_env("LLAMA_MOE_TIER_BLIND", 1024);
         s.n_layer   = (int) model.layers.size();
         if (!api->init(&s)) {

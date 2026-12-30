@@ -144,7 +144,7 @@ static bool db_init(const int n_tokens, const int n_lanes) {
     GGML_ASSERT(B.n_tokens == 0 && n_lanes >= 1 && n_lanes <= DB_LANES);
     B.n_tokens = GGML_PAD(n_tokens, 32);
     B.n_lanes  = n_lanes;
-    B.n_win    = std::max<int>(IQ_TN, B.n_tokens);
+    B.n_win    = std::clamp<int>(B.n_tokens, IQ_TN, 2048); // larger ones need more memory than the index
     B.stride   = GGML_PAD((size_t) B.n_tokens + DA_WIN, 64);
     if (!ggml_cuda_ds1_get_shared(B.d)) {
         return false;

@@ -19,7 +19,7 @@
 #define HD_R     1024 // reduced output of a group
 #define HD_ROW   1280 // bytes of a compressed row: 512 values, 128 of its index key
 #define HD_BEFORE (DA_WIN - 1)
-#define HD_CHUNK 1024 // tokens in work at a time
+#define HD_CHUNK 1024 // tokens in work at a time, at most
 #define HD_XS    576  // of the activations of gq_gemm: bytes of 8 tokens and 64 values
 #define HD_PART  ((size_t) 12 << 20)
 
@@ -145,6 +145,8 @@ static struct {
     int64_t    valid[HEADS_SRC] = {}; // rows in the copies
     char *     stage = nullptr;       // host memory for hd_refill()
     size_t     stride = 0, nb = 0;    // of a list; bytes of the blocks of a token
+    int        chunk = 0;             // tokens in work at a time
+    size_t     scores = 0;            // bytes for the scores of the index
 } H;
 
 // lists of a batch, H.stride numbers each: cells of the window cache, places in the window, positions, visible rows of the sources
@@ -197,15 +199,15 @@ static size_t hd_layout(hd_card & c, char * base) {
     place(c.part,  HD_PART);
     // the heads and the index share their memory
     const size_t shared = at;
-    place(c.y,     (size_t) HD_CHUNK*HD_NH*DA_HD*4);
-    place(c.xa,    ggml_cuda_gq_x_size(HD_A, HD_CHUNK));
-    place(c.oa,    (size_t) HD_CHUNK*HD_R*4);
+    place(c.y,     (size_t) H.chunk*HD_NH*DA_HD*4);
+    place(c.xa,    ggml_cuda_gq_x_size(HD_A, H.chunk));
+    place(c.oa,    (size_t) H.chunk*HD_R*4);
     ggml_cuda_da_args a = {};
-    a.T = HD_CHUNK; a.nh = HD_NH; a.nk = DA_WIN + DA_TOP;
+    a.T = H.chunk; a.nh = HD_NH; a.nk = DA_WIN + DA_TOP;
     place(c.scratch, ggml_cuda_da_plan(a, nullptr));
     const size_t heads = at;
     at = shared;
-    place(c.iq,    (size_t) HD_CHUNK*4096*4 + ((size_t) 96 << 20));
+    place(c.iq,    (size_t) H.chunk*4096*4 + H.scores);
     at = std::max(at, heads);
     return at;
 }
@@ -222,6 +224,13 @@ static bool heads_init(ggml_heads_setup * s) {
             H.nb = std::max(H.nb, (size_t) GGML_PAD((s->n_rows[l.src] + 7)/8, 64)/8);
         }
     }
+    H.chunk = std::min(HD_CHUNK, GGML_PAD(s->n_tokens, 32));
+    ggml_cuda_di_args most = {};
+    most.T = H.chunk;
+    for (int i = 0; i < s->n_src; i++) {
+        most.n = std::max(most.n, (int) s->n_rows[i]);
+    }
+    H.scores = std::min((size_t) 96 << 20, ggml_cuda_di_plan(most, nullptr));
     const size_t T = s->n_tokens;
     for (int k = 0; k < HEADS_CARDS; k++) {
         hd_card & c = H.card[k];
@@ -369,7 +378,7 @@ static void hd_choose(hd_card & c, const ggml_heads_layer & L, const int il, con
     const std::vector<int32_t> & vis = H.vis[L.src];
     for (int t = t0; t < t1;) {
         const int64_t most = GGML_PAD((int64_t) vis[t1 - 1], 256)*4 + DI_Q;
-        const int     n    = std::min<int64_t>({ t1 - t, HD_CHUNK, std::max<int64_t>(32, ((int64_t) 80 << 20)/most/32*32) });
+        const int     n    = std::min<int64_t>({ t1 - t, H.chunk, std::max<int64_t>(32, ((int64_t) 80 << 20)/most/32*32) });
         ggml_cuda_di_args a = {};
         a.T    = n;
         a.n    = std::max(vis[t + n - 1], 1);
@@ -385,8 +394,8 @@ static void hd_choose(hd_card & c, const ggml_heads_layer & L, const int il, con
         const bool some = vis[H.b.n_tokens - 1] > DI_BLOCKS*8; // or every block is taken
         a.cand     = L.blocks == 2 && some ? bits : nullptr;
         a.cand_out = L.blocks == 1 && some ? bits : nullptr;
-        char * mem = (char *) c.iq + (size_t) HD_CHUNK*4096*4;
-        GGML_ASSERT(ggml_cuda_di_plan(a, nullptr) <= (size_t) 96 << 20);
+        char * mem = (char *) c.iq + (size_t) H.chunk*4096*4;
+        GGML_ASSERT(ggml_cuda_di_plan(a, nullptr) <= H.scores);
         ggml_cuda_di_plan(a, mem);
         if (a.n > DA_TOP) {
             ggml_cuda_di_gemm((const char *) c.w[il][HEADS_I_B], c.xi + (size_t) (t/32)*(HD_Q*64), c.iq, n, s);
@@ -402,8 +411,8 @@ static void hd_heads(hd_card & c, const ggml_heads_layer & L, const int k, const
     for (int j = 0; j < HEADS_CARDS; j++) {
         r.xg_got[j].wait(c.down);
     }
-    for (int t = 0; t < T; t += HD_CHUNK) {
-        const int n = std::min(T - t, HD_CHUNK);
+    for (int t = 0; t < T; t += H.chunk) {
+        const int n = std::min(T - t, H.chunk);
         ggml_cuda_gq_gemm(c.w[il][HEADS_Q_B], c.xq + (size_t) (t/8)*(HD_Q/64)*HD_XS, c.y, (float *) c.part, HD_Q, HD_NH*DA_HD, n, s);
         ggml_cuda_da_args a = {};
         a.T     = n;

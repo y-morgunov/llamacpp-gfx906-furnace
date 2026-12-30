@@ -342,7 +342,8 @@ void llama_step::run_batch(const llama_ubatch & ubatch, const llama_kv_cache_dsv
     b.n_out   = (int32_t) out.size();
     b.out     = out.data();
     b.logits  = logits;
-    b.n_blind = 1024;
+    static const int n_blind = getenv("LLAMA_STEP_BLIND") ? atoi(getenv("LLAMA_STEP_BLIND")) : 2048;
+    b.n_blind = n_blind;
     b.more    = more;
     if (model.hparams.ple_n_heads > 0) {
         std::vector<llama_token> prev;
