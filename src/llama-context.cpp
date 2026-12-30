@@ -909,8 +909,9 @@ void llama_context::sched_restore_worst_case(const uint32_t n_tokens, const uint
         return;
     }
 
+    // a plan that is too small is replaced before the first of the batches: after it the devices would have to finish that one
     const int64_t n_realloc = ggml_backend_sched_get_n_realloc(sched.get());
-    if (n_realloc == sched_n_realloc_seen) {
+    if (n_realloc == sched_n_realloc_seen && n_tokens <= sched_n_tokens_plan) {
         return;
     }
 
@@ -932,6 +933,7 @@ void llama_context::sched_restore_worst_case(const uint32_t n_tokens, const uint
     }
 
     sched_n_realloc_seen = ggml_backend_sched_get_n_realloc(sched.get());
+    sched_n_tokens_plan  = n_tokens;
 
     LLAMA_LOG_INFO("%s: restored the worst-case plan after %lld reallocations in %.1f ms\n", __func__,
             (long long) n_realloc, (ggml_time_us() - t_start_us)/1000.0);
@@ -1088,6 +1090,7 @@ void llama_context::sched_reserve() {
     int n_input_tensors_tg = -1;
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    sched_n_tokens_plan = n_tokens;
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {

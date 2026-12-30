@@ -541,6 +541,7 @@ private:
 
     // sched reallocation count at the last worst-case reserve, see sched_restore_worst_case()
     int64_t sched_n_realloc_seen = 0;
+    uint32_t sched_n_tokens_plan = 0; // tokens of the batch the present plan is for
 
     struct llama_turboprefill_state {
         bool enabled = false;
