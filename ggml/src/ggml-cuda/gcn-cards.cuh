@@ -1,6 +1,11 @@
 #pragma once
 // Work of several cards on one operation: they exchange through pinned host memory
 #include "common.cuh"
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #if defined(GGML_USE_HIP) && defined(GCN)
 typedef float tier_f4 __attribute__((ext_vector_type(4)));
@@ -117,8 +122,72 @@ struct tier_event {
     }
 };
 
+#if defined(GGML_USE_HIP)
+static inline int tier_node() { // memory node of the current card
+    int  d = 0, node = -1;
+    char id[32] = {}, path[96];
+    if (hipGetDevice(&d) == hipSuccess && hipDeviceGetPCIBusId(id, sizeof(id), d) == hipSuccess) {
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/numa_node", id);
+        if (FILE * f = fopen(path, "r")) {
+            if (fscanf(f, "%d", &node) != 1) {
+                node = -1;
+            }
+            fclose(f);
+        }
+    }
+    return node >= 0 && node < 2 ? node : 0;
+}
+// pinned memory next to the cards, taken before the page cache fills the node: HIP silently goes to the other one then
+struct tier_pool { char * base = nullptr; size_t at = 0, size = 0; };
+inline tier_pool g_tier_pool[2];
+static inline void tier_host_reserve(const size_t size) {
+    tier_pool & p = g_tier_pool[tier_node()];
+#if defined(__linux__) && defined(MADV_POPULATE_WRITE)
+    if (p.base == nullptr) { // memory bound to the node drives the page cache out of it
+        const size_t n = size + ((size_t) 256 << 20);
+        void * v = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (v != MAP_FAILED) {
+            const unsigned long mask = 1ul << tier_node();
+            if (syscall(SYS_mbind, v, n, 2 /* MPOL_BIND */, &mask, 64ul, 0u) == 0) {
+                madvise(v, n, MADV_POPULATE_WRITE);
+            }
+            munmap(v, n);
+        }
+    }
+#endif
+    if (p.base == nullptr && hipHostMalloc((void **) &p.base, size, hipHostMallocCoherent | hipHostMallocMapped) == hipSuccess) {
+        p.size = size;
+#if defined(__linux__)
+        const int want = tier_node();
+        size_t far = 0;
+        for (size_t at = 0; at < size; at += (size_t) 2 << 20) {
+            int node = -1;
+            far += syscall(SYS_get_mempolicy, &node, nullptr, 0ul, p.base + at, 3ul /* MPOL_F_NODE | MPOL_F_ADDR */) == 0 && node != want;
+        }
+        if (far > 0) {
+            GGML_LOG_WARN("%s: %zu of %zu MiB for the exchange are not on node %d, free its memory before the start\n", __func__, far*2, size >> 20, want);
+        }
+#endif
+    }
+}
+#endif
 static inline void * tier_host_alloc(const size_t size) {
     void * p = nullptr;
+    tier_pool & q = g_tier_pool[tier_node()];
+    const size_t n = (size + 4095) & ~(size_t) 4095;
+    if (q.at + n <= q.size) {
+        p = q.base + q.at;
+        q.at += n;
+        return p;
+    }
     CUDA_CHECK(hipHostMalloc(&p, size, hipHostMallocCoherent | hipHostMallocMapped));
     return p;
+}
+static inline void tier_host_free(void * p) {
+    for (const tier_pool & q : g_tier_pool) {
+        if ((char *) p >= q.base && (char *) p < q.base + q.size) {
+            return;
+        }
+    }
+    CUDA_CHECK(cudaFreeHost(p));
 }

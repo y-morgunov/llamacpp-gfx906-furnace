@@ -203,6 +203,7 @@ static bool tier_init(ggml_moe_tier_setup * s) {
         c.device = c.ctx->device;
         c.side   = s->side[k];
         ggml_cuda_set_device(c.device);
+        tier_host_reserve((size_t) 640 << 20); // also for the batches and single tokens, they come behind the experts
         if (cudaMalloc(&c.base, s->arena[k]) != cudaSuccess) {
             (void) cudaGetLastError();
             GGML_LOG_ERROR("%s: card %d has no %.0f MiB for the experts\n", __func__, c.device, s->arena[k]/1024.0/1024.0);

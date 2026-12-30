@@ -636,7 +636,7 @@ static void ds1_free() {
     }
     for (void * p : { (void *) D.hx[0], (void *) D.hx[1], (void *) D.word, (void *) D.in, (void *) D.logits, (void *) D.stage, (void *) D.cells, (void *) D.dump, (void *) D.dumpi }) {
         if (p) {
-            CUDA_CHECK(cudaFreeHost(p));
+            tier_host_free(p);
         }
     }
     const uint32_t run = D.run;

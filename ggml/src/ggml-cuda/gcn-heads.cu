@@ -649,7 +649,7 @@ static void heads_free() {
         CUDA_CHECK(cudaFree(c.base)); // waits for the kernels
     }
     if (H.stage) {
-        CUDA_CHECK(cudaFreeHost(H.stage));
+        tier_host_free(H.stage);
         H.stage = nullptr;
     }
     H.s.n_cards = 0;

@@ -903,7 +903,7 @@ static void db_free() {
     }
     auto drop = [](auto *& p) {
         if (p) {
-            CUDA_CHECK(cudaFreeHost(p));
+            tier_host_free(p);
             p = nullptr;
         }
     };
